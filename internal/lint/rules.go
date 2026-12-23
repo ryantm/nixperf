@@ -1,0 +1,1558 @@
+package lint
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/ryantm/nixperf/internal/nixparse"
+)
+
+// Options configures linting behavior.
+type Options struct {
+	EnabledRules  map[string]bool // if non-empty, only these rule IDs run
+	DisabledRules map[string]bool // rule IDs to skip
+	MinSeverity   Severity        // default SeverityInfo (include all)
+}
+
+func (o Options) ruleEnabled(id string, sev Severity) bool {
+	if o.MinSeverity > 0 && sev < o.MinSeverity {
+		return false
+	}
+	if len(o.EnabledRules) > 0 && !o.EnabledRules[id] {
+		return false
+	}
+	if o.DisabledRules[id] {
+		return false
+	}
+	return true
+}
+
+// AnalyzeFile runs all enabled lint rules on a parsed Nix file in a single AST pass.
+func AnalyzeFile(f *nixparse.File, opts Options) []Diagnostic {
+	if f == nil || f.Root == nil {
+		return nil
+	}
+	a := &analyzer{
+		file:    f,
+		opts:    opts,
+		supp:    parseSuppressions(f),
+		scopes:  []map[string]bool{{"builtins": true, "map": true, "import": true, "throw": true, "abort": true, "derivation": true}},
+		parents: make([]nixparse.Expr, 0, 32),
+	}
+	a.visit(f.Root)
+	return a.diags
+}
+
+type analyzer struct {
+	file    *nixparse.File
+	opts    Options
+	supp    *suppressions
+	diags   []Diagnostic
+	scopes  []map[string]bool
+	parents []nixparse.Expr
+
+	lambdaDepth      int // total enclosing lambdas
+	innerLambdaDepth int // lambdas other than the file's top-level module function
+	loopDepth        int // inside map/filter/fold/concatMap/mapAttrs/genList callback
+	withDepth        int // inside `with`
+
+	nixpkgsImports int
+	pkgsExtends    int
+}
+
+func (a *analyzer) parent() nixparse.Expr {
+	if len(a.parents) == 0 {
+		return nil
+	}
+	return a.parents[len(a.parents)-1]
+}
+
+func (a *analyzer) enclosingNonParenParent() nixparse.Expr {
+	for i := len(a.parents) - 1; i >= 0; i-- {
+		if _, isParen := a.parents[i].(*nixparse.ParenExpr); !isParen {
+			return a.parents[i]
+		}
+	}
+	return nil
+}
+
+func (a *analyzer) inScope(name string) bool {
+	for i := len(a.scopes) - 1; i >= 0; i-- {
+		if a.scopes[i][name] {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *analyzer) pushScope(names map[string]bool) {
+	a.scopes = append(a.scopes, names)
+}
+
+func (a *analyzer) popScope() {
+	a.scopes = a.scopes[:len(a.scopes)-1]
+}
+
+func (a *analyzer) emit(ruleID string, span nixparse.Span, msg, suggestion string, fix *Fix) {
+	meta, ok := LookupRule(ruleID)
+	if !ok {
+		return
+	}
+	if !a.opts.ruleEnabled(meta.ID, meta.Severity) {
+		return
+	}
+	startPos := a.file.Lines.LineCol(span.Start)
+	endOff := span.End
+	if endOff > span.Start {
+		endOff--
+	}
+	endPos := a.file.Lines.LineCol(endOff)
+	if a.supp.isSuppressed(meta.ID, startPos.Line) {
+		return
+	}
+	if suggestion == "" {
+		suggestion = meta.FixGuide
+	}
+	snippet := strings.TrimSpace(a.file.LineText(startPos.Line))
+	if len(snippet) > 160 {
+		snippet = snippet[:157] + "..."
+	}
+	a.diags = append(a.diags, Diagnostic{
+		File:       a.file.Path,
+		RuleID:     meta.ID,
+		RuleName:   meta.Name,
+		Category:   meta.Category,
+		Severity:   meta.Severity,
+		Line:       startPos.Line,
+		Col:        startPos.Col,
+		EndLine:    endPos.Line,
+		EndCol:     endPos.Col,
+		Span:       span,
+		Message:    msg,
+		Impact:     meta.Impact,
+		Suggestion: suggestion,
+		Snippet:    snippet,
+		Fix:        fix,
+	})
+}
+
+func (a *analyzer) maybeWrapExpr(replacement string) string {
+	p := a.parent()
+	switch pn := p.(type) {
+	case *nixparse.AppExpr:
+		// If replacing the argument or fn of an AppExpr with an application or binary expr, wrap in parens.
+		if strings.Contains(replacement, " ") {
+			return "(" + replacement + ")"
+		}
+	case *nixparse.SelectExpr, *nixparse.UnaryExpr:
+		if strings.Contains(replacement, " ") {
+			return "(" + replacement + ")"
+		}
+	case *nixparse.ListExpr:
+		if strings.Contains(replacement, " ") {
+			return "(" + replacement + ")"
+		}
+	case *nixparse.BinaryExpr:
+		if pn.Op != nixparse.TokArrow && pn.Op != nixparse.TokOrOr && pn.Op != nixparse.TokAndAnd {
+			// If replacement is a binary expr like `s == {}`, wrap when inside higher-prec binary op.
+			if strings.Contains(replacement, " == ") || strings.Contains(replacement, " != ") {
+				return "(" + replacement + ")"
+			}
+		}
+	}
+	return replacement
+}
+
+func (a *analyzer) isOutermostApp(app *nixparse.AppExpr) bool {
+	p := a.parent()
+	if pApp, ok := p.(*nixparse.AppExpr); ok && pApp.Fn == app {
+		return false
+	}
+	return true
+}
+
+func (a *analyzer) visit(e nixparse.Expr) {
+	if e == nil {
+		return
+	}
+
+	switch n := e.(type) {
+	case *nixparse.AppExpr:
+		if a.isOutermostApp(n) {
+			a.checkApp(n)
+		}
+		a.parents = append(a.parents, n)
+		// Track loop context when entering callback argument of traversal functions.
+		fn, args := nixparse.FlattenApp(n)
+		if a.isOutermostApp(n) && isTraversalFn(fn) && len(args) >= 2 {
+			// Visit fn and non-callback args normally, callback arg with loopDepth++.
+			a.visitTraversalApp(n, fn, args)
+		} else {
+			a.visit(n.Fn)
+			a.visit(n.Arg)
+		}
+		a.parents = a.parents[:len(a.parents)-1]
+		return
+
+	case *nixparse.BinaryExpr:
+		a.checkBinary(n)
+		a.parents = append(a.parents, n)
+		a.visit(n.Left)
+		a.visit(n.Right)
+		a.parents = a.parents[:len(a.parents)-1]
+		return
+
+	case *nixparse.WithExpr:
+		a.checkWith(n)
+		a.parents = append(a.parents, n)
+		a.visit(n.Namespace)
+		a.withDepth++
+		a.visit(n.Body)
+		a.withDepth--
+		a.parents = a.parents[:len(a.parents)-1]
+		return
+
+	case *nixparse.AttrSetExpr:
+		a.checkAttrSet(n)
+		a.parents = append(a.parents, n)
+		if n.Rec || n.Legacy {
+			sc := make(map[string]bool)
+			addBindingNames(n.Bindings, sc)
+			a.pushScope(sc)
+		}
+		a.visitBindings(n.Bindings)
+		if n.Rec || n.Legacy {
+			a.popScope()
+		}
+		a.parents = a.parents[:len(a.parents)-1]
+		return
+
+	case *nixparse.LetExpr:
+		a.parents = append(a.parents, n)
+		sc := make(map[string]bool)
+		addBindingNames(n.Bindings, sc)
+		a.pushScope(sc)
+		a.visitBindings(n.Bindings)
+		a.visit(n.Body)
+		a.popScope()
+		a.parents = a.parents[:len(a.parents)-1]
+		return
+
+	case *nixparse.LambdaExpr:
+		isTopFileLambda := len(a.parents) == 0
+		a.parents = append(a.parents, n)
+		sc := make(map[string]bool)
+		if n.Param != "" {
+			sc[n.Param] = true
+		}
+		for _, fm := range n.Formals {
+			sc[fm.Name] = true
+		}
+		a.pushScope(sc)
+		for _, fm := range n.Formals {
+			if fm.Default != nil {
+				a.visit(fm.Default)
+			}
+		}
+		a.lambdaDepth++
+		if !isTopFileLambda {
+			a.innerLambdaDepth++
+		}
+		a.visit(n.Body)
+		if !isTopFileLambda {
+			a.innerLambdaDepth--
+		}
+		a.lambdaDepth--
+		a.popScope()
+		a.parents = a.parents[:len(a.parents)-1]
+		return
+
+	case *nixparse.StringExpr:
+		a.checkString(n)
+		a.parents = append(a.parents, n)
+		for _, part := range n.Parts {
+			if part.IsExpr {
+				a.visit(part.Expr)
+			}
+		}
+		a.parents = a.parents[:len(a.parents)-1]
+		return
+
+	case *nixparse.PathExpr:
+		a.parents = append(a.parents, n)
+		for _, part := range n.Parts {
+			if part.IsExpr {
+				a.visit(part.Expr)
+			}
+		}
+		a.parents = a.parents[:len(a.parents)-1]
+		return
+
+	case *nixparse.ListExpr:
+		a.parents = append(a.parents, n)
+		for _, el := range n.Elems {
+			a.visit(el)
+		}
+		a.parents = a.parents[:len(a.parents)-1]
+		return
+
+	case *nixparse.IfExpr:
+		a.parents = append(a.parents, n)
+		a.visit(n.Cond)
+		a.visit(n.Then)
+		a.visit(n.Else)
+		a.parents = a.parents[:len(a.parents)-1]
+		return
+
+	case *nixparse.AssertExpr:
+		a.parents = append(a.parents, n)
+		a.visit(n.Cond)
+		a.visit(n.Body)
+		a.parents = a.parents[:len(a.parents)-1]
+		return
+
+	case *nixparse.SelectExpr:
+		a.parents = append(a.parents, n)
+		a.visit(n.Target)
+		for _, seg := range n.Path {
+			if seg.IsDynamic {
+				a.visit(seg.Dynamic)
+			}
+		}
+		if n.Default != nil {
+			a.visit(n.Default)
+		}
+		a.parents = a.parents[:len(a.parents)-1]
+		return
+
+	case *nixparse.HasAttrExpr:
+		a.parents = append(a.parents, n)
+		a.visit(n.Target)
+		for _, seg := range n.Path {
+			if seg.IsDynamic {
+				a.visit(seg.Dynamic)
+			}
+		}
+		a.parents = a.parents[:len(a.parents)-1]
+		return
+
+	case *nixparse.UnaryExpr:
+		a.parents = append(a.parents, n)
+		a.visit(n.Expr)
+		a.parents = a.parents[:len(a.parents)-1]
+		return
+
+	case *nixparse.ParenExpr:
+		a.parents = append(a.parents, n)
+		a.visit(n.Expr)
+		a.parents = a.parents[:len(a.parents)-1]
+		return
+	}
+}
+
+func (a *analyzer) visitBindings(bindings []nixparse.Binding) {
+	for _, b := range bindings {
+		switch nb := b.(type) {
+		case *nixparse.AttrBinding:
+			// Check PERF016: src = ./.;
+			if len(nb.Path) == 1 && !nb.Path[0].IsDynamic && nb.Path[0].Static == "src" {
+				if p, ok := nixparse.UnwrapParen(nb.Value).(*nixparse.PathExpr); ok {
+					if lit, static := p.StaticPath(); static && isRootSelfPath(lit) {
+						a.emit("PERF016", nb.Span,
+							"Unfiltered `src = ./.` copies the entire working tree into the Nix store on evaluation.",
+							"Wrap with `lib.cleanSource ./.`, `lib.fileset.toSource`, or `builtins.path { path = ./.; filter = ...; }`.",
+							nil)
+					}
+				}
+			}
+			for _, seg := range nb.Path {
+				if seg.IsDynamic {
+					a.visit(seg.Dynamic)
+				}
+			}
+			a.visit(nb.Value)
+		case *nixparse.InheritBinding:
+			if nb.From != nil {
+				a.visit(nb.From)
+			}
+			for _, seg := range nb.Attrs {
+				if seg.IsDynamic {
+					a.visit(seg.Dynamic)
+				}
+			}
+		}
+	}
+}
+
+func (a *analyzer) visitTraversalApp(app *nixparse.AppExpr, fn nixparse.Expr, args []nixparse.Expr) {
+	a.visit(fn)
+	// First arg is the callback for map/filter/concatMap/foldl'/foldr/any/all/genList/mapAttrs/filterAttrs.
+	for i, arg := range args {
+		if i == 0 {
+			a.loopDepth++
+			a.visit(arg)
+			a.loopDepth--
+		} else {
+			a.visit(arg)
+		}
+	}
+}
+
+func isTraversalFn(fn nixparse.Expr) bool {
+	name, ok := nixparse.StaticCallPath(fn)
+	if !ok {
+		return false
+	}
+	switch shortFnName(name) {
+	case "map", "filter", "concatMap", "foldl'", "foldl", "foldr", "fold",
+		"any", "all", "genList", "mapAttrs", "filterAttrs", "concatMapStrings",
+		"concatMapStringsSep", "genAttrs", "forEach":
+		return true
+	}
+	return false
+}
+
+func shortFnName(full string) string {
+	if idx := strings.LastIndex(full, "."); idx >= 0 {
+		return full[idx+1:]
+	}
+	return full
+}
+
+func isBuiltinOrLib(full, name string) bool {
+	return full == name || full == "builtins."+name || full == "lib."+name ||
+		strings.HasSuffix(full, "."+name) && (strings.HasPrefix(full, "lib.") || strings.HasPrefix(full, "builtins."))
+}
+
+// checkApp inspects outermost function applications for PERF001-PERF017, PERF020-PERF024.
+func (a *analyzer) checkApp(app *nixparse.AppExpr) {
+	fn, args := nixparse.FlattenApp(app)
+	fnName, hasStaticFn := nixparse.StaticCallPath(fn)
+
+	// Check PERF015: chained `(pkgs.extend a).extend b` or `(pkgs.appendOverlays a).appendOverlays b`
+	if sel, ok := nixparse.UnwrapParen(fn).(*nixparse.SelectExpr); ok && len(sel.Path) == 1 && !sel.Path[0].IsDynamic {
+		method := sel.Path[0].Static
+		if (method == "extend" || method == "appendOverlays") && len(args) >= 1 {
+			a.checkPkgsExtend(app, sel, method, args)
+		}
+	}
+
+	if !hasStaticFn {
+		return
+	}
+
+	// PERF001, PERF002, PERF003, PERF004, PERF013: Fold rules
+	if len(args) == 3 && isFoldFn(fnName) {
+		a.checkFold(app, fnName, args[0], args[1], args[2])
+	}
+
+	// PERF005 & PERF009: `elem` checks
+	if len(args) == 2 && (fnName == "builtins.elem" || fnName == "lib.elem" || fnName == "lib.lists.elem" || fnName == "elem") {
+		a.checkElem(app, args[0], args[1])
+	}
+
+	// PERF007: `head (filter pred xs)`
+	if len(args) == 1 && (fnName == "builtins.head" || fnName == "lib.head" || fnName == "head") {
+		if innerFn, innerArgs, ok := matchCall(args[0], "filter"); ok && len(innerArgs) == 2 {
+			_ = innerFn
+			a.emit("PERF007", app.Span,
+				"`head (filter ...)` evaluates the predicate on every element and allocates all matches before taking the first.",
+				fmt.Sprintf("Use `lib.findFirst %s (throw \"not found\") %s` to short-circuit on the first match.",
+					formatAsArg(a.file, innerArgs[0]), formatAsArg(a.file, innerArgs[1])),
+				nil)
+		}
+	}
+
+	// PERF008: `concatLists (map f xs)` -> `builtins.concatMap f xs`
+	if len(args) == 1 && isBuiltinOrLib(fnName, "concatLists") {
+		if _, mapArgs, ok := matchCall(args[0], "map"); ok && len(mapArgs) == 2 {
+			repl := fmt.Sprintf("builtins.concatMap %s %s", formatAsArg(a.file, mapArgs[0]), formatAsArg(a.file, mapArgs[1]))
+			repl = a.maybeWrapExpr(repl)
+			a.emit("PERF008", app.Span,
+				"`concatLists (map f xs)` allocates an intermediate list of lists before flattening.",
+				fmt.Sprintf("Replace with `%s` (single-pass C++ primop).", repl),
+				&Fix{
+					Title: "Fuse `concatLists (map ...)` into `builtins.concatMap`",
+					Safe:  true,
+					Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+				})
+		}
+	}
+
+	// PERF010: `listToAttrs (map (k: { name = k; value = ...; }) (attrNames s))`
+	if len(args) == 1 && isBuiltinOrLib(fnName, "listToAttrs") {
+		a.checkListToAttrsMap(app, args[0])
+	}
+
+	// PERF012: `genList (i: ... elemAt xs i ...) (length xs)`
+	if len(args) == 2 && isBuiltinOrLib(fnName, "genList") {
+		a.checkGenListElemAt(app, args[0], args[1])
+	}
+
+	// PERF014: `import nixpkgs { ... }`
+	if fnName == "import" && len(args) >= 1 {
+		a.checkImportNixpkgs(app, args)
+	}
+
+	// PERF017: Import From Derivation (IFD)
+	if len(args) >= 1 && (fnName == "builtins.readFile" || fnName == "builtins.readDir" ||
+		fnName == "builtins.pathExists" || fnName == "import") {
+		if drvName := findDerivationCall(args[0]); drvName != "" {
+			a.emit("PERF017", app.Span,
+				fmt.Sprintf("Potential Import From Derivation (IFD): `%s` consumes derivation built by `%s`.", fnName, drvName),
+				"Compute the value purely in Nix, commit generated metadata, or defer reading to build time.",
+				nil)
+		}
+	}
+
+	// PERF020: `builtins.readDir ./.` or `../.`
+	if len(args) == 1 && fnName == "builtins.readDir" {
+		if p, ok := nixparse.UnwrapParen(args[0]).(*nixparse.PathExpr); ok {
+			if lit, static := p.StaticPath(); static && isRootOrParentPath(lit) {
+				a.emit("PERF020", app.Span,
+					fmt.Sprintf("`builtins.readDir %s` scans the root/parent directory and invalidates eval cache on unrelated changes.", lit),
+					"Scope `builtins.readDir` to a specific subdirectory (e.g. `./modules` or `./pkgs`).",
+					nil)
+			}
+		}
+	}
+
+	// PERF021: loop-invariant I/O or import inside a traversal loop/map/fold
+	if a.loopDepth > 0 && len(args) >= 1 {
+		a.checkLoopInvariantIO(app, fnName, args)
+	}
+
+	// PERF022: `mkDerivation rec { ... }`
+	if len(args) == 1 && isMkDerivationFn(fnName) {
+		if attr, ok := nixparse.UnwrapParen(args[0]).(*nixparse.AttrSetExpr); ok && attr.Rec && !attr.Legacy {
+			if recSetHasSelfRef(attr) {
+				a.emit("PERF022", app.Span,
+					fmt.Sprintf("`%s rec { ... }` allocates recursive closure environments and hinders `overrideAttrs` laziness.", fnName),
+					fmt.Sprintf("Prefer `%s (finalAttrs: { ... })` and reference `finalAttrs.<attr>`.", fnName),
+					nil)
+			}
+		}
+	}
+
+	// PERF023: `lib.flatten (map ...)` or `lib.flatten [ [...] [...] ]`
+	if len(args) == 1 && (fnName == "lib.flatten" || fnName == "lib.lists.flatten") {
+		a.checkLibFlatten(app, args[0])
+	}
+
+	// PERF024: chained `builtins.replaceStrings`
+	if len(args) == 3 && isBuiltinOrLib(fnName, "replaceStrings") {
+		if innerFn, innerArgs, ok := matchCall(args[2], "replaceStrings"); ok && len(innerArgs) == 3 {
+			_ = innerFn
+			a.emit("PERF024", app.Span,
+				"Nested `replaceStrings` allocates and scans an intermediate string per layer.",
+				"If replacement patterns do not feed into each other, merge both pairs into one `builtins.replaceStrings` call.",
+				nil)
+		}
+	}
+}
+
+func isFoldFn(name string) bool {
+	switch shortFnName(name) {
+	case "foldl'", "foldl", "foldr", "fold":
+		return name == shortFnName(name) || strings.HasPrefix(name, "builtins.") || strings.HasPrefix(name, "lib.")
+	}
+	return false
+}
+
+func isFoldrFn(name string) bool {
+	s := shortFnName(name)
+	return s == "foldr" || s == "fold"
+}
+
+func extractTwoArgLambda(e nixparse.Expr) (p1, p2 string, body nixparse.Expr, ok bool) {
+	l1, ok1 := nixparse.UnwrapParen(e).(*nixparse.LambdaExpr)
+	if !ok1 || l1.HasFormals || l1.Param == "" {
+		return "", "", nil, false
+	}
+	l2, ok2 := nixparse.UnwrapParen(l1.Body).(*nixparse.LambdaExpr)
+	if !ok2 || l2.HasFormals || l2.Param == "" {
+		return "", "", nil, false
+	}
+	return l1.Param, l2.Param, l2.Body, true
+}
+
+func (a *analyzer) checkFold(app *nixparse.AppExpr, fnName string, stepFn, initExpr, listExpr nixparse.Expr) {
+	// Check PERF002 / PERF004 when stepFn is a direct function identifier like `lib.recursiveUpdate` or `lib.mergeAttrs`
+	if stepPath, ok := nixparse.StaticCallPath(stepFn); ok {
+		short := shortFnName(stepPath)
+		if short == "recursiveUpdate" {
+			a.emit("PERF004", app.Span,
+				fmt.Sprintf("Folding `%s` over a list recursively clones nested attrsets in O(n^2 * depth).", stepPath),
+				"Use `lib.mkMerge` in NixOS/Home Manager modules, `lib.zipAttrsWith`, or a balanced binary merge.",
+				nil)
+			return
+		}
+		if short == "mergeAttrs" {
+			var fix *Fix
+			if isEmptyAttrSet(initExpr) {
+				repl := a.maybeWrapExpr("lib.mergeAttrsList " + formatAsArg(a.file, listExpr))
+				fix = &Fix{
+					Title: "Replace quadratic `foldl' mergeAttrs` with `lib.mergeAttrsList`",
+					Safe:  a.inScope("lib"),
+					Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+				}
+			}
+			a.emit("PERF002", app.Span,
+				fmt.Sprintf("Folding `%s` over a list copies attrset bindings in O(n^2).", stepPath),
+				fmt.Sprintf("Use `lib.mergeAttrsList %s` for O(n log n) binary merging.", formatAsArg(a.file, listExpr)),
+				fix)
+			return
+		}
+		if isFoldrFn(fnName) && (short == "add" || short == "mul") && isNumericLit(initExpr) {
+			repl := a.maybeWrapExpr(fmt.Sprintf("builtins.foldl' %s %s %s",
+				formatAsArg(a.file, stepFn), formatAsArg(a.file, initExpr), formatAsArg(a.file, listExpr)))
+			a.emit("PERF013", app.Span,
+				fmt.Sprintf("Lazy `%s` builds an O(n) thunk chain for numeric reduction.", fnName),
+				fmt.Sprintf("Replace with strict `%s`.", repl),
+				&Fix{
+					Title: "Replace lazy `foldr` with strict `builtins.foldl'`",
+					Safe:  true,
+					Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+				})
+			return
+		}
+	}
+
+	p1, p2, body, ok := extractTwoArgLambda(stepFn)
+	if !ok {
+		return
+	}
+	isRight := isFoldrFn(fnName)
+	accParam, elemParam := p1, p2
+	if isRight {
+		elemParam, accParam = p1, p2
+	}
+	bodyUnwrapped := nixparse.UnwrapParen(body)
+
+	// Check PERF004: `lib.recursiveUpdate acc ...`
+	if callFn, callArgs := nixparse.FlattenApp(bodyUnwrapped); len(callArgs) == 2 {
+		if cp, ok := nixparse.StaticCallPath(callFn); ok && shortFnName(cp) == "recursiveUpdate" {
+			if isIdentNamed(callArgs[0], accParam) || isIdentNamed(callArgs[1], accParam) {
+				a.emit("PERF004", app.Span,
+					"Folding `recursiveUpdate` inside a lambda clones nested attrsets quadratically.",
+					"Use `lib.mkMerge`, `lib.zipAttrsWith`, or a divide-and-conquer merge.",
+					nil)
+				return
+			}
+		}
+	}
+
+	// Check binary expressions in fold body
+	if bin, ok := bodyUnwrapped.(*nixparse.BinaryExpr); ok {
+		switch bin.Op {
+		case nixparse.TokConcat:
+			// PERF001: `acc ++ rhs` or `lhs ++ acc`
+			if isIdentNamed(bin.Left, accParam) || isIdentNamed(bin.Right, accParam) {
+				var fix *Fix
+				suggestion := "Use `builtins.map` or `builtins.concatMap` instead of accumulating with `++`."
+				if !isRight && isIdentNamed(bin.Left, accParam) && isEmptyList(initExpr) && !usesIdent(bin.Right, accParam) {
+					rhs := nixparse.UnwrapParen(bin.Right)
+					var repl string
+					if listLit, ok := rhs.(*nixparse.ListExpr); ok && len(listLit.Elems) == 1 {
+						el := listLit.Elems[0]
+						repl = fmt.Sprintf("builtins.map (%s: %s) %s", elemParam, a.file.Slice(el.GetSpan()), formatAsArg(a.file, listExpr))
+					} else {
+						repl = fmt.Sprintf("builtins.concatMap (%s: %s) %s", elemParam, a.file.Slice(rhs.GetSpan()), formatAsArg(a.file, listExpr))
+					}
+					repl = a.maybeWrapExpr(repl)
+					suggestion = fmt.Sprintf("Replace with `%s`.", repl)
+					fix = &Fix{
+						Title: "Replace quadratic `++` fold with `builtins.map`/`builtins.concatMap`",
+						Safe:  true,
+						Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+					}
+				}
+				a.emit("PERF001", app.Span,
+					fmt.Sprintf("Quadratic list concatenation (`++`) inside `%s` copies the accumulator on every element.", fnName),
+					suggestion, fix)
+				return
+			}
+
+		case nixparse.TokUpdate:
+			// PERF002: `acc // rhs` or `lhs // acc`
+			if isIdentNamed(bin.Left, accParam) || isIdentNamed(bin.Right, accParam) {
+				var fix *Fix
+				suggestion := "Use `lib.mergeAttrsList` (O(n log n) binary merge) or `builtins.listToAttrs` when keys are unique."
+				if !isRight && isIdentNamed(bin.Left, accParam) && isEmptyAttrSet(initExpr) && !usesIdent(bin.Right, accParam) {
+					var repl string
+					if isIdentNamed(bin.Right, elemParam) {
+						repl = fmt.Sprintf("lib.mergeAttrsList %s", formatAsArg(a.file, listExpr))
+					} else {
+						repl = fmt.Sprintf("lib.mergeAttrsList (builtins.map (%s: %s) %s)", elemParam, a.file.Slice(bin.Right.GetSpan()), formatAsArg(a.file, listExpr))
+					}
+					repl = a.maybeWrapExpr(repl)
+					suggestion = fmt.Sprintf("Replace with `%s`.", repl)
+					fix = &Fix{
+						Title: "Replace quadratic `//` fold with `lib.mergeAttrsList`",
+						Safe:  a.inScope("lib"),
+						Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+					}
+				}
+				a.emit("PERF002", app.Span,
+					fmt.Sprintf("Quadratic attribute set update (`//`) inside `%s` copies growing binding arrays every iteration.", fnName),
+					suggestion, fix)
+				return
+			}
+
+		case nixparse.TokPlus:
+			// PERF003 (string concat) vs PERF013 (lazy foldr numeric)
+			if isStringExpr(initExpr) && (isIdentNamed(bin.Left, accParam) || isIdentNamed(bin.Right, accParam) || leftMostPlusIs(bin, accParam)) {
+				var fix *Fix
+				suggestion := "Use `builtins.concatStringsSep` instead of repeated `+` in a fold."
+				if !isRight && isEmptyString(initExpr) && isIdentNamed(bin.Left, accParam) && !usesIdent(bin.Right, accParam) {
+					var repl string
+					if isIdentNamed(bin.Right, elemParam) {
+						repl = fmt.Sprintf(`builtins.concatStringsSep "" %s`, formatAsArg(a.file, listExpr))
+					} else {
+						repl = fmt.Sprintf(`builtins.concatStringsSep "" (builtins.map (%s: %s) %s)`, elemParam, a.file.Slice(bin.Right.GetSpan()), formatAsArg(a.file, listExpr))
+					}
+					repl = a.maybeWrapExpr(repl)
+					suggestion = fmt.Sprintf("Replace with `%s`.", repl)
+					fix = &Fix{
+						Title: "Replace quadratic string `+` fold with `builtins.concatStringsSep`",
+						Safe:  true,
+						Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+					}
+				}
+				a.emit("PERF003", app.Span,
+					fmt.Sprintf("Quadratic string concatenation (`+`) inside `%s` copies the accumulated string on every element.", fnName),
+					suggestion, fix)
+				return
+			}
+			if isRight && isNumericLit(initExpr) && (isIdentNamed(bin.Left, accParam) || isIdentNamed(bin.Right, accParam)) {
+				other := bin.Right
+				if isIdentNamed(bin.Right, accParam) {
+					other = bin.Left
+				}
+				repl := a.maybeWrapExpr(fmt.Sprintf("builtins.foldl' (%s: %s: %s + %s) %s %s",
+					accParam, elemParam, accParam, a.file.Slice(other.GetSpan()),
+					formatAsArg(a.file, initExpr), formatAsArg(a.file, listExpr)))
+				a.emit("PERF013", app.Span,
+					fmt.Sprintf("Lazy `%s` with `+` allocates an O(n) chain of nested thunks.", fnName),
+					fmt.Sprintf("Replace with strict `%s`.", repl),
+					&Fix{
+						Title: "Replace lazy `foldr` numeric sum with strict `builtins.foldl'`",
+						Safe:  true,
+						Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+					})
+				return
+			}
+
+		case nixparse.TokStar:
+			if isRight && isNumericLit(initExpr) && (isIdentNamed(bin.Left, accParam) || isIdentNamed(bin.Right, accParam)) {
+				other := bin.Right
+				if isIdentNamed(bin.Right, accParam) {
+					other = bin.Left
+				}
+				repl := a.maybeWrapExpr(fmt.Sprintf("builtins.foldl' (%s: %s: %s * %s) %s %s",
+					accParam, elemParam, accParam, a.file.Slice(other.GetSpan()),
+					formatAsArg(a.file, initExpr), formatAsArg(a.file, listExpr)))
+				a.emit("PERF013", app.Span,
+					fmt.Sprintf("Lazy `%s` with `*` allocates an O(n) chain of nested thunks.", fnName),
+					fmt.Sprintf("Replace with strict `%s`.", repl),
+					&Fix{
+						Title: "Replace lazy `foldr` numeric product with strict `builtins.foldl'`",
+						Safe:  true,
+						Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+					})
+				return
+			}
+		}
+	}
+
+	// PERF003 via string interpolation: `foldl' (acc: x: "${acc}${expr}") "" xs`
+	if str, ok := bodyUnwrapped.(*nixparse.StringExpr); ok && isStringExpr(initExpr) && len(str.Parts) >= 2 {
+		if str.Parts[0].IsExpr && isIdentNamed(str.Parts[0].Expr, accParam) {
+			a.emit("PERF003", app.Span,
+				fmt.Sprintf("Quadratic string interpolation inside `%s` copies the growing string every iteration.", fnName),
+				"Use `builtins.concatStringsSep` (or `lib.concatMapStrings`) instead of interpolating the fold accumulator.",
+				nil)
+		}
+	}
+}
+
+func isStringExpr(e nixparse.Expr) bool {
+	_, ok := nixparse.UnwrapParen(e).(*nixparse.StringExpr)
+	return ok
+}
+
+func leftMostPlusIs(b *nixparse.BinaryExpr, ident string) bool {
+	cur := nixparse.Expr(b)
+	for {
+		bin, ok := nixparse.UnwrapParen(cur).(*nixparse.BinaryExpr)
+		if !ok || bin.Op != nixparse.TokPlus {
+			return isIdentNamed(cur, ident)
+		}
+		cur = bin.Left
+	}
+}
+
+func (a *analyzer) checkElem(app *nixparse.AppExpr, needle, haystack nixparse.Expr) {
+	// PERF009: `elem k (attrNames s)` -> `builtins.hasAttr k s`
+	if _, attrArgs, ok := matchCall(haystack, "attrNames"); ok && len(attrArgs) == 1 {
+		repl := a.maybeWrapExpr(fmt.Sprintf("builtins.hasAttr %s %s", formatAsArg(a.file, needle), formatAsArg(a.file, attrArgs[0])))
+		a.emit("PERF009", app.Span,
+			"`elem k (attrNames s)` allocates a list of all attribute names and scans linearly.",
+			fmt.Sprintf("Replace with `%s` (O(log n) zero-allocation binary search).", repl),
+			&Fix{
+				Title: "Replace `elem k (attrNames s)` with `builtins.hasAttr k s`",
+				Safe:  true,
+				Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+			})
+		return
+	}
+
+	// PERF005: `elem` inside loop/filter/map on a non-tiny haystack
+	if a.loopDepth > 0 {
+		if listLit, ok := nixparse.UnwrapParen(haystack).(*nixparse.ListExpr); ok && len(listLit.Elems) <= 6 {
+			return
+		}
+		a.emit("PERF005", app.Span,
+			"`elem` performs an O(m) linear scan inside a traversal loop (O(n * m) overall).",
+			"Convert the searched list to a lookup attrset once with `builtins.listToAttrs` and test `set ? ${x}` in O(log m).",
+			nil)
+	}
+}
+
+func (a *analyzer) checkBinary(b *nixparse.BinaryExpr) {
+	// PERF006 & PERF011: length(filter p xs) == 0 / > 0 / != 0 / >= 1, filter p xs == [], length(attrNames s) == 0, attrNames s == []
+	switch b.Op {
+	case nixparse.TokEq, nixparse.TokNeq, nixparse.TokGt, nixparse.TokLt, nixparse.TokGeq, nixparse.TokLeq:
+		if a.checkFilterEmptiness(b) {
+			return
+		}
+		a.checkAttrNamesEmptiness(b)
+	}
+}
+
+func (a *analyzer) checkFilterEmptiness(b *nixparse.BinaryExpr) bool {
+	// Case 1: `filter p xs == []` or `[] == filter p xs` (or !=)
+	if b.Op == nixparse.TokEq || b.Op == nixparse.TokNeq {
+		var filterArgs []nixparse.Expr
+		if _, args, ok := matchCall(b.Left, "filter"); ok && len(args) == 2 && isEmptyList(b.Right) {
+			filterArgs = args
+		} else if _, args, ok := matchCall(b.Right, "filter"); ok && len(args) == 2 && isEmptyList(b.Left) {
+			filterArgs = args
+		}
+		if filterArgs != nil {
+			anyExpr := fmt.Sprintf("builtins.any %s %s", formatAsArg(a.file, filterArgs[0]), formatAsArg(a.file, filterArgs[1]))
+			repl := anyExpr
+			if b.Op == nixparse.TokEq {
+				repl = "!(" + anyExpr + ")"
+			} else {
+				repl = a.maybeWrapExpr(repl)
+			}
+			a.emit("PERF006", b.Span,
+				"Comparing `filter ...` against `[]` evaluates the predicate on every element and allocates a list.",
+				fmt.Sprintf("Replace with short-circuiting `%s`.", repl),
+				&Fix{
+					Title: "Replace `filter ... == []` with `builtins.any`",
+					Safe:  true,
+					Edits: []TextEdit{{Start: b.Span.Start, End: b.Span.End, Replacement: repl}},
+				})
+			return true
+		}
+	}
+
+	// Case 2: `length (filter p xs) == 0` / `!= 0` / `> 0` / `>= 1` (and symmetric)
+	checkSide := func(lenSide, numSide nixparse.Expr, op nixparse.TokenKind) (matched bool, isEmptyCheck bool) {
+		_, lenArgs, ok := matchCall(lenSide, "length")
+		if !ok || len(lenArgs) != 1 {
+			return false, false
+		}
+		_, filterArgs, ok := matchCall(lenArgs[0], "filter")
+		if !ok || len(filterArgs) != 2 {
+			return false, false
+		}
+		switch {
+		case op == nixparse.TokEq && isIntLitValue(numSide, "0"):
+			matched, isEmptyCheck = true, true
+		case (op == nixparse.TokNeq || op == nixparse.TokGt) && isIntLitValue(numSide, "0"):
+			matched, isEmptyCheck = true, false
+		case op == nixparse.TokGeq && isIntLitValue(numSide, "1"):
+			matched, isEmptyCheck = true, false
+		default:
+			return false, false
+		}
+		anyExpr := fmt.Sprintf("builtins.any %s %s", formatAsArg(a.file, filterArgs[0]), formatAsArg(a.file, filterArgs[1]))
+		repl := anyExpr
+		if isEmptyCheck {
+			repl = "!(" + anyExpr + ")"
+		} else {
+			repl = a.maybeWrapExpr(repl)
+		}
+		a.emit("PERF006", b.Span,
+			"`length (filter ...)` evaluates the entire list and allocates all matches just to check emptiness.",
+			fmt.Sprintf("Replace with short-circuiting `%s`.", repl),
+			&Fix{
+				Title: "Replace `length (filter ...)` emptiness check with `builtins.any`",
+				Safe:  true,
+				Edits: []TextEdit{{Start: b.Span.Start, End: b.Span.End, Replacement: repl}},
+			})
+		return true, isEmptyCheck
+	}
+
+	if ok, _ := checkSide(b.Left, b.Right, b.Op); ok {
+		return true
+	}
+	if ok, _ := checkSide(b.Right, b.Left, flipComparison(b.Op)); ok {
+		return true
+	}
+	return false
+}
+
+func (a *analyzer) checkAttrNamesEmptiness(b *nixparse.BinaryExpr) bool {
+	// Case 1: `attrNames s == []` / `!= []`
+	if b.Op == nixparse.TokEq || b.Op == nixparse.TokNeq {
+		var setExpr nixparse.Expr
+		if _, args, ok := matchCall(b.Left, "attrNames"); ok && len(args) == 1 && isEmptyList(b.Right) {
+			setExpr = args[0]
+		} else if _, args, ok := matchCall(b.Right, "attrNames"); ok && len(args) == 1 && isEmptyList(b.Left) {
+			setExpr = args[0]
+		}
+		if setExpr != nil {
+			opStr := "=="
+			if b.Op == nixparse.TokNeq {
+				opStr = "!="
+			}
+			repl := a.maybeWrapExpr(fmt.Sprintf("%s %s {}", formatAsEqOperand(a.file, setExpr), opStr))
+			a.emit("PERF011", b.Span,
+				"`attrNames s == []` allocates a list of every key in `s` just to test emptiness.",
+				fmt.Sprintf("Replace with O(1) `%s`.", repl),
+				&Fix{
+					Title: "Replace `attrNames` emptiness check with `{}` comparison",
+					Safe:  true,
+					Edits: []TextEdit{{Start: b.Span.Start, End: b.Span.End, Replacement: repl}},
+				})
+			return true
+		}
+	}
+
+	// Case 2: `length (attrNames s) == 0` / `!= 0` / `> 0` / `>= 1`
+	checkSide := func(lenSide, numSide nixparse.Expr, op nixparse.TokenKind) bool {
+		_, lenArgs, ok := matchCall(lenSide, "length")
+		if !ok || len(lenArgs) != 1 {
+			return false
+		}
+		_, attrArgs, ok := matchCall(lenArgs[0], "attrNames")
+		if !ok || len(attrArgs) != 1 {
+			return false
+		}
+		var opStr string
+		switch {
+		case op == nixparse.TokEq && isIntLitValue(numSide, "0"):
+			opStr = "=="
+		case (op == nixparse.TokNeq || op == nixparse.TokGt) && isIntLitValue(numSide, "0"):
+			opStr = "!="
+		case op == nixparse.TokGeq && isIntLitValue(numSide, "1"):
+			opStr = "!="
+		default:
+			return false
+		}
+		repl := a.maybeWrapExpr(fmt.Sprintf("%s %s {}", formatAsEqOperand(a.file, attrArgs[0]), opStr))
+		a.emit("PERF011", b.Span,
+			"`length (attrNames s)` allocates a list of all attribute names just to test emptiness.",
+			fmt.Sprintf("Replace with O(1) `%s`.", repl),
+			&Fix{
+				Title: "Replace `length (attrNames s)` emptiness check with `{}` comparison",
+				Safe:  true,
+				Edits: []TextEdit{{Start: b.Span.Start, End: b.Span.End, Replacement: repl}},
+			})
+		return true
+	}
+
+	if checkSide(b.Left, b.Right, b.Op) {
+		return true
+	}
+	return checkSide(b.Right, b.Left, flipComparison(b.Op))
+}
+
+func flipComparison(op nixparse.TokenKind) nixparse.TokenKind {
+	switch op {
+	case nixparse.TokLt:
+		return nixparse.TokGt
+	case nixparse.TokGt:
+		return nixparse.TokLt
+	case nixparse.TokLeq:
+		return nixparse.TokGeq
+	case nixparse.TokGeq:
+		return nixparse.TokLeq
+	default:
+		return op
+	}
+}
+
+func (a *analyzer) checkListToAttrsMap(app *nixparse.AppExpr, arg nixparse.Expr) {
+	_, mapArgs, ok := matchCall(arg, "map")
+	if !ok || len(mapArgs) != 2 {
+		return
+	}
+	_, attrArgs, ok := matchCall(mapArgs[1], "attrNames")
+	if !ok || len(attrArgs) != 1 {
+		return
+	}
+	setExpr := attrArgs[0]
+	lam, ok := nixparse.UnwrapParen(mapArgs[0]).(*nixparse.LambdaExpr)
+	if !ok || lam.HasFormals || lam.Param == "" {
+		return
+	}
+	keyParam := lam.Param
+	body := nixparse.UnwrapParen(lam.Body)
+
+	var valExpr nixparse.Expr
+	// Pattern A: `{ name = k; value = expr; }`
+	if as, ok := body.(*nixparse.AttrSetExpr); ok && !as.Rec && !as.Legacy && len(as.Bindings) == 2 {
+		var nameVal, valueVal nixparse.Expr
+		for _, b := range as.Bindings {
+			ab, ok := b.(*nixparse.AttrBinding)
+			if !ok || len(ab.Path) != 1 || ab.Path[0].IsDynamic {
+				continue
+			}
+			switch ab.Path[0].Static {
+			case "name":
+				nameVal = ab.Value
+			case "value":
+				valueVal = ab.Value
+			}
+		}
+		if nameVal != nil && valueVal != nil && isIdentNamed(nameVal, keyParam) {
+			valExpr = valueVal
+		}
+	}
+	// Pattern B: `lib.nameValuePair k expr`
+	if valExpr == nil {
+		if _, nvpArgs, ok := matchCall(body, "nameValuePair"); ok && len(nvpArgs) == 2 && isIdentNamed(nvpArgs[0], keyParam) {
+			valExpr = nvpArgs[1]
+		}
+	}
+	if valExpr == nil {
+		return
+	}
+
+	// Build a clean deterministic replacement: `builtins.mapAttrs (k: _: <valExpr>) <set>`
+	// (If valExpr references `set.${k}` and set is a simple ident, we can even substitute a clean `v` param!)
+	valParam := "_"
+	valSrc := a.file.Slice(valExpr.GetSpan())
+	if setID, ok := nixparse.UnwrapParen(setExpr).(*nixparse.Ident); ok {
+		fv := freeVars(valExpr)
+		cand := "v"
+		if fv[cand] || cand == keyParam {
+			cand = "_v"
+		}
+		if !fv[cand] && cand != keyParam {
+			replaced, count := replaceAttrDynamicSelect(a.file, valExpr, setID.Name, keyParam, cand)
+			if count > 0 {
+				valParam = cand
+				valSrc = replaced
+			}
+		}
+	}
+	repl := a.maybeWrapExpr(fmt.Sprintf("builtins.mapAttrs (%s: %s: %s) %s", keyParam, valParam, valSrc, formatAsArg(a.file, setExpr)))
+	a.emit("PERF010", app.Span,
+		"`listToAttrs (map ... (attrNames s))` allocates key lists, temporary `{name; value;}` sets, and re-sorts bindings.",
+		fmt.Sprintf("Replace with native O(n) `%s`.", repl),
+		&Fix{
+			Title: "Replace `listToAttrs (map ... (attrNames s))` with `builtins.mapAttrs`",
+			Safe:  true,
+			Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+		})
+}
+
+// replaceAttrDynamicSelect replaces occurrences of `setName.${keyName}` inside root with `newIdent`.
+func replaceAttrDynamicSelect(f *nixparse.File, root nixparse.Expr, setName, keyName, newIdent string) (string, int) {
+	base := root.GetSpan().Start
+	var edits []TextEdit
+	nixparse.Walk(root, func(e nixparse.Expr) bool {
+		sel, ok := e.(*nixparse.SelectExpr)
+		if !ok || sel.Default != nil || len(sel.Path) != 1 || !sel.Path[0].IsDynamic {
+			return true
+		}
+		if isIdentNamed(sel.Target, setName) && isIdentNamed(sel.Path[0].Dynamic, keyName) {
+			edits = append(edits, TextEdit{
+				Start:       sel.Span.Start - base,
+				End:         sel.Span.End - base,
+				Replacement: newIdent,
+			})
+			return false
+		}
+		return true
+	})
+	if len(edits) == 0 {
+		return f.Slice(root.GetSpan()), 0
+	}
+	orig := []byte(f.Slice(root.GetSpan()))
+	out, n, _ := ApplyFixes(orig, []Diagnostic{{Fix: &Fix{Safe: true, Edits: edits}}}, false)
+	return string(out), n
+}
+
+func (a *analyzer) checkGenListElemAt(app *nixparse.AppExpr, fnArg, lenArg nixparse.Expr) {
+	_, lenArgs, ok := matchCall(lenArg, "length")
+	if !ok || len(lenArgs) != 1 {
+		return
+	}
+	listExpr := lenArgs[0]
+	listIdent, ok := nixparse.UnwrapParen(listExpr).(*nixparse.Ident)
+	if !ok {
+		return
+	}
+	lam, ok := nixparse.UnwrapParen(fnArg).(*nixparse.LambdaExpr)
+	if !ok || lam.HasFormals || lam.Param == "" {
+		return
+	}
+	idxParam := lam.Param
+
+	// Find all `elemAt listIdent idxParam` calls and count total references to idxParam in lam.Body.
+	var elemAtSpans []nixparse.Span
+	totalIdxRefs := 0
+	elemAtIdxRefs := 0
+	nixparse.Walk(lam.Body, func(e nixparse.Expr) bool {
+		if id, ok := e.(*nixparse.Ident); ok && id.Name == idxParam {
+			totalIdxRefs++
+			return true
+		}
+		if appNode, ok := e.(*nixparse.AppExpr); ok {
+			if _, eaArgs, ok := matchCall(appNode, "elemAt"); ok && len(eaArgs) == 2 {
+				if isIdentNamed(eaArgs[0], listIdent.Name) && isIdentNamed(eaArgs[1], idxParam) {
+					elemAtSpans = append(elemAtSpans, appNode.Span)
+					elemAtIdxRefs++
+					return false // don't double-count inside matched elemAt
+				}
+			}
+		}
+		return true
+	})
+
+	// If idxParam appears ONLY inside `elemAt xs i` calls, `builtins.map` is 100% equivalent!
+	if elemAtIdxRefs == 0 || totalIdxRefs != 0 {
+		return
+	}
+	fv := freeVars(lam.Body)
+	elemParam := "x"
+	if fv[elemParam] || elemParam == listIdent.Name {
+		elemParam = "_elem"
+	}
+	base := lam.Body.GetSpan().Start
+	var edits []TextEdit
+	for _, sp := range elemAtSpans {
+		edits = append(edits, TextEdit{
+			Start:       sp.Start - base,
+			End:         sp.End - base,
+			Replacement: elemParam,
+		})
+	}
+	bodySrc := []byte(a.file.Slice(lam.Body.GetSpan()))
+	rewrittenBody, _, _ := ApplyFixes(bodySrc, []Diagnostic{{Fix: &Fix{Safe: true, Edits: edits}}}, false)
+	repl := a.maybeWrapExpr(fmt.Sprintf("builtins.map (%s: %s) %s", elemParam, string(rewrittenBody), listIdent.Name))
+	a.emit("PERF012", app.Span,
+		"`genList (i: ... elemAt xs i ...) (length xs)` creates index thunks and repeated bounds checks instead of direct iteration.",
+		fmt.Sprintf("Replace with `%s`.", repl),
+		&Fix{
+			Title: "Replace `genList` + `elemAt` with `builtins.map`",
+			Safe:  true,
+			Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+		})
+}
+
+func (a *analyzer) checkImportNixpkgs(app *nixparse.AppExpr, args []nixparse.Expr) {
+	target := nixparse.UnwrapParen(args[0])
+	isNixpkgs := false
+	switch t := target.(type) {
+	case *nixparse.SearchPath:
+		if strings.HasPrefix(t.Raw, "<nixpkgs") {
+			isNixpkgs = true
+		}
+	case *nixparse.Ident:
+		if t.Name == "nixpkgs" {
+			isNixpkgs = true
+		}
+	case *nixparse.SelectExpr:
+		if p, ok := nixparse.StaticCallPath(t); ok {
+			if p == "inputs.nixpkgs" || p == "pkgs.path" || strings.HasSuffix(p, ".nixpkgs") {
+				isNixpkgs = true
+			}
+		}
+	}
+	if !isNixpkgs {
+		return
+	}
+	a.nixpkgsImports++
+	if a.loopDepth > 0 || a.innerLambdaDepth > 0 || a.nixpkgsImports >= 2 {
+		reason := "Multiple `import nixpkgs` instantiations in the same file"
+		if a.loopDepth > 0 {
+			reason = "`import nixpkgs` inside a map/filter/fold callback"
+		} else if a.innerLambdaDepth > 0 {
+			reason = "`import nixpkgs` inside a function body"
+		}
+		a.emit("PERF014", app.Span,
+			reason+" evaluates separate Nixpkgs fixpoints (50–250 MiB RSS each).",
+			"Instantiate `pkgs = import nixpkgs { ... }` once at the entry point and pass `pkgs` down as an argument.",
+			nil)
+	}
+}
+
+func (a *analyzer) checkPkgsExtend(app *nixparse.AppExpr, sel *nixparse.SelectExpr, method string, args []nixparse.Expr) {
+	target := nixparse.UnwrapParen(sel.Target)
+	// Case 1: Chained `(pkgs.extend a).extend b`
+	if innerApp, ok := target.(*nixparse.AppExpr); ok {
+		innerFn, _ := nixparse.FlattenApp(innerApp)
+		if innerSel, ok := nixparse.UnwrapParen(innerFn).(*nixparse.SelectExpr); ok && len(innerSel.Path) == 1 {
+			im := innerSel.Path[0].Static
+			if im == "extend" || im == "appendOverlays" {
+				a.emit("PERF015", app.Span,
+					fmt.Sprintf("Chained `.%s` after `.%s` evaluates the full Nixpkgs fixpoint multiple times.", method, im),
+					"Compose overlays into a single `pkgs.extend (lib.composeManyExtensions [ ... ])` or pass `overlays = [ ... ]` to `import nixpkgs`.",
+					nil)
+				return
+			}
+		}
+	}
+	// Case 2: Repeated `pkgs.extend` inside a file or inside a loop
+	isPkgsTarget := false
+	if id, ok := target.(*nixparse.Ident); ok && (id.Name == "pkgs" || strings.HasSuffix(id.Name, "Pkgs")) {
+		isPkgsTarget = true
+	} else if p, ok := nixparse.StaticCallPath(target); ok && strings.HasSuffix(p, ".pkgs") {
+		isPkgsTarget = true
+	}
+	if !isPkgsTarget {
+		return
+	}
+	a.pkgsExtends++
+	if a.loopDepth > 0 || a.pkgsExtends >= 2 {
+		msg := fmt.Sprintf("Repeated `pkgs.%s` in the same file re-evaluates the Nixpkgs fixpoint each time.", method)
+		if a.loopDepth > 0 {
+			msg = fmt.Sprintf("`pkgs.%s` inside a loop/map re-evaluates Nixpkgs per element.", method)
+		}
+		a.emit("PERF015", app.Span, msg,
+			"Apply overlays once via top-level `nixpkgs.overlays` or a single composed `pkgs.extend`.",
+			nil)
+	}
+}
+
+func (a *analyzer) checkLoopInvariantIO(app *nixparse.AppExpr, fnName string, args []nixparse.Expr) {
+	var isIO bool
+	switch fnName {
+	case "builtins.readFile", "builtins.readDir", "builtins.fromTOML", "import":
+		isIO = true
+	case "builtins.fromJSON":
+		// Flag `fromJSON (readFile ./const)` as a single finding rather than double-flagging.
+		if _, rfArgs, ok := matchCall(args[0], "readFile"); ok && len(rfArgs) == 1 && isStaticPathExpr(rfArgs[0]) {
+			a.emit("PERF021", app.Span,
+				"`builtins.fromJSON (builtins.readFile <const-path>)` inside a lambda re-reads and re-parses JSON on every call.",
+				"Hoist into a `let` binding outside the lambda so the file is parsed once.",
+				nil)
+			return
+		}
+		return
+	}
+	if !isIO {
+		return
+	}
+	// Avoid double-reporting `readFile` when parent (unwrapping parens) is `fromJSON` or `fromTOML`.
+	if fnName == "builtins.readFile" {
+		if pApp, ok := a.enclosingNonParenParent().(*nixparse.AppExpr); ok {
+			if pFn, ok := nixparse.StaticCallPath(pApp.Fn); ok && (pFn == "builtins.fromJSON" || pFn == "builtins.fromTOML") {
+				return
+			}
+		}
+	}
+	if isStaticPathExpr(args[0]) {
+		a.emit("PERF021", app.Span,
+			fmt.Sprintf("`%s` on constant path `%s` inside a loop/map callback re-executes on every iteration.", fnName, a.file.Slice(args[0].GetSpan())),
+			"Hoist this expression into a `let` binding outside the loop/lambda.",
+			nil)
+	}
+}
+
+func (a *analyzer) checkLibFlatten(app *nixparse.AppExpr, arg nixparse.Expr) {
+	// Pattern 1: `lib.flatten (map f xs)`
+	if _, mapArgs, ok := matchCall(arg, "map"); ok && len(mapArgs) == 2 {
+		var fix *Fix
+		suggestion := "If `f` returns 1-level lists, replace with native `builtins.concatMap` (10x–50x faster than pure-Nix `lib.flatten`)."
+		if lam, ok := nixparse.UnwrapParen(mapArgs[0]).(*nixparse.LambdaExpr); ok {
+			if bodyList, ok := nixparse.UnwrapParen(lam.Body).(*nixparse.ListExpr); ok && isProvablyFlatList(bodyList) {
+				repl := a.maybeWrapExpr(fmt.Sprintf("builtins.concatMap %s %s", formatAsArg(a.file, mapArgs[0]), formatAsArg(a.file, mapArgs[1])))
+				suggestion = fmt.Sprintf("Replace with native `%s`.", repl)
+				fix = &Fix{
+					Title: "Replace `lib.flatten (map ...)` with `builtins.concatMap`",
+					Safe:  true,
+					Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+				}
+			}
+		}
+		a.emit("PERF023", app.Span,
+			"`lib.flatten (map ...)` recursively flattens in pure Nix instead of using the native C++ `builtins.concatMap` primop.",
+			suggestion, fix)
+		return
+	}
+
+	// Pattern 2: `lib.flatten [ [a b] [c d] ]`
+	if outerList, ok := nixparse.UnwrapParen(arg).(*nixparse.ListExpr); ok && len(outerList.Elems) >= 2 {
+		allFlatSublists := true
+		for _, el := range outerList.Elems {
+			sub, ok := nixparse.UnwrapParen(el).(*nixparse.ListExpr)
+			if !ok || !isProvablyFlatList(sub) {
+				allFlatSublists = false
+				break
+			}
+		}
+		if allFlatSublists {
+			repl := a.maybeWrapExpr("builtins.concatLists " + formatAsArg(a.file, arg))
+			a.emit("PERF023", app.Span,
+				"`lib.flatten` on a 2-level list literal runs pure-Nix recursion instead of native `builtins.concatLists`.",
+				fmt.Sprintf("Replace with `%s`.", repl),
+				&Fix{
+					Title: "Replace `lib.flatten` with `builtins.concatLists`",
+					Safe:  true,
+					Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+				})
+		}
+	}
+}
+
+func isProvablyFlatList(l *nixparse.ListExpr) bool {
+	for _, el := range l.Elems {
+		switch nixparse.UnwrapParen(el).(type) {
+		case *nixparse.IntLit, *nixparse.FloatLit, *nixparse.StringExpr,
+			*nixparse.PathExpr, *nixparse.AttrSetExpr:
+			continue
+		case *nixparse.BinaryExpr:
+			b := nixparse.UnwrapParen(el).(*nixparse.BinaryExpr)
+			if b.Op == nixparse.TokPlus || b.Op == nixparse.TokMinus || b.Op == nixparse.TokStar || b.Op == nixparse.TokSlash {
+				continue
+			}
+			return false
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (a *analyzer) checkWith(w *nixparse.WithExpr) {
+	if a.withDepth > 0 {
+		a.emit("PERF018", w.Span,
+			"Nested `with` scope chains dynamic attribute lookups and pins multiple attrsets in closures.",
+			"Replace nested `with` with explicit `let inherit (...) ...; in` bindings.",
+			nil)
+		return
+	}
+	if a.loopDepth > 0 {
+		a.emit("PERF018", w.Span,
+			"`with` inside a loop/traversal callback performs dynamic attribute lookups on every iteration.",
+			"Use explicit attribute selection (`x.attr`) or `let inherit (...) ...; in` bindings.",
+			nil)
+		return
+	}
+	body := nixparse.UnwrapParen(w.Body)
+	// Allow idiomatic flat lists of package/identifier names: `with pkgs; [ git curl jq ... ]`.
+	if listLit, ok := body.(*nixparse.ListExpr); ok && isSimpleIdentList(listLit) {
+		return
+	}
+	startLn, endLn := a.file.SpanLines(w.Body.GetSpan())
+	lineSpan := endLn - startLn + 1
+	_, isLambda := body.(*nixparse.LambdaExpr)
+	if isLambda || (lineSpan > 60 && containsLambda(body)) {
+		a.emit("PERF018", w.Span,
+			fmt.Sprintf("Wide `with` scope (%d lines) wrapping closures forces dynamic lookups (`nrLookups`) and retains the namespace in closure environments.", lineSpan),
+			"Replace with explicit `let inherit (ns) ...; in` or qualified references.",
+			nil)
+	}
+}
+
+func isSimpleIdentList(l *nixparse.ListExpr) bool {
+	for _, el := range l.Elems {
+		switch nixparse.UnwrapParen(el).(type) {
+		case *nixparse.Ident, *nixparse.SelectExpr:
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func containsLambda(e nixparse.Expr) bool {
+	found := false
+	nixparse.Walk(e, func(n nixparse.Expr) bool {
+		if found {
+			return false
+		}
+		if _, ok := n.(*nixparse.LambdaExpr); ok {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func (a *analyzer) checkAttrSet(as *nixparse.AttrSetExpr) {
+	if !as.Rec || as.Legacy {
+		return
+	}
+	// Check PERF019: unnecessary `rec` with no self-references.
+	if len(as.Bindings) == 0 {
+		a.emitUnnecessaryRec(as)
+		return
+	}
+	// Conservative checks: skip if dynamic attr names exist or `with` exists inside bindings.
+	for _, b := range as.Bindings {
+		switch nb := b.(type) {
+		case *nixparse.AttrBinding:
+			if len(nb.Path) == 0 || nb.Path[0].IsDynamic {
+				return
+			}
+		case *nixparse.InheritBinding:
+			for _, seg := range nb.Attrs {
+				if seg.IsDynamic {
+					return
+				}
+			}
+		}
+	}
+	if !recSetHasSelfRef(as) {
+		a.emitUnnecessaryRec(as)
+	}
+}
+
+func (a *analyzer) emitUnnecessaryRec(as *nixparse.AttrSetExpr) {
+	// Delete `rec` and any single space between `rec` and `{`.
+	end := as.RecSpan.End
+	for end < len(a.file.Src) && (a.file.Src[end] == ' ' || a.file.Src[end] == '\t') {
+		end++
+	}
+	a.emit("PERF019", as.RecSpan,
+		"Unnecessary `rec` attribute set: no binding references a sibling attribute.",
+		"Remove `rec` to avoid allocating a recursive environment frame.",
+		&Fix{
+			Title: "Remove unnecessary `rec` keyword",
+			Safe:  true,
+			Edits: []TextEdit{{Start: as.RecSpan.Start, End: end, Replacement: ""}},
+		})
+}
+
+func recSetHasSelfRef(as *nixparse.AttrSetExpr) bool {
+	defined := make(map[string]bool, len(as.Bindings))
+	addBindingNames(as.Bindings, defined)
+	if len(defined) == 0 {
+		return false
+	}
+	for _, b := range as.Bindings {
+		switch nb := b.(type) {
+		case *nixparse.AttrBinding:
+			for _, seg := range nb.Path {
+				if seg.IsDynamic {
+					for v := range freeVars(seg.Dynamic) {
+						if defined[v] {
+							return true
+						}
+					}
+				}
+			}
+			for v := range freeVars(nb.Value) {
+				if defined[v] {
+					return true
+				}
+			}
+		case *nixparse.InheritBinding:
+			if nb.From != nil {
+				for v := range freeVars(nb.From) {
+					if defined[v] {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (a *analyzer) checkString(s *nixparse.StringExpr) {
+	// PERF016: `"${./.}"` copies unfiltered repo root into store!
+	for _, p := range s.Parts {
+		if !p.IsExpr {
+			continue
+		}
+		if pe, ok := nixparse.UnwrapParen(p.Expr).(*nixparse.PathExpr); ok {
+			if lit, static := pe.StaticPath(); static && isRootSelfPath(lit) {
+				a.emit("PERF016", p.Span,
+					"Interpolating `${./.}` copies the entire unfiltered directory into the Nix store.",
+					"Use `lib.cleanSource ./.`, `lib.fileset.toSource`, or a subdirectory path instead.",
+					nil)
+			}
+		}
+	}
+}
+
+func matchCall(e nixparse.Expr, shortName string) (string, []nixparse.Expr, bool) {
+	fn, args := nixparse.FlattenApp(e)
+	full, ok := nixparse.StaticCallPath(fn)
+	if !ok {
+		return "", nil, false
+	}
+	if full == shortName || full == "builtins."+shortName || full == "lib."+shortName ||
+		strings.HasSuffix(full, "."+shortName) && (strings.HasPrefix(full, "lib.") || strings.HasPrefix(full, "builtins.")) {
+		return full, args, true
+	}
+	return "", nil, false
+}
+
+func isStaticPathExpr(e nixparse.Expr) bool {
+	p, ok := nixparse.UnwrapParen(e).(*nixparse.PathExpr)
+	if !ok {
+		return false
+	}
+	_, static := p.StaticPath()
+	return static
+}
+
+func isRootSelfPath(lit string) bool {
+	return lit == "./." || lit == "./"
+}
+
+func isRootOrParentPath(lit string) bool {
+	return lit == "./." || lit == "./" || lit == "../." || lit == "../" || lit == "../.."
+}
+
+func isMkDerivationFn(full string) bool {
+	s := shortFnName(full)
+	switch s {
+	case "mkDerivation", "buildGoModule", "buildRustPackage", "buildPythonPackage", "buildPythonApplication":
+		return true
+	}
+	return false
+}
+
+func findDerivationCall(e nixparse.Expr) string {
+	found := ""
+	nixparse.Walk(e, func(node nixparse.Expr) bool {
+		if found != "" {
+			return false
+		}
+		app, ok := node.(*nixparse.AppExpr)
+		if !ok {
+			return true
+		}
+		fn, _ := nixparse.FlattenApp(app)
+		full, ok := nixparse.StaticCallPath(fn)
+		if !ok {
+			return true
+		}
+		switch shortFnName(full) {
+		case "runCommand", "runCommandLocal", "runCommandCC", "runCommandNoCC",
+			"writeText", "writeTextFile", "writeScript", "writeShellScript", "writeShellScriptBin",
+			"mkDerivation", "derivation", "derivationStrict",
+			"fetchurl", "fetchFromGitHub", "fetchzip", "fetchgit",
+			"symlinkJoin", "buildEnv", "substituteAll":
+			found = full
+			return false
+		}
+		return true
+	})
+	return found
+}

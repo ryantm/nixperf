@@ -1,0 +1,7 @@
+/nixperf
+/result
+/result-*
+*.prof
+*.out
+coverage.txt
+.direnv/

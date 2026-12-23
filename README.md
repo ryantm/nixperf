@@ -1,0 +1,129 @@
+# nixperf
+
+**`nixperf`** is a fast, zero-dependency Go CLI designed for **LLMs and Nix engineers** to measure, diagnose, lint, and optimize Nix expressions for **evaluation time, CPU, and memory usage**.
+
+## Key Capabilities
+
+1. **LLM-Digestible Evaluation Traces (`nixperf profile`)**
+   - Combines OS-level `getrusage` (**wall time, user/sys CPU, peak RSS**), Nix evaluator stats (`NIX_SHOW_STATS`, `NIX_COUNT_CALLS`: **GC time/fraction, GC total allocated bytes, values/sets/lists/envs/symbols breakdown, thunks, `//` copy counts, `++` concats, primop & function counts**), **folded flamegraph call stacks**, optional **nanosecond `--trace-function-calls`**, and **Import From Derivation (IFD)** detection.
+   - Normalizes `/nix/store/<hash>-<name>/...` store paths, collapses recursive stack cycles (`[x200]`), attributes nixpkgs/library time back to **user-code boundary callers**, embeds inline source snippets, and automatically flags runtime anomalies (`RT001`–`RT010`).
+   - Supports multi-run median benchmarking (`-runs N -warmup W`) and automatic exact-call resampling (`freq=0`) for fast sub-350ms evaluations without biasing wall/RSS numbers.
+
+2. **Combined Static + Dynamic Optimization Dossier (`nixperf optimize`)**
+   - Profiles your Nix evaluation, automatically discovers user-code `.nix` files in the hot call paths, lints them, and **cross-references static pathological patterns directly with measured runtime hotspots**.
+
+3. **Before/After Verification & CI Regression Gating (`nixperf compare`)**
+   - Diffs two profile JSON snapshots across wall time, CPU, GC, peak RSS, GC allocations, thunks, `//` copies, `++` concats, resolved/new anomalies, and flamegraph hotspot shifts.
+   - Optional CI gates (`-max-time-regression`, `-max-rss-regression`, `-max-alloc-regression`).
+
+4. **Ultra-Fast Static Linter & Deterministic Auto-Fixer (`nixperf lint`)**
+   - Hand-written zero-dependency Nix lexer/parser + single-pass parallel AST analyzer scanning **>140 MiB/s** (2,800+ `nixpkgs` files in ~130ms).
+   - Detects **24 pathological Nix patterns (`PERF001`–`PERF024`)** covering $O(n^2)$ folds (`++`, `//`, `+`, `recursiveUpdate`), `elem`-in-loop, `length (filter ...)`, `head (filter ...)`, `concatLists (map ...)`, `elem k (attrNames s)`, `listToAttrs (map ... (attrNames s))`, `genList` + `elemAt`, lazy `foldr` numeric accumulators, repeated `import nixpkgs`, chained/repeated `pkgs.extend`, unfiltered `./.` store copies, IFD, nested/loop `with`, unnecessary `rec`, root `readDir`, loop-invariant I/O, `mkDerivation rec`, `lib.flatten`, and chained `replaceStrings`.
+   - Applies **semantics-preserving deterministic auto-fixes** (`-fix`, `-fix-dry-run`, `-diff`) for 12 rules.
+   - CI-ready outputs: `text`, `llm` (Markdown), `json`, `sarif` (SARIF 2.1.0), and `github` (GitHub Actions annotations).
+
+---
+
+## Quick Start
+
+### Build & Run
+
+```bash
+# With Go (zero external dependencies)
+go build -o nixperf ./cmd/nixperf
+
+# Or with Nix flakes
+nix run . -- --help
+```
+
+### 1. Fast CI Lint & Deterministic Auto-Fix
+
+```bash
+# Lint a repository (exits 1 on warning/error by default)
+nixperf lint .
+
+# Preview deterministic fixes as a unified diff
+nixperf lint -fix-dry-run -diff .
+
+# Apply safe deterministic fixes in place
+nixperf lint -fix .
+
+# Output SARIF 2.1.0 for GitHub Code Scanning or GitHub Actions annotations
+nixperf lint -format sarif . > nixperf.sarif
+nixperf lint -format github .
+
+# LLM-friendly Markdown report
+nixperf lint -format llm .
+```
+
+### 2. Profile a Nix Evaluation (LLM-Digestible Trace)
+
+```bash
+# Profile a flake output (disables eval-cache by default for honest measurement)
+nixperf profile -json-out before.json .#packages.x86_64-linux.default
+
+# Profile a file or inline expression with 3 runs (median) and exact call trace
+nixperf profile -runs 3 -trace-calls -file testdata/pathological.nix
+
+# Pass arbitrary extra flags to `nix eval` after `--`
+nixperf profile .#nixosConfigurations.myhost.config.system.build.toplevel -- --raw
+```
+
+### 3. Combined Static + Dynamic Optimization Dossier
+
+```bash
+nixperf optimize -save-baseline before.json -file testdata/pathological.nix
+```
+
+### 4. Verify Optimization Gains
+
+```bash
+nixperf profile -file testdata/pathological.nix -json-out after.json >/dev/null
+nixperf compare before.json after.json
+
+# With CI regression gates
+nixperf compare -max-time-regression 10 -max-rss-regression 10 before.json after.json
+```
+
+### 5. Inspect Rules
+
+```bash
+nixperf rules
+nixperf rules PERF001
+nixperf rules -format llm
+```
+
+---
+
+## Inline Suppressions
+
+Suppress false positives or intentional cases with comments:
+
+```nix
+# nixperf: ignore[PERF018]
+with pkgs; ...
+
+let x = rec { a = 1; }; # nixperf: ignore[unnecessary-rec]
+in x
+
+# At top of file:
+# nixperf: ignore-file[PERF019,PERF022]
+```
+
+---
+
+## GitHub Actions CI Example
+
+```yaml
+name: Nix Performance Lint
+on: [pull_request, push]
+jobs:
+  nixperf-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@main
+      - run: nix run github:ryantm/nixperf -- lint -format github -fail-on warning .
+```
+
+See [docs/LLM_WORKFLOW.md](docs/LLM_WORKFLOW.md) for the recommended autonomous LLM optimization loop.

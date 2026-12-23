@@ -1,0 +1,98 @@
+package profile
+
+import (
+	"context"
+	"os/exec"
+	"strings"
+	"testing"
+)
+
+func TestFlamegraphParsingAndBoundaryAttribution(t *testing.T) {
+	folded := strings.Join([]string{
+		"/repo/flake.nix:10:5:mkApp;/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixpkgs/lib/lists.nix:42:3:foldl';/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixpkgs/lib/lists.nix:42:3:foldl';/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixpkgs/lib/lists.nix:42:3:foldl' 80",
+		"/repo/modules/foo.nix:25:9:buildSet;/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-source/lib/attrsets.nix:100:1:recursiveUpdate 20",
+	}, "\n")
+
+	fg := ParseFlamegraph([]byte(folded), "/repo", 99, 10)
+	if fg.TotalSamples != 100 {
+		t.Fatalf("expected 100 samples, got %d", fg.TotalSamples)
+	}
+	if len(fg.UserHotspots) != 2 {
+		t.Fatalf("expected 2 user hotspots, got %d: %+v", len(fg.UserHotspots), fg.UserHotspots)
+	}
+	if fg.UserHotspots[0].Display != "flake.nix:10:5:mkApp" || fg.UserHotspots[0].BoundarySamples != 80 {
+		t.Fatalf("unexpected top user hotspot: %+v", fg.UserHotspots[0])
+	}
+	if !strings.Contains(fg.TopCallPaths[0].Path, "[x3]") {
+		t.Fatalf("expected recursion collapse [x3] in call path, got %q", fg.TopCallPaths[0].Path)
+	}
+	if !strings.Contains(fg.TopCallPaths[0].Path, "<nixpkgs>/lib/lists.nix") {
+		t.Fatalf("expected normalized store path in call path, got %q", fg.TopCallPaths[0].Path)
+	}
+}
+
+func TestLiveProfileQuadraticVsOptimized(t *testing.T) {
+	if _, err := exec.LookPath("nix"); err != nil {
+		t.Skip("nix not in PATH")
+	}
+
+	// Pathological quadratic `//` fold over 600 keys
+	badExpr := `let xs = builtins.genList (i: { "k${toString i}" = i; }) 600; in builtins.length (builtins.attrNames (builtins.foldl' (acc: x: acc // x) {} xs))`
+	// Optimized O(n) listToAttrs
+	goodExpr := `let xs = builtins.genList (i: { name = "k${toString i}"; value = i; }) 600; in builtins.length (builtins.attrNames (builtins.listToAttrs xs))`
+
+	badRes, err := Run(context.Background(), Options{
+		Expr:         badExpr,
+		Freq:         99,
+		AutoResample: true,
+		TraceIFD:     true,
+		TraceCalls:   true,
+	})
+	if err != nil {
+		t.Fatalf("profile badExpr failed: %v", err)
+	}
+	if badRes.ExitCode != 0 {
+		t.Fatalf("badExpr exited %d: %s", badRes.ExitCode, badRes.StderrPreview)
+	}
+	if badRes.NixStats == nil {
+		t.Fatalf("expected NixStats to be populated")
+	}
+	if badRes.NixStats.NrOpUpdates < 500 || badRes.Derived.OpUpdateCopyRatio < 25 {
+		t.Fatalf("expected high // copy ratio on quadratic fold, got updates=%d ratio=%.1f",
+			badRes.NixStats.NrOpUpdates, badRes.Derived.OpUpdateCopyRatio)
+	}
+	if badRes.CallTrace == nil || badRes.CallTrace.TotalEvents == 0 {
+		t.Errorf("expected CallTrace events when TraceCalls=true")
+	}
+	hasRT001 := false
+	for _, an := range badRes.Anomalies {
+		if an.Code == "RT001" {
+			hasRT001 = true
+		}
+	}
+	if !hasRT001 {
+		t.Errorf("expected RT001 anomaly for quadratic // fold, got %+v", badRes.Anomalies)
+	}
+
+	goodRes, err := Run(context.Background(), Options{
+		Expr:         goodExpr,
+		Freq:         99,
+		AutoResample: true,
+		TraceIFD:     true,
+	})
+	if err != nil {
+		t.Fatalf("profile goodExpr failed: %v", err)
+	}
+	if goodRes.NixStats.NrOpUpdateValuesCopied >= badRes.NixStats.NrOpUpdateValuesCopied {
+		t.Errorf("expected optimized version to copy fewer values: bad=%d good=%d",
+			badRes.NixStats.NrOpUpdateValuesCopied, goodRes.NixStats.NrOpUpdateValuesCopied)
+	}
+	t.Logf("Quadratic // copied %d values (%.2f MiB GC) vs listToAttrs copied %d values (%.2f MiB GC)",
+		badRes.NixStats.NrOpUpdateValuesCopied, bytesToMiB(badRes.Derived.GCTotalBytes),
+		goodRes.NixStats.NrOpUpdateValuesCopied, bytesToMiB(goodRes.Derived.GCTotalBytes))
+
+	llmReport := FormatLLM(badRes)
+	if !strings.Contains(llmReport, "RT001") || !strings.Contains(llmReport, "Headline Metrics") {
+		t.Errorf("unexpected LLM report output:\n%s", llmReport)
+	}
+}
