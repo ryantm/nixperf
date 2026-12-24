@@ -36,10 +36,10 @@ func TestLiveProfileQuadraticVsOptimized(t *testing.T) {
 		t.Skip("nix not in PATH")
 	}
 
-	// Pathological quadratic `//` fold over 600 keys
-	badExpr := `let xs = builtins.genList (i: { "k${toString i}" = i; }) 600; in builtins.length (builtins.attrNames (builtins.foldl' (acc: x: acc // x) {} xs))`
+	// Pathological quadratic `//` fold over 1200 keys
+	badExpr := `let xs = builtins.genList (i: { "k${toString i}" = i; }) 1200; in builtins.length (builtins.attrNames (builtins.foldl' (acc: x: acc // x) {} xs))`
 	// Optimized O(n) listToAttrs
-	goodExpr := `let xs = builtins.genList (i: { name = "k${toString i}"; value = i; }) 600; in builtins.length (builtins.attrNames (builtins.listToAttrs xs))`
+	goodExpr := `let xs = builtins.genList (i: { name = "k${toString i}"; value = i; }) 1200; in builtins.length (builtins.attrNames (builtins.listToAttrs xs))`
 
 	badRes, err := Run(context.Background(), Options{
 		Expr:         badExpr,
@@ -92,7 +92,7 @@ func TestLiveProfileQuadraticVsOptimized(t *testing.T) {
 		goodRes.NixStats.NrOpUpdateValuesCopied, bytesToMiB(goodRes.Derived.GCTotalBytes))
 
 	llmReport := FormatLLM(badRes)
-	if !strings.Contains(llmReport, "RT001") || !strings.Contains(llmReport, "Headline Metrics") {
+	if !strings.Contains(llmReport, "RT001") || !strings.Contains(llmReport, AnomalyDocURL("RT001")) || !strings.Contains(llmReport, "Headline Metrics") {
 		t.Errorf("unexpected LLM report output:\n%s", llmReport)
 	}
 }
