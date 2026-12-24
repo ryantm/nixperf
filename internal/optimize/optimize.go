@@ -229,8 +229,12 @@ func FormatLLM(rep *Report) string {
 			if d.Fix != nil && d.Fix.Safe {
 				fixNote = " **[deterministic auto-fix available via `nixperf lint --fix`]**"
 			}
-			fmt.Fprintf(&b, "%d. **`%s` (%s)** at `%s:%d:%d` — **%.1f%% runtime share** (`%s`)%s\n",
-				i+1, d.RuleID, d.RuleName, d.File, d.Line, d.Col, cf.RuntimePct, cf.HotFrame, fixNote)
+			docsURL := d.DocsURL
+			if docsURL == "" {
+				docsURL = lint.RuleDocURL(d.RuleID)
+			}
+			fmt.Fprintf(&b, "%d. **[`%s`](%s) (%s)** at `%s:%d:%d` — **%.1f%% runtime share** (`%s`)%s\n",
+				i+1, d.RuleID, docsURL, d.RuleName, d.File, d.Line, d.Col, cf.RuntimePct, cf.HotFrame, fixNote)
 			fmt.Fprintf(&b, "   - **Issue**: %s\n", d.Message)
 			if d.Snippet != "" {
 				fmt.Fprintf(&b, "   - **Code**: `%s`\n", d.Snippet)
@@ -251,8 +255,12 @@ func FormatLLM(rep *Report) string {
 			if d.Fix != nil && d.Fix.Safe {
 				fixNote = " [autofix]"
 			}
-			fmt.Fprintf(&b, "- `[%s/%s]` `%s:%d:%d`%s: %s -> %s\n",
-				d.RuleID, d.RuleName, d.File, d.Line, d.Col, fixNote, d.Message, d.Suggestion)
+			docsURL := d.DocsURL
+			if docsURL == "" {
+				docsURL = lint.RuleDocURL(d.RuleID)
+			}
+			fmt.Fprintf(&b, "- [[`%s`](%s)/%s] `%s:%d:%d`%s: %s -> %s\n",
+				d.RuleID, docsURL, d.RuleName, d.File, d.Line, d.Col, fixNote, d.Message, d.Suggestion)
 		}
 		if len(rep.StaticFindings) > limit {
 			fmt.Fprintf(&b, "- *... and %d more (run `nixperf lint --format llm` for full list)*\n", len(rep.StaticFindings)-limit)

@@ -59,6 +59,14 @@ type Fix struct {
 	Edits []TextEdit `json:"edits"`
 }
 
+// DocsBaseURL is the published documentation root for nixperf (generated with mmdoc).
+const DocsBaseURL = "https://ryantm.github.io/nixperf"
+
+// RuleDocURL returns the documentation webpage URL explaining a lint rule (e.g. PERF001).
+func RuleDocURL(id string) string {
+	return DocsBaseURL + "/rules/" + strings.ToLower(strings.TrimSpace(id)) + "/"
+}
+
 // Diagnostic represents a single lint finding in a Nix file.
 type Diagnostic struct {
 	File       string        `json:"file"`
@@ -74,6 +82,7 @@ type Diagnostic struct {
 	Message    string        `json:"message"`
 	Impact     string        `json:"impact"`
 	Suggestion string        `json:"suggestion"`
+	DocsURL    string        `json:"docs_url,omitempty"`
 	Snippet    string        `json:"snippet,omitempty"`
 	Fix        *Fix          `json:"fix,omitempty"`
 }
@@ -86,6 +95,7 @@ type RuleMeta struct {
 	Severity    Severity `json:"severity"`
 	Category    string   `json:"category"`
 	AutoFixable bool     `json:"auto_fixable"`
+	DocsURL     string   `json:"docs_url"`
 	Summary     string   `json:"summary"`
 	Impact      string   `json:"impact"`
 	FixGuide    string   `json:"fix_guide"`
@@ -492,7 +502,9 @@ var catalogByName map[string]RuleMeta
 func init() {
 	catalogByID = make(map[string]RuleMeta, len(catalog))
 	catalogByName = make(map[string]RuleMeta, len(catalog))
-	for _, r := range catalog {
+	for i := range catalog {
+		catalog[i].DocsURL = RuleDocURL(catalog[i].ID)
+		r := catalog[i]
 		catalogByID[r.ID] = r
 		catalogByName[r.Name] = r
 	}

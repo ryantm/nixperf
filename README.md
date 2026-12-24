@@ -2,6 +2,10 @@
 
 **`nixperf`** is a fast, zero-dependency Go CLI designed for **LLMs and Nix engineers** to measure, diagnose, lint, and optimize Nix expressions for **evaluation time, CPU, and memory usage**.
 
+- **Documentation & Rule Reference**: https://ryantm.github.io/nixperf/ (built with [mmdoc](https://github.com/ryantm/mmdoc) — also available as agent-friendly [`llms.txt`](https://ryantm.github.io/nixperf/llms.txt) and [`llms-full.txt`](https://ryantm.github.io/nixperf/llms-full.txt))
+- **Rule Explanations**: https://ryantm.github.io/nixperf/rules/ (`PERF001`–`PERF030`)
+- **Runtime Anomalies**: https://ryantm.github.io/nixperf/anomalies/ (`RT001`–`RT010`)
+
 ## Key Capabilities
 
 1. **LLM-Digestible Evaluation Traces (`nixperf profile`)**
@@ -126,4 +130,4 @@ jobs:
       - run: nix run github:ryantm/nixperf -- lint -format github -fail-on warning .
 ```
 
-See [docs/LLM_WORKFLOW.md](docs/LLM_WORKFLOW.md) for the recommended autonomous LLM optimization loop.
+See [docs/llm-workflow.md](docs/llm-workflow.md) (or https://ryantm.github.io/nixperf/llm-workflow/) for the recommended autonomous LLM optimization loop.

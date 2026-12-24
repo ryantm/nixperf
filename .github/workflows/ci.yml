@@ -1,0 +1,17 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: DeterminateSystems/nix-installer-action@main
+      - name: Run nix flake check
+        run: nix flake check
+      - name: Run full Go test suite (with live Nix eval integration tests)
+        run: nix develop --command bash -c 'go vet ./... && go test -count=1 ./...'

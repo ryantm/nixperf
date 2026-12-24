@@ -26,6 +26,13 @@ func FormatText(res *RunResult) string {
 		if d.Suggestion != "" {
 			fmt.Fprintf(&b, "    = suggestion: %s\n", d.Suggestion)
 		}
+		docsURL := d.DocsURL
+		if docsURL == "" && d.RuleID != "" {
+			docsURL = RuleDocURL(d.RuleID)
+		}
+		if docsURL != "" {
+			fmt.Fprintf(&b, "    = docs: %s\n", docsURL)
+		}
 	}
 	for _, diff := range res.Diffs {
 		b.WriteString("\n")
@@ -72,7 +79,11 @@ func FormatLLM(res *RunResult) string {
 		}
 		fmt.Fprintf(&b, "## %s (%d)\n\n", strings.ToUpper(sev.String()), len(group))
 		for _, d := range group {
-			fmt.Fprintf(&b, "### `%s` (%s) at `%s:%d:%d`\n", d.RuleID, d.RuleName, d.File, d.Line, d.Col)
+			docsURL := d.DocsURL
+			if docsURL == "" {
+				docsURL = RuleDocURL(d.RuleID)
+			}
+			fmt.Fprintf(&b, "### [`%s`](%s) (%s) at `%s:%d:%d`\n", d.RuleID, docsURL, d.RuleName, d.File, d.Line, d.Col)
 			fmt.Fprintf(&b, "- **Issue**: %s\n", d.Message)
 			fmt.Fprintf(&b, "- **Eval impact**: %s\n", d.Impact)
 			if d.Snippet != "" {
@@ -128,7 +139,11 @@ func FormatGitHub(res *RunResult) string {
 		case SeverityWarning:
 			lvl = "warning"
 		}
-		msg := strings.ReplaceAll(d.Message+" — "+d.Suggestion, "\n", " ")
+		docsURL := d.DocsURL
+		if docsURL == "" {
+			docsURL = RuleDocURL(d.RuleID)
+		}
+		msg := strings.ReplaceAll(d.Message+" — "+d.Suggestion+" (docs: "+docsURL+")", "\n", " ")
 		fmt.Fprintf(&b, "::%s file=%s,line=%d,col=%d,endLine=%d,endColumn=%d,title=%s (%s)::%s\n",
 			lvl, d.File, d.Line, d.Col, d.EndLine, d.EndCol, d.RuleID, d.RuleName, msg)
 	}
@@ -146,6 +161,7 @@ func FormatSARIF(res *RunResult) (string, error) {
 		ShortDescription sarifMsg `json:"shortDescription"`
 		FullDescription  sarifMsg `json:"fullDescription"`
 		Help             sarifMsg `json:"help"`
+		HelpURI          string   `json:"helpUri,omitempty"`
 	}
 	type sarifRegion struct {
 		StartLine   int `json:"startLine"`
@@ -170,8 +186,9 @@ func FormatSARIF(res *RunResult) (string, error) {
 		Locations []sarifLoc `json:"locations"`
 	}
 	type sarifDriver struct {
-		Name  string      `json:"name"`
-		Rules []sarifRule `json:"rules"`
+		Name           string      `json:"name"`
+		InformationURI string      `json:"informationUri,omitempty"`
+		Rules          []sarifRule `json:"rules"`
 	}
 	type sarifTool struct {
 		Driver sarifDriver `json:"driver"`
@@ -194,6 +211,7 @@ func FormatSARIF(res *RunResult) (string, error) {
 			ShortDescription: sarifMsg{Text: r.Title},
 			FullDescription:  sarifMsg{Text: r.Summary + " " + r.Impact},
 			Help:             sarifMsg{Text: r.FixGuide},
+			HelpURI:          r.DocsURL,
 		})
 	}
 	results := make([]sarifResult, 0, len(res.Diagnostics))
@@ -228,8 +246,9 @@ func FormatSARIF(res *RunResult) (string, error) {
 		Runs: []sarifRun{{
 			Tool: sarifTool{
 				Driver: sarifDriver{
-					Name:  "nixperf",
-					Rules: rules,
+					Name:           "nixperf",
+					InformationURI: DocsBaseURL + "/",
+					Rules:          rules,
 				},
 			},
 			Results: results,

@@ -5,6 +5,14 @@ import (
 	"strings"
 )
 
+// DocsBaseURL is the published documentation root for nixperf (generated with mmdoc).
+const DocsBaseURL = "https://ryantm.github.io/nixperf"
+
+// AnomalyDocURL returns the documentation webpage URL explaining a runtime anomaly (e.g. RT001).
+func AnomalyDocURL(code string) string {
+	return DocsBaseURL + "/anomalies/" + strings.ToLower(strings.TrimSpace(code)) + "/"
+}
+
 // Anomaly represents an automatically detected runtime performance bottleneck.
 type Anomaly struct {
 	Code       string `json:"code"`
@@ -12,6 +20,7 @@ type Anomaly struct {
 	Title      string `json:"title"`
 	Evidence   string `json:"evidence"`
 	Suggestion string `json:"suggestion"`
+	DocsURL    string `json:"docs_url,omitempty"`
 }
 
 // DetectAnomalies analyzes OS metrics, Nix evaluator stats, flamegraph samples, and call traces
@@ -19,7 +28,12 @@ type Anomaly struct {
 func DetectAnomalies(r *ProfileResult) []Anomaly {
 	var out []Anomaly
 	if r == nil {
-		return out
+		for i := range out {
+		if out[i].DocsURL == "" && out[i].Code != "" {
+			out[i].DocsURL = AnomalyDocURL(out[i].Code)
+		}
+	}
+	return out
 	}
 
 	s := r.NixStats
@@ -196,6 +210,11 @@ func DetectAnomalies(r *ProfileResult) []Anomaly {
 		}
 	}
 
+	for i := range out {
+		if out[i].DocsURL == "" && out[i].Code != "" {
+			out[i].DocsURL = AnomalyDocURL(out[i].Code)
+		}
+	}
 	return out
 }
 

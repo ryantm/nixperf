@@ -75,7 +75,11 @@ func FormatLLM(r *ProfileResult) string {
 		b.WriteString("No major runtime anomalies triggered automatic thresholds.\n\n")
 	} else {
 		for _, an := range r.Anomalies {
-			fmt.Fprintf(&b, "- **[%s] `%s` %s**\n", strings.ToUpper(an.Severity), an.Code, an.Title)
+			docsURL := an.DocsURL
+			if docsURL == "" && an.Code != "" {
+				docsURL = AnomalyDocURL(an.Code)
+			}
+			fmt.Fprintf(&b, "- **[%s] [`%s`](%s) %s**\n", strings.ToUpper(an.Severity), an.Code, docsURL, an.Title)
 			fmt.Fprintf(&b, "  - *Evidence*: %s\n", an.Evidence)
 			fmt.Fprintf(&b, "  - *Action*: %s\n", an.Suggestion)
 		}

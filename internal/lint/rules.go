@@ -131,6 +131,7 @@ func (a *analyzer) emit(ruleID string, span nixparse.Span, msg, suggestion strin
 		Message:    msg,
 		Impact:     meta.Impact,
 		Suggestion: suggestion,
+		DocsURL:    meta.DocsURL,
 		Snippet:    snippet,
 		Fix:        fix,
 	})

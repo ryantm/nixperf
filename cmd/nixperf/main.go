@@ -525,9 +525,9 @@ func cmdRules(args []string) int {
 			if r.AutoFixable {
 				fix = "deterministic `--fix`"
 			}
-			fmt.Printf("## `%s` (`%s`) — %s | %s | %s\n\n", r.ID, r.Name, r.Severity, r.Category, fix)
-			fmt.Printf("**%s**\n\n%s\n\n- **Impact**: %s\n- **Fix**: %s\n- **Bad**: `%s`\n- **Good**: `%s`\n\n",
-				r.Title, r.Summary, r.Impact, r.FixGuide, r.BadExample, r.GoodExample)
+			fmt.Printf("## [`%s`](%s) (`%s`) — %s | %s | %s\n\n", r.ID, r.DocsURL, r.Name, r.Severity, r.Category, fix)
+			fmt.Printf("**%s**\n\n%s\n\n- **Impact**: %s\n- **Fix**: %s\n- **Docs**: %s\n- **Bad**: `%s`\n- **Good**: `%s`\n\n",
+				r.Title, r.Summary, r.Impact, r.FixGuide, r.DocsURL, r.BadExample, r.GoodExample)
 		}
 	case "text":
 		if len(rules) == 1 {
@@ -537,6 +537,7 @@ func cmdRules(args []string) int {
 			fmt.Printf("  Summary: %s\n", r.Summary)
 			fmt.Printf("  Impact:  %s\n", r.Impact)
 			fmt.Printf("  Fix:     %s\n", r.FixGuide)
+			fmt.Printf("  Docs:    %s\n", r.DocsURL)
 			fmt.Printf("  Bad:     %s\n", r.BadExample)
 			fmt.Printf("  Good:    %s\n", r.GoodExample)
 			return 0
