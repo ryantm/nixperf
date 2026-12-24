@@ -131,3 +131,7 @@ jobs:
 ```
 
 See [docs/llm-workflow.md](docs/llm-workflow.md) (or https://ryantm.github.io/nixperf/llm-workflow/) for the recommended autonomous LLM optimization loop.
+
+## License
+
+[CC0 1.0 Universal](LICENSE)

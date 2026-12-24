@@ -33,7 +33,7 @@
 
           meta = with pkgs.lib; {
             description = "Nix evaluation profiler, LLM-digestible trace generator, and ultra-fast pathological pattern linter";
-            license = licenses.mit;
+            license = licenses.cc0;
             mainProgram = "nixperf";
           };
         };
