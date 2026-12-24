@@ -33,7 +33,9 @@ func TestAllRulesDetectAndAvoidFalsePositives(t *testing.T) {
 		src  string
 	}{
 		{"PERF001", `xs: builtins.foldl' (acc: x: acc ++ [ (x + 1) ]) [] xs`},
+		{"PERF001", `xs: builtins.foldl' (acc: x: if x > 0 then acc ++ [ x ] else acc) [] xs`},
 		{"PERF002", `{ lib }: xs: builtins.foldl' (acc: x: acc // x) {} xs`},
+		{"PERF002", `xs: builtins.foldl' (acc: x: if x != {} then acc // x else acc) {} xs`},
 		{"PERF003", `xs: builtins.foldl' (acc: x: acc + x) "" xs`},
 		{"PERF003", `xs: builtins.foldl' (acc: x: "${acc}${x}") "" xs`},
 		{"PERF004", `{ lib }: xs: builtins.foldl' lib.recursiveUpdate {} xs`},
@@ -61,6 +63,14 @@ func TestAllRulesDetectAndAvoidFalsePositives(t *testing.T) {
 		{"PERF023", `{ lib }: xs: lib.flatten (map (x: [ x (x + 1) ]) xs)`},
 		{"PERF023", `{ lib }: lib.flatten [ [ 1 2 ] [ 3 4 ] ]`},
 		{"PERF024", `s: builtins.replaceStrings ["a"] ["b"] (builtins.replaceStrings ["c"] ["d"] s)`},
+		{"PERF025", `let go = xs: if xs == [] then 0 else builtins.head xs + go (builtins.tail xs); in go`},
+		{"PERF026", `{ lib }: xs: lib.foldl (acc: x: acc + x) 0 xs`},
+		{"PERF027", `xs: builtins.length xs == 0`},
+		{"PERF028", `xs: builtins.foldl' (acc: x: acc || x) false xs`},
+		{"PERF028", `{ lib }: xs: builtins.foldl' lib."or" false xs`},
+		{"PERF029", `s: builtins.map (k: s.${k}) (builtins.attrNames s)`},
+		{"PERF030", `{ lib }: s: lib.mapAttrsToList (_: v: v + 1) s`},
+		{"PERF030", `s: builtins.attrValues (builtins.mapAttrs (_: v: v + 1) s)`},
 	}
 
 	for _, tc := range positives {
@@ -83,6 +93,7 @@ func TestAllRulesDetectAndAvoidFalsePositives(t *testing.T) {
 		{"PERF020", `builtins.readDir ./modules`},
 		{"PERF021", `{ pkgs, lib, ... }: let cfg = builtins.fromJSON (builtins.readFile ./data.json); in cfg`},
 		{"PERF022", `{ stdenv }: stdenv.mkDerivation (finalAttrs: { pname = "foo"; version = "1"; name = "${finalAttrs.pname}-${finalAttrs.version}"; })`},
+		{"PERF030", `{ lib }: s: lib.mapAttrsToList (k: v: "${k}=${toString v}") s`},
 	}
 
 	for _, tc := range negatives {
@@ -190,6 +201,21 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			name: "PERF023_lib_flatten",
 			rule: "PERF023",
 			expr: `let lib = { flatten = x: if builtins.isList x then builtins.concatMap lib.flatten x else [ x ]; }; in [ (lib.flatten (map (x: [ (x + 1) (x + 2) ]) [ 1 2 ])) (lib.flatten [ [ 1 2 ] [ 3 4 ] ]) ]`,
+		},
+		{
+			name: "PERF028_foldl_or_and",
+			rule: "PERF028",
+			expr: `[ (builtins.foldl' (acc: x: acc || x > 2) false [ 1 2 3 ]) (builtins.foldl' (acc: x: acc && x > 0) true [ 1 2 3 ]) ]`,
+		},
+		{
+			name: "PERF029_map_attrNames_getAttr",
+			rule: "PERF029",
+			expr: `let s = { a = 1; b = 2; c = 3; }; in [ (builtins.map (k: s.${k}) (builtins.attrNames s)) (builtins.map (k: builtins.getAttr k s) (builtins.attrNames s)) ]`,
+		},
+		{
+			name: "PERF030_mapAttrsToList_unused_key",
+			rule: "PERF030",
+			expr: `let lib = { mapAttrsToList = f: s: builtins.attrValues (builtins.mapAttrs f s); }; s = { a = 1; b = 2; }; in [ (lib.mapAttrsToList (_: v: v * 10) s) (builtins.attrValues (builtins.mapAttrs (_: v: v + 1) s)) ]`,
 		},
 	}
 
