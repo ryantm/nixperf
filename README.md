@@ -18,8 +18,8 @@
 
 4. **Ultra-Fast Static Linter & Deterministic Auto-Fixer (`nixperf lint`)**
    - Hand-written zero-dependency Nix lexer/parser + single-pass parallel AST analyzer scanning **>140 MiB/s** (2,800+ `nixpkgs` files in ~130ms).
-   - Detects **24 pathological Nix patterns (`PERF001`–`PERF024`)** covering $O(n^2)$ folds (`++`, `//`, `+`, `recursiveUpdate`), `elem`-in-loop, `length (filter ...)`, `head (filter ...)`, `concatLists (map ...)`, `elem k (attrNames s)`, `listToAttrs (map ... (attrNames s))`, `genList` + `elemAt`, lazy `foldr` numeric accumulators, repeated `import nixpkgs`, chained/repeated `pkgs.extend`, unfiltered `./.` store copies, IFD, nested/loop `with`, unnecessary `rec`, root `readDir`, loop-invariant I/O, `mkDerivation rec`, `lib.flatten`, and chained `replaceStrings`.
-   - Applies **semantics-preserving deterministic auto-fixes** (`-fix`, `-fix-dry-run`, `-diff`) for 12 rules.
+   - Detects **30 pathological Nix patterns (`PERF001`–`PERF030`)** covering $O(n^2)$ folds (`++`, `//`, `+`, `recursiveUpdate`, including conditional branches), `elem`-in-loop, `length (filter ...)`, `head (filter ...)`, `concatLists (map ...)`, `elem k (attrNames s)`, `listToAttrs (map ... (attrNames s))`, `genList` + `elemAt`, lazy `foldr`/`foldl` accumulators, repeated `import nixpkgs`, chained/repeated `pkgs.extend`, unfiltered `./.` store copies, IFD, nested/loop `with`, unnecessary `rec`, root `readDir`, loop-invariant I/O, `mkDerivation rec`, `lib.flatten`, chained `replaceStrings`, recursive `tail` traversal, `length xs == 0`, boolean `foldl'` (`||`/`&&`), `map (k: s.${k}) (attrNames s)`, and unused-key `mapAttrsToList`.
+   - Applies **semantics-preserving deterministic auto-fixes** (`-fix`, `-fix-dry-run`, `-diff`) for 15 rules.
    - CI-ready outputs: `text`, `llm` (Markdown), `json`, `sarif` (SARIF 2.1.0), and `github` (GitHub Actions annotations).
 
 ---
