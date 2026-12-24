@@ -1,6 +1,6 @@
 # Static Lint Rules {#rules}
 
-`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) against **30 pathological Nix performance rules** (`PERF001`–`PERF030`), 15 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
+`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) against **44 pathological Nix performance rules** (`PERF001`–`PERF044`), 28 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
 
 | Rule | Slug | Severity | Category | Auto-Fix | Summary |
 | --- | --- | --- | --- | --- | --- |
@@ -34,3 +34,17 @@
 | [PERF028](#perf028) | `foldl-boolean-or-and` | warning | evaluation | yes | `foldl'` with `||`/`&&` evaluates all elements instead of short-circuiting |
 | [PERF029](#perf029) | `redundant-map-attr-names-get-attr` | warning | evaluation | yes | `map (k: s.${k}) (attrNames s)` allocates keys and looks up every attribute instead of `builtins.attrValues` |
 | [PERF030](#perf030) | `map-attrs-to-list-unused-key` | warning | memory | yes | `mapAttrsToList` / `attrValues (mapAttrs ...)` discards the key and allocates a throwaway attrset |
+| [PERF031](#perf031) | `filter-attrs-remove-attrs` | warning | evaluation | yes | `filterAttrs` excluding keys by name instead of native `builtins.removeAttrs` |
+| [PERF032](#perf032) | `filter-attrs-intersect-attrs` | warning | evaluation | yes | `filterAttrs` selecting keys present in another set/list instead of `builtins.intersectAttrs` |
+| [PERF033](#perf033) | `attr-values-or-names-of-filter-attrs` | warning | memory | yes | `attrValues`/`attrNames` over `filterAttrs` allocates a throwaway intermediate attrset |
+| [PERF034](#perf034) | `map-attrs-prime-same-key` | warning | evaluation | yes | `lib.mapAttrs'` keeping the same attribute name instead of native `builtins.mapAttrs` |
+| [PERF035](#perf035) | `gen-attrs-of-attr-names` | warning | evaluation | yes | `lib.genAttrs (attrNames s) ...` rebuilds attrset via `listToAttrs` instead of `builtins.mapAttrs` |
+| [PERF036](#perf036) | `any-eq-or-all-neq-over-elem` | warning | evaluation | yes | `any (x: x == target)` / `all (x: x != target)` invokes Nix lambdas instead of native `builtins.elem` |
+| [PERF037](#perf037) | `elem-any-all-of-map` | warning | evaluation | yes | `elem`/`any`/`all` over `map` allocates an intermediate list instead of fusing into `builtins.any`/`builtins.all` |
+| [PERF038](#perf038) | `chained-list-concat` | warning | complexity | yes | Long chained list concatenation (`++`) copies intermediate arrays repeatedly |
+| [PERF039](#perf039) | `subtract-or-intersect-lists-attr-names` | warning | complexity | yes | `subtractLists`/`intersectLists` with `attrNames s` scans linearly in O(n * m) instead of O(n log m) `hasAttr` |
+| [PERF040](#perf040) | `map-of-range` | info | memory | yes | `map f (lib.range 0 (n - 1))` allocates an intermediate integer list instead of `builtins.genList` |
+| [PERF041](#perf041) | `head-of-reverse-list` | warning | memory | yes | `head (reverseList xs)` allocates a full reversed copy just to get the last element |
+| [PERF042](#perf042) | `concat-strings-intersperse` | warning | memory | yes | `concatStrings (intersperse sep xs)` allocates an interleaved list instead of `builtins.concatStringsSep` |
+| [PERF043](#perf043) | `filter-of-filter` | info | memory | yes | Nested `filter p (filter q xs)` allocates an intermediate filtered list |
+| [PERF044](#perf044) | `root-list-files-recursive` | warning | io | no | `lib.filesystem.listFilesRecursive` called on repository or parent root (`./.` or `../.`) |

@@ -3,7 +3,7 @@
 **`nixperf`** is a fast, zero-dependency Go CLI designed for **LLMs and Nix engineers** to measure, diagnose, lint, and optimize Nix expressions for **evaluation time, CPU, and memory usage**.
 
 - **Documentation & Rule Reference**: https://ryantm.github.io/nixperf/ (built with [mmdoc](https://github.com/ryantm/mmdoc) — also available as agent-friendly [`llms.txt`](https://ryantm.github.io/nixperf/llms.txt) and [`llms-full.txt`](https://ryantm.github.io/nixperf/llms-full.txt))
-- **Rule Explanations**: https://ryantm.github.io/nixperf/rules/ (`PERF001`–`PERF030`)
+- **Rule Explanations**: https://ryantm.github.io/nixperf/rules/ (`PERF001`–`PERF044`)
 - **Runtime Anomalies**: https://ryantm.github.io/nixperf/anomalies/ (`RT001`–`RT010`)
 
 ## Key Capabilities
@@ -22,8 +22,8 @@
 
 4. **Ultra-Fast Static Linter & Deterministic Auto-Fixer (`nixperf lint`)**
    - Hand-written zero-dependency Nix lexer/parser + single-pass parallel AST analyzer scanning **>140 MiB/s** (2,800+ `nixpkgs` files in ~130ms).
-   - Detects **30 pathological Nix patterns (`PERF001`–`PERF030`)** covering $O(n^2)$ folds (`++`, `//`, `+`, `recursiveUpdate`, including conditional branches), `elem`-in-loop, `length (filter ...)`, `head (filter ...)`, `concatLists (map ...)`, `elem k (attrNames s)`, `listToAttrs (map ... (attrNames s))`, `genList` + `elemAt`, lazy `foldr`/`foldl` accumulators, repeated `import nixpkgs`, chained/repeated `pkgs.extend`, unfiltered `./.` store copies, IFD, nested/loop `with`, unnecessary `rec`, root `readDir`, loop-invariant I/O, `mkDerivation rec`, `lib.flatten`, chained `replaceStrings`, recursive `tail` traversal, `length xs == 0`, boolean `foldl'` (`||`/`&&`), `map (k: s.${k}) (attrNames s)`, and unused-key `mapAttrsToList`.
-   - Applies **semantics-preserving deterministic auto-fixes** (`-fix`, `-fix-dry-run`, `-diff`) for 15 rules.
+   - Detects **44 pathological Nix patterns (`PERF001`–`PERF044`)** covering $O(n^2)$ folds (`++`, `//`, `+`, `recursiveUpdate`, including conditional branches), `elem`-in-loop, `length (filter ...)`, `head (filter ...)`, `concatLists (map ...)`, `elem k (attrNames s)`, `listToAttrs (map ... (attrNames s))`, empty attrset via `attrNames`/`attrValues`, `genList` + `elemAt`, lazy `foldr`/`foldl`/`fold`, repeated `import nixpkgs`, chained/repeated `pkgs.extend`, unfiltered `./.` store copies, IFD, nested/loop `with`, unnecessary `rec`, root `readDir` / `listFilesRecursive`, loop-invariant I/O, `mkDerivation rec`, `lib.flatten`, chained `replaceStrings`, recursive `tail`/`drop`/`init`, `length xs == 0`, boolean `foldl'` (`||`/`&&`), `map (k: s.${k}) (attrNames s)`, unused-key `mapAttrsToList`, key-only `filterAttrs` (`removeAttrs`/`intersectAttrs`), `attrValues`/`attrNames` over `filterAttrs`, key-preserving `mapAttrs'`, `genAttrs (attrNames s)`, `any (==)` / `all (!=)` over `elem`, `elem`/`any`/`all` over `map`, long chained `++`, `subtractLists`/`intersectLists` over `attrNames`, `map` over `range`, `head (reverseList ...)`, `concatStrings (intersperse ...)`, and nested `filter`.
+   - Applies **semantics-preserving deterministic auto-fixes** (`-fix`, `-fix-dry-run`, `-diff`) for 28 rules.
    - CI-ready outputs: `text`, `llm` (Markdown), `json`, `sarif` (SARIF 2.1.0), and `github` (GitHub Actions annotations).
 
 ---

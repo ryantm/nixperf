@@ -11,7 +11,7 @@
 
 ## Overview
 
-Calling `builtins.tail` or `tail` inside a recursive function copies an O(n) contiguous pointer array on every recursive call.
+Calling `builtins.tail`, `tail`, `lib.drop`, or `lib.init` inside a recursive function copies an O(n) contiguous pointer array on every recursive call.
 
 ## Why this is slow
 

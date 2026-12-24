@@ -6,7 +6,7 @@
 
 ## Features
 
-- **Ultra-Fast Static Linter & Auto-Fixer (`nixperf lint`)**: Hand-written Nix lexer/parser + parallel single-pass AST analyzer scanning **>140 MiB/s**. Detects **30 pathological Nix patterns** ([Static Lint Rules](#rules)) with **15 deterministic auto-fixes** (`-fix`, `-fix-dry-run`, `-diff`) and CI outputs (`text`, `llm`, `json`, `sarif`, `github`).
+- **Ultra-Fast Static Linter & Auto-Fixer (`nixperf lint`)**: Hand-written Nix lexer/parser + parallel single-pass AST analyzer scanning **>140 MiB/s**. Detects **44 pathological Nix patterns** ([Static Lint Rules](#rules)) with **28 deterministic auto-fixes** (`-fix`, `-fix-dry-run`, `-diff`) and CI outputs (`text`, `llm`, `json`, `sarif`, `github`).
 - **LLM-Digestible Evaluation Traces (`nixperf profile`)**: Combines OS `getrusage` (wall time, user/sys CPU, peak RSS), Nix evaluator stats (`NIX_SHOW_STATS`, `NIX_COUNT_CALLS`), folded flamegraphs with user-code boundary attribution and recursion collapsing, optional nanosecond `--trace-function-calls`, and automatic runtime anomaly detection ([Runtime Anomalies](#anomalies)).
 - **Combined Optimization Dossier (`nixperf optimize`)**: Profiles an evaluation, discovers touched user-code `.nix` files, lints them, and correlates static anti-patterns directly with measured runtime hotspots.
 - **Before/After Comparison & CI Gating (`nixperf compare`)**: Diffs two profile JSON snapshots with optional regression thresholds (`-max-time-regression`, `-max-rss-regression`, `-max-alloc-regression`).

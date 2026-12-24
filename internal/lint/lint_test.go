@@ -217,6 +217,81 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF030",
 			expr: `let lib = { mapAttrsToList = f: s: builtins.attrValues (builtins.mapAttrs f s); }; s = { a = 1; b = 2; }; in [ (lib.mapAttrsToList (_: v: v * 10) s) (builtins.attrValues (builtins.mapAttrs (_: v: v + 1) s)) ]`,
 		},
+		{
+			name: "PERF008_concatLists_mapAttrsToList",
+			rule: "PERF008",
+			expr: `let lib = { mapAttrsToList = f: s: builtins.attrValues (builtins.mapAttrs f s); }; s = { a = 1; b = 2; }; in builtins.concatLists (lib.mapAttrsToList (_: v: [ v (v * 2) ]) s)`,
+		},
+		{
+			name: "PERF011_attrValues_empty",
+			rule: "PERF011",
+			expr: `let a = {}; b = { x = 1; }; in [ (builtins.length (builtins.attrValues a) == 0) (builtins.length (builtins.attrValues b) != 0) (builtins.attrValues a == []) ]`,
+		},
+		{
+			name: "PERF031_filterAttrs_removeAttrs",
+			rule: "PERF031",
+			expr: `let lib = { filterAttrs = pred: set: builtins.listToAttrs (builtins.concatMap (name: let v = set.${name}; in if pred name v then [ { inherit name; value = v; } ] else [ ]) (builtins.attrNames set)); }; s = { a = 1; b = 2; c = 3; }; ex = { b = true; }; in [ (lib.filterAttrs (k: _: k != "b") s) (lib.filterAttrs (k: _: !(builtins.elem k [ "a" "c" ])) s) (lib.filterAttrs (k: _: !(ex ? ${k})) s) ]`,
+		},
+		{
+			name: "PERF032_filterAttrs_intersectAttrs",
+			rule: "PERF032",
+			expr: `let lib = { filterAttrs = pred: set: builtins.listToAttrs (builtins.concatMap (name: let v = set.${name}; in if pred name v then [ { inherit name; value = v; } ] else [ ]) (builtins.attrNames set)); }; s = { a = 1; b = 2; c = 3; }; keep = { a = 99; c = 99; d = 99; }; in [ (lib.filterAttrs (k: _: keep ? ${k}) s) (lib.filterAttrs (k: _: builtins.hasAttr k keep) s) (lib.filterAttrs (k: _: builtins.elem k [ "a" "c" ]) s) ]`,
+		},
+		{
+			name: "PERF033_attrValues_attrNames_filterAttrs",
+			rule: "PERF033",
+			expr: `let lib = { filterAttrs = pred: set: builtins.listToAttrs (builtins.concatMap (name: let v = set.${name}; in if pred name v then [ { inherit name; value = v; } ] else [ ]) (builtins.attrNames set)); }; s = { a = 1; b = 2; c = 3; }; in [ (builtins.attrValues (lib.filterAttrs (_: v: v > 1) s)) (builtins.attrNames (lib.filterAttrs (k: _: k != "b") s)) ]`,
+		},
+		{
+			name: "PERF034_mapAttrsPrime_same_key",
+			rule: "PERF034",
+			expr: `let lib = { nameValuePair = name: value: { inherit name value; }; mapAttrs' = f: set: builtins.listToAttrs (builtins.attrValues (builtins.mapAttrs f set)); }; s = { a = 1; b = 2; }; in [ (lib.mapAttrs' (k: v: lib.nameValuePair k (v * 10)) s) (lib.mapAttrs' (name: value: { inherit name; value = value + 1; }) s) ]`,
+		},
+		{
+			name: "PERF035_genAttrs_attrNames",
+			rule: "PERF035",
+			expr: `let lib = { genAttrs = names: f: builtins.listToAttrs (builtins.map (name: { inherit name; value = f name; }) names); }; s = { a = 1; b = 2; }; mk = k: "k-" + k; in [ (lib.genAttrs (builtins.attrNames s) (k: s.${k} + 10)) (lib.genAttrs (builtins.attrNames s) mk) ]`,
+		},
+		{
+			name: "PERF036_any_eq_all_neq",
+			rule: "PERF036",
+			expr: `let xs = [ "a" "b" "c" ]; in [ (builtins.any (x: x == "b") xs) (builtins.any (x: "z" == x) xs) (builtins.all (x: x != "z") xs) (builtins.all (x: "b" != x) xs) ]`,
+		},
+		{
+			name: "PERF037_elem_any_all_of_map",
+			rule: "PERF037",
+			expr: `let xs = [ { n = "a"; ok = true; } { n = "b"; ok = false; } ]; isB = x: x == "b"; in [ (builtins.elem "b" (builtins.map (e: e.n) xs)) (builtins.any (x: x) (builtins.map (e: e.ok) xs)) (builtins.all (x: x) (builtins.map (e: e.ok) xs)) (builtins.any isB (builtins.map (e: e.n) xs)) ]`,
+		},
+		{
+			name: "PERF038_chained_list_concat",
+			rule: "PERF038",
+			expr: `let f = x: [ x ]; a = [ 1 ]; in a ++ f 2 ++ [ 3 ] ++ f 4 ++ [ 5 ] ++ f 6 ++ [ 7 ]`,
+		},
+		{
+			name: "PERF039_subtract_intersect_attrNames",
+			rule: "PERF039",
+			expr: `let lib = { subtractLists = e: builtins.filter (x: !(builtins.elem x e)); intersectLists = e: builtins.filter (x: builtins.elem x e); }; s = { a = 1; c = 3; }; xs = [ "a" "b" "c" 42 ]; in [ (lib.subtractLists (builtins.attrNames s) xs) (lib.intersectLists (builtins.attrNames s) xs) ]`,
+		},
+		{
+			name: "PERF040_map_of_range",
+			rule: "PERF040",
+			expr: `let lib = { range = first: last: if first > last then [ ] else builtins.genList (n: first + n) (last - first + 1); }; xs = [ 10 20 30 ]; in [ (builtins.map (i: i * 2) (lib.range 0 4)) (builtins.map (i: i + 1) (lib.range 0 (builtins.length xs - 1))) ]`,
+		},
+		{
+			name: "PERF041_head_of_reverseList",
+			rule: "PERF041",
+			expr: `let lib = { reverseList = xs: let l = builtins.length xs; in builtins.genList (n: builtins.elemAt xs (l - n - 1)) l; last = xs: builtins.elemAt xs (builtins.length xs - 1); }; xs = [ "a" "b" "c" ]; in [ (builtins.head (lib.reverseList xs)) (builtins.head (lib.reverseList [ 1 2 3 ])) ]`,
+		},
+		{
+			name: "PERF042_concatStrings_intersperse",
+			rule: "PERF042",
+			expr: `let lib = { concatStrings = builtins.concatStringsSep ""; intersperse = sep: list: let len = builtins.length list; in if len < 2 then list else builtins.genList (i: if i / 2 * 2 == i then builtins.elemAt list (i / 2) else sep) (2 * len - 1); }; in lib.concatStrings (lib.intersperse ", " [ "a" "b" "c" ])`,
+		},
+		{
+			name: "PERF043_filter_of_filter",
+			rule: "PERF043",
+			expr: `let xs = [ 1 2 3 4 5 6 ]; gt2 = n: n > 2; in [ (builtins.filter (x: x < 5) (builtins.filter (x: x > 1) xs)) (builtins.filter (x: x < 6) (builtins.filter gt2 xs)) ]`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {
@@ -253,6 +328,52 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			}
 			t.Logf("verified %s: %q -> %q == %s", tc.rule, tc.expr, string(fixed), afterVal)
 		})
+	}
+}
+
+func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
+	// PERF044: listFilesRecursive ./.
+	if diags := lintString(t, `lib.filesystem.listFilesRecursive ./.`); !hasRule(diags, "PERF044") {
+		t.Errorf("expected PERF044 on listFilesRecursive ./., got %+v", diags)
+	}
+	if diags := lintString(t, `lib.filesystem.listFilesRecursive ./modules`); hasRule(diags, "PERF044") {
+		t.Errorf("unexpected PERF044 on subdir ./modules: %+v", diags)
+	}
+
+	// PERF025 enhanced: recursive drop / init
+	if diags := lintString(t, `let go = xs: if xs == [] then 0 else go (lib.drop 1 xs); in go [ 1 2 ]`); !hasRule(diags, "PERF025") {
+		t.Errorf("expected PERF025 on recursive drop, got %+v", diags)
+	}
+	if diags := lintString(t, `let go = xs: if xs == [] then 0 else go (lib.init xs); in go [ 1 2 ]`); !hasRule(diags, "PERF025") {
+		t.Errorf("expected PERF025 on recursive init, got %+v", diags)
+	}
+
+	// PERF026 enhanced: legacy lib.fold
+	if diags := lintString(t, `lib.fold (x: acc: acc // x) {} sets`); !hasRule(diags, "PERF026") {
+		t.Errorf("expected PERF026 on lib.fold, got %+v", diags)
+	}
+
+	// PERF031 safety: `n != null` must NOT trigger PERF031; `n != host` triggers warning without safe auto-fix
+	if diags := lintString(t, `lib.filterAttrs (n: _: n != null) s`); hasRule(diags, "PERF031") {
+		t.Errorf("unexpected PERF031 on n != null: %+v", diags)
+	}
+	if diags := lintString(t, `lib.filterAttrs (n: _: n != host) s`); !hasRule(diags, "PERF031") {
+		t.Errorf("expected PERF031 on n != host")
+	} else if diags[0].Fix != nil && diags[0].Fix.Safe {
+		t.Errorf("expected non-literal key in PERF031 not to be marked safe autofix")
+	}
+
+	// PERF033 / PERF031 no duplicate overlap
+	if diags := lintString(t, `builtins.attrNames (lib.filterAttrs (k: _: k != "x") s)`); !hasRule(diags, "PERF033") || hasRule(diags, "PERF031") {
+		t.Errorf("expected only PERF033 without duplicate PERF031, got %+v", diags)
+	}
+
+	// PERF038 threshold: 5 concats (6 operands) should not fire; 6 concats (7 operands) should fire once
+	if diags := lintString(t, `a ++ b ++ c ++ d ++ e ++ f`); hasRule(diags, "PERF038") {
+		t.Errorf("unexpected PERF038 on 5 concats: %+v", diags)
+	}
+	if diags := lintString(t, `a ++ b ++ c ++ d ++ e ++ f ++ g`); len(diags) != 1 || diags[0].RuleID != "PERF038" {
+		t.Errorf("expected single PERF038 on 6 concats, got %+v", diags)
 	}
 }
 

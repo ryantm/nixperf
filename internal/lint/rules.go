@@ -464,26 +464,84 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		if _, maArgs, ok := matchCall(args[0], "mapAttrs"); ok && len(maArgs) == 2 {
 			a.checkMapAttrsToListUnusedKey(app, maArgs[0], maArgs[1])
 		}
+		// PERF033: `attrValues (filterAttrs (_: v: pred) s)`
+		if _, faArgs, ok := matchCall(args[0], "filterAttrs"); ok && len(faArgs) == 2 {
+			a.checkAttrValuesOfFilterAttrs(app, faArgs[0], faArgs[1])
+		}
 	}
 
-	// PERF005 & PERF009: `elem` checks
+	// PERF033: `attrNames (filterAttrs (k: _: pred) s)`
+	if len(args) == 1 && isBuiltinOrLib(fnName, "attrNames") {
+		if _, faArgs, ok := matchCall(args[0], "filterAttrs"); ok && len(faArgs) == 2 {
+			a.checkAttrNamesOfFilterAttrs(app, faArgs[0], faArgs[1])
+		}
+	}
+
+	// PERF031 & PERF032: key-only `filterAttrs` -> `builtins.removeAttrs` / `builtins.intersectAttrs`
+	if len(args) == 2 && (fnName == "filterAttrs" || fnName == "lib.filterAttrs" || fnName == "lib.attrsets.filterAttrs") {
+		a.checkFilterAttrsBuiltins(app, args[0], args[1])
+	}
+
+	// PERF034: `lib.mapAttrs' (k: v: nameValuePair k expr) s` -> `builtins.mapAttrs`
+	if len(args) == 2 && (fnName == "mapAttrs'" || fnName == "lib.mapAttrs'" || fnName == "lib.attrsets.mapAttrs'") {
+		a.checkMapAttrsPrimeSameKey(app, args[0], args[1])
+	}
+
+	// PERF035: `lib.genAttrs (attrNames s) ...` -> `builtins.mapAttrs`
+	if len(args) == 2 && (fnName == "genAttrs" || fnName == "lib.genAttrs" || fnName == "lib.attrsets.genAttrs") {
+		a.checkGenAttrsOfAttrNames(app, args[0], args[1])
+	}
+
+	// PERF036 & PERF037: `any`/`all` checks
+	if len(args) == 2 && (isBuiltinOrLib(fnName, "any") || isBuiltinOrLib(fnName, "all")) {
+		a.checkAnyAllPatterns(app, shortFnName(fnName), args[0], args[1])
+	}
+
+	// PERF039: `subtractLists`/`intersectLists` with `attrNames s`
+	if len(args) == 2 && (isBuiltinOrLib(fnName, "subtractLists") || isBuiltinOrLib(fnName, "intersectLists")) {
+		a.checkListSetOpAttrNames(app, shortFnName(fnName), args[0], args[1])
+	}
+
+	// PERF040: `map f (range a b)` -> `builtins.genList`
+	if len(args) == 2 && (fnName == "map" || fnName == "builtins.map" || fnName == "lib.map") {
+		a.checkMapOfRange(app, args[0], args[1])
+	}
+
+	// PERF042: `concatStrings (intersperse sep xs)` -> `builtins.concatStringsSep`
+	if len(args) == 1 && isBuiltinOrLib(fnName, "concatStrings") {
+		a.checkConcatStringsIntersperse(app, args[0])
+	}
+
+	// PERF043: `filter p (filter q xs)` -> fused single-pass `builtins.filter`
+	if len(args) == 2 && isBuiltinOrLib(fnName, "filter") {
+		a.checkFilterOfFilter(app, args[0], args[1])
+	}
+
+	// PERF044: `listFilesRecursive ./.`
+	if len(args) == 1 && (fnName == "listFilesRecursive" || fnName == "lib.filesystem.listFilesRecursive" || fnName == "filesystem.listFilesRecursive") {
+		a.checkRootListFilesRecursive(app, args[0])
+	}
+
+	// PERF005, PERF009 & PERF037: `elem` checks
 	if len(args) == 2 && (fnName == "builtins.elem" || fnName == "lib.elem" || fnName == "lib.lists.elem" || fnName == "elem") {
 		a.checkElem(app, args[0], args[1])
+		a.checkElemOfMap(app, args[0], args[1])
 	}
 
-	// PERF007: `head (filter pred xs)`
+	// PERF007 & PERF041: `head (filter pred xs)` / `head (reverseList xs)`
 	if len(args) == 1 && (fnName == "builtins.head" || fnName == "lib.head" || fnName == "head") {
 		if innerFn, innerArgs, ok := matchCall(args[0], "filter"); ok && len(innerArgs) == 2 {
 			_ = innerFn
 			a.emit("PERF007", app.Span,
 				"`head (filter ...)` evaluates the predicate on every element and allocates all matches before taking the first.",
-				fmt.Sprintf("Use `lib.findFirst %s (throw \"not found\") %s` to short-circuit on the first match.",
+				fmt.Sprintf("For expensive predicates or many matches, use `lib.findFirst %s (throw \"not found\") %s` (note: for trivial predicates, C++ `builtins.filter` can be faster than `lib.findFirst`).",
 					formatAsArg(a.file, innerArgs[0]), formatAsArg(a.file, innerArgs[1])),
 				nil)
 		}
+		a.checkHeadOfReverseList(app, args[0])
 	}
 
-	// PERF008: `concatLists (map f xs)` -> `builtins.concatMap f xs`
+	// PERF008: `concatLists (map f xs)` -> `builtins.concatMap f xs` (and `concatLists (mapAttrsToList (_: v: body) s)`)
 	if len(args) == 1 && isBuiltinOrLib(fnName, "concatLists") {
 		if _, mapArgs, ok := matchCall(args[0], "map"); ok && len(mapArgs) == 2 {
 			repl := fmt.Sprintf("builtins.concatMap %s %s", formatAsArg(a.file, mapArgs[0]), formatAsArg(a.file, mapArgs[1]))
@@ -496,6 +554,19 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 					Safe:  true,
 					Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
 				})
+		} else if _, matlArgs, ok := matchCall(args[0], "mapAttrsToList"); ok && len(matlArgs) == 2 {
+			if keyParam, valParam, body, ok := extractTwoArgLambda(matlArgs[0]); ok && !usesIdent(body, keyParam) {
+				repl := a.maybeWrapExpr(fmt.Sprintf("builtins.concatMap (%s: %s) (builtins.attrValues %s)",
+					valParam, a.file.Slice(body.GetSpan()), formatAsArg(a.file, matlArgs[1])))
+				a.emit("PERF008", app.Span,
+					"`concatLists (mapAttrsToList (_: v: ...) s)` allocates both a throwaway attrset and an intermediate list of lists.",
+					fmt.Sprintf("Replace with `%s`.", repl),
+					&Fix{
+						Title: "Fuse `concatLists (mapAttrsToList ...)` into `builtins.concatMap` over `builtins.attrValues`",
+						Safe:  true,
+						Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+					})
+			}
 		}
 	}
 
@@ -597,8 +668,8 @@ func extractTwoArgLambda(e nixparse.Expr) (p1, p2 string, body nixparse.Expr, ok
 }
 
 func (a *analyzer) checkFold(app *nixparse.AppExpr, fnName string, stepFn, initExpr, listExpr nixparse.Expr) {
-	// PERF026: pure-Nix lazy `foldl` (not `foldl'`)
-	if shortFnName(fnName) == "foldl" {
+	// PERF026: pure-Nix lazy `foldl` or legacy `lib.fold` (not `foldl'`)
+	if shortFnName(fnName) == "foldl" || shortFnName(fnName) == "fold" {
 		a.emit("PERF026", app.Span,
 			fmt.Sprintf("Lazy `%s` is implemented in pure Nix and builds an O(n) thunk chain.", fnName),
 			"Use strict native `builtins.foldl'` unless you specifically rely on lazy accumulator short-circuiting.",
@@ -942,7 +1013,12 @@ func (a *analyzer) checkElem(app *nixparse.AppExpr, needle, haystack nixparse.Ex
 }
 
 func (a *analyzer) checkBinary(b *nixparse.BinaryExpr) {
-	// PERF006, PERF011, PERF027: length(filter p xs) == 0, length(attrNames s) == 0, length xs == 0
+	// PERF038: long chained list concat `a ++ b ++ c ++ d ++ e ++ f ++ g`
+	if b.Op == nixparse.TokConcat {
+		a.checkChainedListConcat(b)
+		return
+	}
+	// PERF006, PERF011, PERF027: length(filter p xs) == 0, length(attrNames/attrValues s) == 0, length xs == 0
 	switch b.Op {
 	case nixparse.TokEq, nixparse.TokNeq, nixparse.TokGt, nixparse.TokLt, nixparse.TokGeq, nixparse.TokLeq:
 		if a.checkFilterEmptiness(b) {
@@ -1034,6 +1110,12 @@ func (a *analyzer) checkMapAttrNamesGetAttr(app *nixparse.AppExpr, fnArg, listAr
 }
 
 func (a *analyzer) checkMapAttrsToListUnusedKey(app *nixparse.AppExpr, fnArg, setArg nixparse.Expr) {
+	// Skip if parent is `concatLists` (handled in one pass by PERF008).
+	if pApp, ok := a.enclosingNonParenParent().(*nixparse.AppExpr); ok {
+		if _, clArgs, ok := matchCall(pApp, "concatLists"); ok && len(clArgs) == 1 && nixparse.UnwrapParen(clArgs[0]) == app {
+			return
+		}
+	}
 	keyParam, valParam, body, ok := extractTwoArgLambda(fnArg)
 	if !ok {
 		return
@@ -1083,6 +1165,22 @@ func (a *analyzer) checkRecursiveTailBindings(bindings []nixparse.Binding) {
 					reported = true
 					a.emit("PERF025", app.Span,
 						fmt.Sprintf("Recursive call `%s (... tail ...)` copies the remaining list array on every step (O(n^2)).", fnName),
+						"Track an integer index with `builtins.elemAt` and `builtins.length`, or use `builtins.foldl'`/`builtins.genList`.",
+						nil)
+					return false
+				}
+				if _, initArgs, ok := matchCall(arg, "init"); ok && len(initArgs) == 1 {
+					reported = true
+					a.emit("PERF025", app.Span,
+						fmt.Sprintf("Recursive call `%s (... init ...)` copies the remaining list array on every step (O(n^2)).", fnName),
+						"Track an integer index with `builtins.elemAt` and `builtins.length`, or use `builtins.foldl'`/`builtins.genList`.",
+						nil)
+					return false
+				}
+				if _, dropArgs, ok := matchCall(arg, "drop"); ok && len(dropArgs) == 2 {
+					reported = true
+					a.emit("PERF025", app.Span,
+						fmt.Sprintf("Recursive call `%s (... drop ...)` copies the remaining list array on every step (O(n^2)).", fnName),
 						"Track an integer index with `builtins.elemAt` and `builtins.length`, or use `builtins.foldl'`/`builtins.genList`.",
 						nil)
 					return false
@@ -1169,14 +1267,25 @@ func (a *analyzer) checkFilterEmptiness(b *nixparse.BinaryExpr) bool {
 	return false
 }
 
+func matchAttrKeysOrValues(e nixparse.Expr) (string, nixparse.Expr, bool) {
+	if _, args, ok := matchCall(e, "attrNames"); ok && len(args) == 1 {
+		return "attrNames", args[0], true
+	}
+	if _, args, ok := matchCall(e, "attrValues"); ok && len(args) == 1 {
+		return "attrValues", args[0], true
+	}
+	return "", nil, false
+}
+
 func (a *analyzer) checkAttrNamesEmptiness(b *nixparse.BinaryExpr) bool {
-	// Case 1: `attrNames s == []` / `!= []`
+	// Case 1: `attrNames s == []` / `attrValues s == []` (or !=)
 	if b.Op == nixparse.TokEq || b.Op == nixparse.TokNeq {
+		var kind string
 		var setExpr nixparse.Expr
-		if _, args, ok := matchCall(b.Left, "attrNames"); ok && len(args) == 1 && isEmptyList(b.Right) {
-			setExpr = args[0]
-		} else if _, args, ok := matchCall(b.Right, "attrNames"); ok && len(args) == 1 && isEmptyList(b.Left) {
-			setExpr = args[0]
+		if k, s, ok := matchAttrKeysOrValues(b.Left); ok && isEmptyList(b.Right) {
+			kind, setExpr = k, s
+		} else if k, s, ok := matchAttrKeysOrValues(b.Right); ok && isEmptyList(b.Left) {
+			kind, setExpr = k, s
 		}
 		if setExpr != nil {
 			opStr := "=="
@@ -1185,10 +1294,10 @@ func (a *analyzer) checkAttrNamesEmptiness(b *nixparse.BinaryExpr) bool {
 			}
 			repl := a.maybeWrapExpr(fmt.Sprintf("%s %s {}", formatAsEqOperand(a.file, setExpr), opStr))
 			a.emit("PERF011", b.Span,
-				"`attrNames s == []` allocates a list of every key in `s` just to test emptiness.",
+				fmt.Sprintf("`%s s == []` allocates a list of every attribute in `s` just to test emptiness.", kind),
 				fmt.Sprintf("Replace with O(1) `%s`.", repl),
 				&Fix{
-					Title: "Replace `attrNames` emptiness check with `{}` comparison",
+					Title: fmt.Sprintf("Replace `%s` emptiness check with `{}` comparison", kind),
 					Safe:  true,
 					Edits: []TextEdit{{Start: b.Span.Start, End: b.Span.End, Replacement: repl}},
 				})
@@ -1196,14 +1305,14 @@ func (a *analyzer) checkAttrNamesEmptiness(b *nixparse.BinaryExpr) bool {
 		}
 	}
 
-	// Case 2: `length (attrNames s) == 0` / `!= 0` / `> 0` / `>= 1`
+	// Case 2: `length (attrNames/attrValues s) == 0` / `!= 0` / `> 0` / `>= 1`
 	checkSide := func(lenSide, numSide nixparse.Expr, op nixparse.TokenKind) bool {
 		_, lenArgs, ok := matchCall(lenSide, "length")
 		if !ok || len(lenArgs) != 1 {
 			return false
 		}
-		_, attrArgs, ok := matchCall(lenArgs[0], "attrNames")
-		if !ok || len(attrArgs) != 1 {
+		kind, setExpr, ok := matchAttrKeysOrValues(lenArgs[0])
+		if !ok {
 			return false
 		}
 		var opStr string
@@ -1217,12 +1326,12 @@ func (a *analyzer) checkAttrNamesEmptiness(b *nixparse.BinaryExpr) bool {
 		default:
 			return false
 		}
-		repl := a.maybeWrapExpr(fmt.Sprintf("%s %s {}", formatAsEqOperand(a.file, attrArgs[0]), opStr))
+		repl := a.maybeWrapExpr(fmt.Sprintf("%s %s {}", formatAsEqOperand(a.file, setExpr), opStr))
 		a.emit("PERF011", b.Span,
-			"`length (attrNames s)` allocates a list of all attribute names just to test emptiness.",
+			fmt.Sprintf("`length (%s s)` allocates a list of all attributes just to test emptiness.", kind),
 			fmt.Sprintf("Replace with O(1) `%s`.", repl),
 			&Fix{
-				Title: "Replace `length (attrNames s)` emptiness check with `{}` comparison",
+				Title: fmt.Sprintf("Replace `length (%s s)` emptiness check with `{}` comparison", kind),
 				Safe:  true,
 				Edits: []TextEdit{{Start: b.Span.Start, End: b.Span.End, Replacement: repl}},
 			})

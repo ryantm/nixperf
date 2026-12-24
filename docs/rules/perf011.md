@@ -11,7 +11,7 @@
 
 ## Overview
 
-`builtins.length (builtins.attrNames s) == 0` or `builtins.attrNames s == []` allocates a list of every key in `s` just to test emptiness.
+`builtins.length (builtins.attrNames s) == 0`, `builtins.attrNames s == []`, `builtins.length (builtins.attrValues s) == 0`, or `builtins.attrValues s == []` allocates a list of every attribute in `s` just to test emptiness.
 
 ## Why this is slow
 

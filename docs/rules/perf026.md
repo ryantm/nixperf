@@ -11,7 +11,7 @@
 
 ## Overview
 
-`lib.foldl` is implemented in pure Nix using recursive indexing and builds an O(n) chain of nested thunks before forcing.
+`lib.foldl` (and legacy `lib.fold`, an alias for `lib.foldr`) is implemented in pure Nix using recursive indexing and builds an O(n) chain of nested thunks before forcing.
 
 ## Why this is slow
 
