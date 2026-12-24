@@ -382,6 +382,8 @@ func (a *analyzer) visitBindings(bindings []nixparse.Binding) {
 			}
 			a.visit(nb.Value)
 		case *nixparse.InheritBinding:
+			// PERF095: single-attr `inherit (expr) a;` inside loop allocates extra Env + thunk
+			a.checkSingleAttrInheritFromInLoop(nb)
 			if nb.From != nil {
 				a.visit(nb.From)
 			}
@@ -455,22 +457,25 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 	if len(args) == 3 && isFoldFn(fnName) {
 		a.checkFold(app, fnName, args[0], args[1], args[2])
 	}
-	// PERF001-PERF004, PERF046, PERF055: foldlAttrs rules
+	// PERF001-PERF004, PERF046, PERF055, PERF097: foldlAttrs rules
 	if len(args) == 3 && (fnName == "foldlAttrs" || fnName == "lib.foldlAttrs" || fnName == "lib.attrsets.foldlAttrs") {
 		a.checkFoldlAttrs(app, fnName, args[0], args[1], args[2])
+		a.checkFoldlAttrsUnusedValue(app, args[0], args[1], args[2])
 	}
 
 	// PERF045: static string-literal path passed to attrByPath/hasAttrByPath/getAttrFromPath/setAttrByPath
 	a.checkStaticAttrPathHelper(app, fnName, args)
 
-	// PERF047: `lib.concatMapAttrsStringSep sep (_: v: body) s`
+	// PERF047 & PERF097: `lib.concatMapAttrsStringSep` unused key / unused value
 	if len(args) == 3 && (fnName == "concatMapAttrsStringSep" || fnName == "lib.concatMapAttrsStringSep" || fnName == "lib.strings.concatMapAttrsStringSep") {
 		a.checkConcatMapAttrsStringSepUnusedKey(app, args[0], args[1], args[2])
+		a.checkConcatMapAttrsStringSepUnusedValue(app, args[0], args[1], args[2])
 	}
 
-	// PERF048: `concatMap` with singleton list, conditional singleton, or `lib.optional`
+	// PERF048 & PERF094: `concatMap` checks
 	if len(args) == 2 && isBuiltinOrLib(fnName, "concatMap") {
 		a.checkConcatMapSingletonOrFilter(app, args[0], args[1])
+		a.checkEtaReducibleLoopCallback(app, fnName, args[0], args[1])
 	}
 
 	// PERF049: identity `concatMapStringsSep` / `concatMapStrings`
@@ -478,9 +483,30 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkIdentityConcatMapStrings(app, shortFnName(fnName), args)
 	}
 
-	// PERF052: `lib.reverseList (builtins.sort ...)`
+	// PERF052 & PERF076: `lib.reverseList` checks
 	if len(args) == 1 && isBuiltinOrLib(fnName, "reverseList") {
 		a.checkReverseListOfSort(app, args[0])
+		a.checkDoubleReverseList(app, args[0])
+	}
+
+	// PERF076: `lib.take 0 xs` / `lib.drop 0 xs`
+	if len(args) == 2 && (isBuiltinOrLib(fnName, "take") || isBuiltinOrLib(fnName, "drop")) {
+		a.checkZeroTakeOrDrop(app, shortFnName(fnName), args[0], args[1])
+	}
+
+	// PERF098: `lib.forEach xs f` -> `builtins.map f xs`
+	if len(args) == 2 && (fnName == "lib.forEach" || fnName == "lib.lists.forEach" || fnName == "forEach") {
+		a.checkLibForEach(app, args[0], args[1])
+	}
+
+	// PERF099: `builtins.concatStringsSep sep [ e1 e2 ... ]` on small literal list
+	if len(args) == 2 && isBuiltinOrLib(fnName, "concatStringsSep") {
+		a.checkConcatStringsLiteralList(app, args[0], args[1])
+	}
+
+	// PERF100: `builtins.fetchGit` with remote URL and no `shallow = true`
+	if len(args) == 1 && (fnName == "builtins.fetchGit" || fnName == "fetchGit") {
+		a.checkNonShallowFetchGit(app, args[0])
 	}
 
 	// PERF054: redundant `lib.unique (attrNames ...)` / `lib.unique (lib.unique ...)`
@@ -488,11 +514,12 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkRedundantUnique(app, args[0])
 	}
 
-	// PERF029, PERF058 & PERF076: `map` checks
+	// PERF029, PERF058, PERF076 & PERF094: `map` checks
 	if len(args) == 2 && (fnName == "map" || fnName == "builtins.map" || fnName == "lib.map") {
 		a.checkMapAttrNamesGetAttr(app, args[0], args[1])
 		a.checkMapAttrOfFilterHasAttr(app, args[0], args[1])
 		a.checkIdentityMap(app, args[0], args[1])
+		a.checkEtaReducibleLoopCallback(app, fnName, args[0], args[1])
 	}
 
 	// PERF076: identity `mapAttrs (_: v: v) s`
@@ -515,9 +542,10 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkUnpinnedFetchTarball(app, args[0])
 	}
 
-	// PERF030: `lib.mapAttrsToList (_: v: body) s` or `attrValues (mapAttrs (_: v: body) s)`
+	// PERF030 & PERF097: `lib.mapAttrsToList` unused key / unused value
 	if len(args) == 2 && (fnName == "mapAttrsToList" || fnName == "lib.mapAttrsToList" || fnName == "lib.attrsets.mapAttrsToList") {
 		a.checkMapAttrsToListUnusedKey(app, args[0], args[1])
+		a.checkMapAttrsToListUnusedValue(app, args[0], args[1])
 	}
 	if len(args) == 1 && isBuiltinOrLib(fnName, "attrValues") {
 		if _, maArgs, ok := matchCall(args[0], "mapAttrs"); ok && len(maArgs) == 2 {
@@ -536,8 +564,9 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		}
 	}
 
-	// PERF031, PERF032 & PERF067: `filterAttrs` checks
+	// PERF031, PERF032, PERF067 & PERF076: `filterAttrs` checks
 	if len(args) == 2 && (fnName == "filterAttrs" || fnName == "lib.filterAttrs" || fnName == "lib.attrsets.filterAttrs") {
+		a.checkTrivialFilterAttrsTrue(app, args[0], args[1])
 		if !a.checkFilterAttrsOfFilterAttrs(app, fnName, args[0], args[1]) {
 			a.checkFilterAttrsBuiltins(app, args[0], args[1])
 		}
@@ -606,13 +635,14 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkGenAttrsOfAttrNames(app, args[0], args[1])
 	}
 
-	// PERF036, PERF037, PERF063 & PERF086: `any`/`all` checks
+	// PERF036, PERF037, PERF063, PERF086 & PERF094: `any`/`all` checks
 	if len(args) == 2 && (isBuiltinOrLib(fnName, "any") || isBuiltinOrLib(fnName, "all")) {
 		a.checkAnyAllPatterns(app, shortFnName(fnName), args[0], args[1])
 		if shortFnName(fnName) == "any" {
 			a.checkAnyElemOverAttrNames(app, args[0], args[1])
 		}
 		a.checkLoopDirectLargeStaticElem(app, fnName, args[0], args[1])
+		a.checkEtaReducibleLoopCallback(app, fnName, args[0], args[1])
 	}
 
 	// PERF059: `last (reverseList xs)` / `elemAt (drop n xs) m`
@@ -664,17 +694,20 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkMapOfRange(app, args[0], args[1])
 	}
 
-	// PERF042: `concatStrings (intersperse sep xs)` -> `builtins.concatStringsSep`
+	// PERF042 & PERF099: `concatStrings` checks
 	if len(args) == 1 && isBuiltinOrLib(fnName, "concatStrings") {
 		a.checkConcatStringsIntersperse(app, args[0])
+		a.checkConcatStringsLiteralList(app, nil, args[0])
 	}
 
-	// PERF043, PERF060, PERF075 & PERF086: `filter` checks
+	// PERF043, PERF060, PERF075, PERF076, PERF086 & PERF094: `filter` checks
 	if len(args) == 2 && isBuiltinOrLib(fnName, "filter") {
+		a.checkTrivialFilterTrue(app, args[0], args[1])
 		a.checkFilterOfFilter(app, args[0], args[1])
 		a.checkFilterOfUnique(app, args[0], args[1])
 		a.checkFilterNonNullOfMapIf(app, args[0], args[1])
 		a.checkLoopDirectLargeStaticElem(app, fnName, args[0], args[1])
+		a.checkEtaReducibleLoopCallback(app, fnName, args[0], args[1])
 	}
 
 	// PERF044: `listFilesRecursive ./.`
@@ -731,6 +764,8 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 						Safe:  true,
 						Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
 					})
+			} else {
+				a.checkConcatListsMapAttrsToListUnusedValue(app, matlArgs[0], matlArgs[1])
 			}
 		}
 	}
@@ -987,6 +1022,39 @@ func (a *analyzer) checkFold(app *nixparse.AppExpr, fnName string, stepFn, initE
 						suggestion, fix)
 					return
 				}
+			}
+		}
+	}
+
+	// PERF028 enhancement: `foldl' (acc: x: if pred x then true else acc) false xs` -> `builtins.any (x: pred x) xs`
+	// and `foldl' (acc: x: if pred x then acc else false) true xs` -> `builtins.all (x: pred x) xs`.
+	if isDirectBody {
+		if ie, ok := bodyUnwrapped.(*nixparse.IfExpr); ok && !usesIdent(ie.Cond, accParam) {
+			if isIdentNamed(initExpr, "false") && isIdentNamed(ie.Then, "true") && isIdentNamed(ie.Else, accParam) {
+				repl := a.maybeWrapExpr(fmt.Sprintf("builtins.any (%s: %s) %s",
+					elemParam, strings.TrimSpace(a.file.Slice(ie.Cond.GetSpan())), formatAsArg(a.file, listExpr)))
+				a.emit("PERF028", app.Span,
+					fmt.Sprintf("`%s` with `if ... then true else acc` evaluates every element instead of short-circuiting.", fnName),
+					fmt.Sprintf("Replace with `%s`.", repl),
+					&Fix{
+						Title: "Replace boolean `if` fold with short-circuiting `builtins.any`",
+						Safe:  true,
+						Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+					})
+				return
+			}
+			if isIdentNamed(initExpr, "true") && isIdentNamed(ie.Then, accParam) && isIdentNamed(ie.Else, "false") {
+				repl := a.maybeWrapExpr(fmt.Sprintf("builtins.all (%s: %s) %s",
+					elemParam, strings.TrimSpace(a.file.Slice(ie.Cond.GetSpan())), formatAsArg(a.file, listExpr)))
+				a.emit("PERF028", app.Span,
+					fmt.Sprintf("`%s` with `if ... then acc else false` evaluates every element instead of short-circuiting.", fnName),
+					fmt.Sprintf("Replace with `%s`.", repl),
+					&Fix{
+						Title: "Replace boolean `if` fold with short-circuiting `builtins.all`",
+						Safe:  true,
+						Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+					})
+				return
 			}
 		}
 	}
@@ -1268,6 +1336,11 @@ func (a *analyzer) checkBinary(b *nixparse.BinaryExpr) {
 	// PERF038: long chained list concat `a ++ b ++ c ++ d ++ e ++ f ++ g`
 	if b.Op == nixparse.TokConcat {
 		a.checkChainedListConcat(b)
+		return
+	}
+	// PERF096: chained literal attrset updates `base // { a = 1; } // { b = 2; }`
+	if b.Op == nixparse.TokUpdate {
+		a.checkChainedLiteralAttrsetUpdate(b)
 		return
 	}
 	// PERF006, PERF011, PERF027, PERF050, PERF051: emptiness and zero comparisons

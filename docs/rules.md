@@ -1,6 +1,6 @@
 # Static Lint Rules {#rules}
 
-`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **93 pathological Nix performance rules** (`PERF001`–`PERF093`), 61 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
+`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **100 pathological Nix performance rules** (`PERF001`–`PERF100`), 67 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
 
 | Rule | Slug | Severity | Category | Auto-Fix | Summary |
 | --- | --- | --- | --- | --- | --- |
@@ -97,3 +97,10 @@
 | [PERF091](#perf091) | `single-core-build-phase` | warning | build | no | Custom `buildPhase` invokes `make` without `-j$NIX_BUILD_CORES` |
 | [PERF092](#perf092) | `docker-monolithic-build-image` | info | build | no | `dockerTools.buildImage` packs everything into one monolithic layer instead of `buildLayeredImage` |
 | [PERF093](#perf093) | `fetch-unnecessary-dotgit-or-submodules` | info | build | no | Git fetcher enables `leaveDotGit = true` or `fetchSubmodules = true` |
+| [PERF094](#perf094) | `eta-reducible-loop-callback` | warning | evaluation | yes | Eta-reducible lambda `(x: f args... x)` inside `map`/`filter`/`any`/`all`/`concatMap` re-applies invariant arguments per element |
+| [PERF095](#perf095) | `single-attr-inherit-from-in-loop` | info | memory | yes | Single-attribute `inherit (expr) a;` inside a loop allocates an extra `Env` frame and thunk |
+| [PERF096](#perf096) | `chained-literal-attrset-update` | warning | memory | yes | Chained `//` updates of adjacent plain attrset literals allocate intermediate attrsets |
+| [PERF097](#perf097) | `unused-value-attrset-traversal` | warning | memory | yes | `mapAttrsToList`/`foldlAttrs`/`concatMapAttrsStringSep` ignores the attribute value instead of iterating `builtins.attrNames` |
+| [PERF098](#perf098) | `lib-foreach-over-map` | info | evaluation | yes | `lib.forEach xs f` wraps `builtins.map` in a pure-Nix curried closure |
+| [PERF099](#perf099) | `concat-strings-sep-empty-literal-list` | info | memory | yes | `concatStringsSep`/`concatStrings` on a small literal list allocates a list instead of string interpolation |
+| [PERF100](#perf100) | `non-shallow-fetchgit` | warning | io | no | `builtins.fetchGit` with a remote URL and no `shallow = true;` clones full Git history during evaluation |

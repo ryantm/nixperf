@@ -3,7 +3,7 @@
 **`nixperf`** is a fast, zero-dependency Go CLI designed for **LLMs and Nix engineers** to measure, diagnose, lint, and optimize Nix expressions for **evaluation time, CPU, and memory usage**.
 
 - **Documentation & Rule Reference**: https://ryantm.github.io/nixperf/ (built with [mmdoc](https://github.com/ryantm/mmdoc) — also available as agent-friendly [`llms.txt`](https://ryantm.github.io/nixperf/llms.txt) and [`llms-full.txt`](https://ryantm.github.io/nixperf/llms-full.txt))
-- **Rule Explanations**: https://ryantm.github.io/nixperf/rules/ (`PERF001`–`PERF093`)
+- **Rule Explanations**: https://ryantm.github.io/nixperf/rules/ (`PERF001`–`PERF100`)
 - **Runtime Anomalies**: https://ryantm.github.io/nixperf/anomalies/ (`RT001`–`RT010`)
 
 ## Key Capabilities
@@ -22,8 +22,8 @@
 
 4. **Ultra-Fast Static Linter & Deterministic Auto-Fixer (`nixperf lint`)**
    - Hand-written zero-dependency Nix lexer/parser + single-pass parallel AST analyzer + cross-file/`flake.lock` graph pass scanning **>140 MiB/s** (45,900+ `nixpkgs` files in ~800ms).
-   - Detects **93 pathological Nix patterns (`PERF001`–`PERF093`)** across **evaluation complexity & memory** ($O(n^2)$ folds, $O(n^3)$ `unique`-in-fold, per-key `removeAttrs` folds, `elem`-in-loop, large static `elem` lookups, shallow `recursiveUpdate`, unbounded `mapAttrsRecursive` on `pkgs`, expensive `sort` comparators, pure-Nix wrappers over C++ primops, redundant transforms & pipes), **flake & cross-file import graphs** (duplicate locked `nixpkgs` in `flake.lock`, repeated cross-file `import nixpkgs` / parameterized local imports, system-only flake `import nixpkgs`), **NixOS/Home Manager modules** (strict `types.attrsOf`, `types.either`/`oneOf` ordering, dynamic `imports`, redundant `mkMerge`), **store I/O & eval cache** (unfiltered `./.`/`../.`, parent-dir `"${./.}/file"` interpolations, IFD, unpinned `fetchTarball`, impure `currentTime`/`currentSystem`/`getEnv`, root `readDir`/`listFilesRecursive`, repeated `readFile`), and **derivation builds** (trivial `runCommand`, `mkDerivation` missing `dontConfigure`/`dontBuild`, single-core `make` in `buildPhase`, monolithic `dockerTools.buildImage`, `leaveDotGit`/`fetchSubmodules`).
-   - Applies **semantics-preserving deterministic auto-fixes** (`-fix`, `-fix-dry-run`, `-diff`) for 61 rules.
+   - Detects **100 pathological Nix patterns (`PERF001`–`PERF100`)** across **evaluation complexity & memory** ($O(n^2)$ folds, $O(n^3)$ `unique`-in-fold, per-key `removeAttrs` folds, `elem`-in-loop, large static `elem` lookups, shallow `recursiveUpdate`, unbounded `mapAttrsRecursive` on `pkgs`, expensive `sort` comparators, eta-reducible loop callbacks, single-attr `inherit (expr) a;` in loops, chained literal `//` updates, unused-key & unused-value attrset traversals, `lib.forEach`, small literal `concatStringsSep`, pure-Nix wrappers over C++ primops, redundant transforms & pipes), **flake & cross-file import graphs** (1-hop & multi-hop transitive duplicate `nixpkgs` in `flake.lock`, repeated cross-file `import nixpkgs` / parameterized local imports, system-only flake `import nixpkgs`), **NixOS/Home Manager modules** (strict `types.attrsOf`, `types.either`/`oneOf` ordering, dynamic `imports`, redundant `mkMerge`), **store I/O & eval cache** (unfiltered `./.`/`../.`, parent-dir `"${./.}/file"` interpolations, IFD, unpinned `fetchTarball`, non-shallow remote `builtins.fetchGit`, impure `currentTime`/`currentSystem`/`getEnv`, root `readDir`/`listFilesRecursive`, repeated `readFile`), and **derivation builds** (trivial `runCommand`, `mkDerivation` missing `dontConfigure`/`dontBuild`, single-core `make` in `buildPhase`, monolithic `dockerTools.buildImage`, `leaveDotGit`/`fetchSubmodules`).
+   - Applies **semantics-preserving deterministic auto-fixes** (`-fix`, `-fix-dry-run`, `-diff`) for 67 rules.
    - CI-ready outputs: `text`, `llm` (Markdown), `json`, `sarif` (SARIF 2.1.0), and `github` (GitHub Actions annotations).
 
 ---

@@ -130,41 +130,66 @@ func (a *analyzer) checkFlakeLockDuplicateNixpkgs() {
 			continue
 		}
 		dNodeKey := resolveLockInput(&lock, rootNode.Inputs[direct])
-		dNode, ok := lock.Nodes[dNodeKey]
-		if !ok || len(dNode.Inputs) == 0 {
+		if dNodeKey == "" {
 			continue
 		}
-		subNames := make([]string, 0, len(dNode.Inputs))
-		for sk := range dNode.Inputs {
-			subNames = append(subNames, sk)
+		// BFS over transitive lock graph from this direct input to catch both 1-hop (`foo.nixpkgs`)
+		// and multi-hop (`determinate.nix.nixpkgs`) duplicate nixpkgs instances!
+		type qItem struct {
+			nodeKey string
+			path    []string
 		}
-		sort.Strings(subNames)
-		for _, sub := range subNames {
-			if sub != "nixpkgs" {
+		visited := map[string]bool{dNodeKey: true}
+		queue := []qItem{{nodeKey: dNodeKey, path: []string{direct}}}
+		foundForDirect := make(map[string]bool)
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			curNode, ok := lock.Nodes[cur.nodeKey]
+			if !ok || len(curNode.Inputs) == 0 {
 				continue
 			}
-			targetKey := resolveLockInput(&lock, dNode.Inputs[sub])
-			if targetKey == "" || targetKey == rootNixpkgsNode {
-				continue
+			subNames := make([]string, 0, len(curNode.Inputs))
+			for sk := range curNode.Inputs {
+				subNames = append(subNames, sk)
 			}
-			tNode, ok := lock.Nodes[targetKey]
-			if !ok || !isNixpkgsLockNode(targetKey, tNode) {
-				continue
+			sort.Strings(subNames)
+			for _, sub := range subNames {
+				targetKey := resolveLockInput(&lock, curNode.Inputs[sub])
+				if targetKey == "" || targetKey == rootNixpkgsNode {
+					continue
+				}
+				tNode, ok := lock.Nodes[targetKey]
+				if !ok {
+					continue
+				}
+				nextPath := append(append([]string(nil), cur.path...), sub)
+				if sub == "nixpkgs" && isNixpkgsLockNode(targetKey, tNode) {
+					if rootNixpkgsRev != "" && tNode.Locked != nil && tNode.Locked.Rev == rootNixpkgsRev {
+						continue
+					}
+					if foundForDirect[targetKey] {
+						continue
+					}
+					foundForDirect[targetKey] = true
+					revShort := targetKey
+					if tNode.Locked != nil && len(tNode.Locked.Rev) >= 7 {
+						revShort = tNode.Locked.Rev[:7]
+					}
+					distinctNodes[targetKey] = true
+					dups = append(dups, dupEntry{
+						directInput: direct,
+						subInput:    strings.Join(nextPath, ".inputs."),
+						targetNode:  targetKey,
+						revShort:    revShort,
+					})
+					continue
+				}
+				if !visited[targetKey] && len(nextPath) <= 4 {
+					visited[targetKey] = true
+					queue = append(queue, qItem{nodeKey: targetKey, path: nextPath})
+				}
 			}
-			if rootNixpkgsRev != "" && tNode.Locked != nil && tNode.Locked.Rev == rootNixpkgsRev {
-				continue
-			}
-			revShort := targetKey
-			if tNode.Locked != nil && len(tNode.Locked.Rev) >= 7 {
-				revShort = tNode.Locked.Rev[:7]
-			}
-			distinctNodes[targetKey] = true
-			dups = append(dups, dupEntry{
-				directInput: direct,
-				subInput:    sub,
-				targetNode:  targetKey,
-				revShort:    revShort,
-			})
 		}
 	}
 
@@ -179,11 +204,12 @@ func (a *analyzer) checkFlakeLockDuplicateNixpkgs() {
 		} else if sp, ok := inputSpans["__inputs__"]; ok {
 			span = sp
 		}
+		followsAttr := fmt.Sprintf("inputs.%s.follows = \"nixpkgs\";", d.subInput)
 		a.emit("PERF078", span,
-			fmt.Sprintf("Flake input `%s` locks a separate `nixpkgs` instance (`%s`, %d extra `nixpkgs` node(s) in `flake.lock`), multiplying Nixpkgs evaluation memory and time.",
-				d.directInput, d.revShort, len(distinctNodes)),
-			fmt.Sprintf("Consider adding `inputs.%s.inputs.nixpkgs.follows = \"nixpkgs\";` to share one Nixpkgs evaluation. Caution: `.follows` changes the Nixpkgs version seen by `%s` and may alter behavior or miss upstream binary caches — test builds before keeping.",
-				d.directInput, d.directInput),
+			fmt.Sprintf("Flake input `%s` locks a separate `nixpkgs` instance via `%s` (`%s`, %d extra `nixpkgs` node(s) in `flake.lock`), multiplying Nixpkgs evaluation memory and time.",
+				d.directInput, d.subInput, d.revShort, len(distinctNodes)),
+			fmt.Sprintf("Consider adding `%s` to share one Nixpkgs evaluation. Caution: `.follows` changes the Nixpkgs version seen by `%s` and may alter behavior or miss upstream binary caches — test builds before keeping.",
+				followsAttr, d.directInput),
 			nil)
 	}
 }

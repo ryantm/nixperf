@@ -11,7 +11,7 @@
 
 ## Overview
 
-When `flake.nix` has a sibling `flake.lock`, `nixperf` inspects the lock graph to detect direct flake inputs whose own transitive `nixpkgs` input locks a different `nixpkgs` revision than the root flake's `nixpkgs`.
+When `flake.nix` has a sibling `flake.lock`, `nixperf` traverses the full transitive lock graph (both 1-hop `foo.inputs.nixpkgs` and multi-hop `foo.inputs.bar.inputs.nixpkgs` chains) to detect inputs locking a different `nixpkgs` revision than the root flake's `nixpkgs`.
 
 ## Why this is slow
 

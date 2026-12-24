@@ -891,20 +891,38 @@ func (a *analyzer) checkMapAttrsToListOfFilterAttrs(app *nixparse.AppExpr, mapKe
 
 // PERF057: `builtins.listToAttrs (builtins.map (x: lib.nameValuePair k v) xs)` -> `{ name = k; value = v; }`.
 func (a *analyzer) checkListToAttrsNameValuePair(app *nixparse.AppExpr, arg nixparse.Expr) {
-	_, mapArgs, ok := matchCall(arg, "map")
-	if !ok || len(mapArgs) != 2 {
+	if _, mapArgs, ok := matchCall(arg, "map"); ok && len(mapArgs) == 2 {
+		// Skip when PERF010 handles `listToAttrs (map ... (attrNames s))`.
+		if _, anArgs, ok := matchCall(mapArgs[1], "attrNames"); ok && len(anArgs) == 1 {
+			return
+		}
+		lam, ok := nixparse.UnwrapParen(mapArgs[0]).(*nixparse.LambdaExpr)
+		if !ok {
+			return
+		}
+		a.emitNameValuePairInlineFix(nixparse.UnwrapParen(lam.Body), "listToAttrs (map ...)")
 		return
 	}
-	// Skip when PERF010 handles `listToAttrs (map ... (attrNames s))`.
-	if _, anArgs, ok := matchCall(mapArgs[1], "attrNames"); ok && len(anArgs) == 1 {
-		return
+	if _, cmArgs, ok := matchCall(arg, "concatMap"); ok && len(cmArgs) == 2 {
+		lam, ok := nixparse.UnwrapParen(cmArgs[0]).(*nixparse.LambdaExpr)
+		if !ok {
+			return
+		}
+		// Check singleton list `[ (lib.nameValuePair k v) ]` or `if cond then [ (lib.nameValuePair k v) ] else []`
+		nixparse.Walk(lam.Body, func(node nixparse.Expr) bool {
+			if nvpApp, ok := node.(*nixparse.AppExpr); ok {
+				if _, nvpArgs, ok := matchCall(nvpApp, "nameValuePair"); ok && len(nvpArgs) == 2 {
+					a.emitNameValuePairInlineFix(nvpApp, "listToAttrs (concatMap ...)")
+					return false
+				}
+			}
+			return true
+		})
 	}
-	lam, ok := nixparse.UnwrapParen(mapArgs[0]).(*nixparse.LambdaExpr)
-	if !ok {
-		return
-	}
-	body := nixparse.UnwrapParen(lam.Body)
-	nvpApp, ok := body.(*nixparse.AppExpr)
+}
+
+func (a *analyzer) emitNameValuePairInlineFix(expr nixparse.Expr, ctx string) {
+	nvpApp, ok := expr.(*nixparse.AppExpr)
 	if !ok {
 		return
 	}
@@ -916,7 +934,7 @@ func (a *analyzer) checkListToAttrsNameValuePair(app *nixparse.AppExpr, arg nixp
 		strings.TrimSpace(a.file.Slice(nvpArgs[0].GetSpan())),
 		strings.TrimSpace(a.file.Slice(nvpArgs[1].GetSpan())))
 	a.emit("PERF057", nvpApp.Span,
-		"Calling curried pure-Nix `lib.nameValuePair` inside `listToAttrs (map ...)` adds per-element thunk overhead.",
+		fmt.Sprintf("Calling curried pure-Nix `lib.nameValuePair` inside `%s` adds per-element thunk overhead.", ctx),
 		fmt.Sprintf("Replace with inline attrset literal `%s`.", repl),
 		&Fix{
 			Title: "Replace `lib.nameValuePair` with inline `{ name = ...; value = ...; }` literal",

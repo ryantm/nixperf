@@ -513,6 +513,51 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF086",
 			expr: `let xs = [ "k0" "nope" "k11" 42 null "k5" ]; in [ (builtins.filter (x: builtins.elem x [ "k0" "k1" "k2" "k3" "k4" "k5" "k6" "k7" "k8" "k9" "k10" "k11" ]) xs) (builtins.filter (x: !(builtins.elem x [ "k0" "k1" "k2" "k3" "k4" "k5" "k6" "k7" "k8" "k9" "k10" "k11" ])) xs) (builtins.any (x: builtins.elem x [ "k0" "k1" "k2" "k3" "k4" "k5" "k6" "k7" "k8" "k9" "k10" "k11" ]) xs) (builtins.all (x: builtins.elem x [ "k0" "k1" "k2" "k3" "k4" "k5" "k6" "k7" "k8" "k9" "k10" "k11" ]) [ "k0" "k11" ]) ]`,
 		},
+		{
+			name: "PERF094_eta_reducible_loop_callbacks",
+			rule: "PERF094",
+			expr: `let lib = { hasPrefix = p: s: builtins.substring 0 (builtins.stringLength p) s == p; removePrefix = p: s: if lib.hasPrefix p s then builtins.substring (builtins.stringLength p) (builtins.stringLength s) s else s; }; xs = [ "foo-1" "bar-2" "foo-3" ]; in [ (builtins.filter (s: lib.hasPrefix "foo" s) xs) (builtins.map (s: lib.removePrefix "foo-" s) xs) (builtins.map (x: builtins.toString x) [ 1 2 3 ]) (builtins.map (x: builtins.replaceStrings [ "a" ] [ "b" ] x) [ "ab" "ba" ]) (builtins.map (x: builtins.elemAt x 0) [ [ 1 2 ] [ 3 4 ] ]) ]`,
+		},
+		{
+			name: "PERF095_single_attr_inherit_from_in_loop",
+			rule: "PERF095",
+			expr: `let xs = [ { sub = { a = 1; }; } { sub = { a = 2; }; } ]; in builtins.map (x: { inherit (x.sub) a; c = 9; }) xs`,
+		},
+		{
+			name: "PERF096_chained_literal_attrset_update",
+			rule: "PERF096",
+			expr: `let base = { k = 0; }; in [ (base // { a = 1; } // { b = 2; } // { c = 3; }) ({ x = 1; } // { y = 2; }) ]`,
+		},
+		{
+			name: "PERF097_unused_value_attrset_traversals",
+			rule: "PERF097",
+			expr: `let lib = { mapAttrsToList = f: s: builtins.attrValues (builtins.mapAttrs f s); foldlAttrs = f: init: s: builtins.foldl' (acc: k: f acc k s.${k}) init (builtins.attrNames s); concatMapAttrsStringSep = sep: f: s: builtins.concatStringsSep sep (builtins.attrValues (builtins.mapAttrs f s)); }; s = { a = 1; bb = 2; }; in [ (lib.mapAttrsToList (k: _: "x-${k}") s) (lib.mapAttrsToList (k: _: k) s) (builtins.concatLists (lib.mapAttrsToList (k: _: [ k "${k}2" ]) s)) (lib.foldlAttrs (acc: k: _: acc + builtins.stringLength k) 0 s) (lib.concatMapAttrsStringSep "," (k: _: "x-${k}") s) ]`,
+		},
+		{
+			name: "PERF098_lib_foreach_over_map",
+			rule: "PERF098",
+			expr: `let lib = { forEach = xs: f: builtins.map f xs; }; in lib.forEach [ 1 2 3 ] (x: x * 2)`,
+		},
+		{
+			name: "PERF099_concatStringsSep_literal_list",
+			rule: "PERF099",
+			expr: `let lib = { concatStrings = builtins.concatStringsSep ""; }; xs = [ "a" "b" ]; in [ (builtins.concatStringsSep "" [ "pre-" "mid" "-suf" ]) (lib.concatStrings [ "x" "y" ]) (builtins.map (x: builtins.concatStringsSep "-" [ "p" x "s" ]) xs) ]`,
+		},
+		{
+			name: "PERF028_fold_if_then_true_else_acc",
+			rule: "PERF028",
+			expr: `let xs = [ 1 2 3 ]; in [ (builtins.foldl' (acc: x: if x == 2 then true else acc) false xs) (builtins.foldl' (acc: x: if x > 0 then acc else false) true xs) ]`,
+		},
+		{
+			name: "PERF057_listToAttrs_concatMap_nameValuePair",
+			rule: "PERF057",
+			expr: `let lib = { nameValuePair = name: value: { inherit name value; }; }; xs = [ "a" "b" ]; in builtins.listToAttrs (builtins.concatMap (x: [ (lib.nameValuePair x 1) (lib.nameValuePair "${x}2" 2) ]) xs)`,
+		},
+		{
+			name: "PERF076_double_reverse_take0_drop0_filter_true",
+			rule: "PERF076",
+			expr: `let lib = { reverseList = xs: let l = builtins.length xs; in builtins.genList (n: builtins.elemAt xs (l - n - 1)) l; take = n: xs: builtins.genList (i: builtins.elemAt xs i) n; drop = n: xs: xs; filterAttrs = p: s: s; }; xs = [ 1 2 3 ]; s = { a = 1; }; in [ (lib.reverseList (lib.reverseList xs)) (lib.take 0 xs) (lib.drop 0 xs) (builtins.filter (_: true) xs) (lib.filterAttrs (_: _: true) s) ]`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {
@@ -896,6 +941,35 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 	if diags := lintString(t, `fetchFromGitHub { owner = "o"; repo = "r"; rev = "v1"; fetchSubmodules = false; }`); hasRule(diags, "PERF093") {
 		t.Errorf("unexpected PERF093 on fetchSubmodules = false: %+v", diags)
 	}
+
+	// PERF095: multi-attr inherit (expr) a b; or outside loop must NOT trigger
+	if diags := lintString(t, `builtins.map (x: { inherit (x) a b; }) xs`); hasRule(diags, "PERF095") {
+		t.Errorf("unexpected PERF095 on multi-attr inherit: %+v", diags)
+	}
+	if diags := lintString(t, `{ inherit (x) a; }`); hasRule(diags, "PERF095") {
+		t.Errorf("unexpected PERF095 outside loop: %+v", diags)
+	}
+
+	// PERF096: overlapping keys in chained literal update must NOT trigger
+	if diags := lintString(t, `{ a = 1; } // { a = 2; }`); hasRule(diags, "PERF096") {
+		t.Errorf("unexpected PERF096 on overlapping keys: %+v", diags)
+	}
+
+	// PERF098: flatten (forEach ...) should fire PERF023 without duplicate PERF098
+	if diags := lintString(t, `lib.flatten (lib.forEach xs (x: [ x ]))`); !hasRule(diags, "PERF023") || hasRule(diags, "PERF098") {
+		t.Errorf("expected only PERF023 without duplicate PERF098, got %+v", diags)
+	}
+
+	// PERF100: non-shallow remote fetchGit
+	if diags := lintString(t, `builtins.fetchGit { url = "https://github.com/o/r.git"; rev = "abc"; }`); !hasRule(diags, "PERF100") {
+		t.Errorf("expected PERF100 on remote fetchGit without shallow = true")
+	}
+	if diags := lintString(t, `builtins.fetchGit { url = "https://github.com/o/r.git"; rev = "abc"; shallow = true; }`); hasRule(diags, "PERF100") {
+		t.Errorf("unexpected PERF100 when shallow = true is set: %+v", diags)
+	}
+	if diags := lintString(t, `builtins.fetchGit { url = ./.; }`); hasRule(diags, "PERF100") {
+		t.Errorf("unexpected PERF100 on local path fetchGit: %+v", diags)
+	}
 }
 
 func TestFlakeLockDuplicateNixpkgsAndCrossFileGraph(t *testing.T) {
@@ -920,6 +994,7 @@ func TestFlakeLockDuplicateNixpkgsAndCrossFileGraph(t *testing.T) {
       "inputs": {
         "nixpkgs": "nixpkgs",
         "home-manager": "home-manager",
+        "determinate": "determinate",
         "clean-tool": "clean-tool"
       }
     },
@@ -932,6 +1007,17 @@ func TestFlakeLockDuplicateNixpkgsAndCrossFileGraph(t *testing.T) {
     "home-manager": {
       "inputs": { "nixpkgs": "nixpkgs_2" },
       "locked": { "type": "github", "owner": "nix-community", "repo": "home-manager", "rev": "3333333" }
+    },
+    "determinate": {
+      "inputs": { "nix": "det_nix" },
+      "locked": { "type": "github", "owner": "DeterminateSystems", "repo": "determinate", "rev": "5555555" }
+    },
+    "det_nix": {
+      "inputs": { "nixpkgs": "nixpkgs_3" },
+      "locked": { "type": "github", "owner": "DeterminateSystems", "repo": "nix-src", "rev": "6666666" }
+    },
+    "nixpkgs_3": {
+      "locked": { "type": "github", "owner": "NixOS", "repo": "nixpkgs", "rev": "7777777777777777777777777777777777777777" }
     },
     "clean-tool": {
       "inputs": { "nixpkgs": ["nixpkgs"] },
@@ -956,14 +1042,23 @@ func TestFlakeLockDuplicateNixpkgsAndCrossFileGraph(t *testing.T) {
 			perf078 = append(perf078, d)
 		}
 	}
-	if len(perf078) != 1 {
-		t.Fatalf("expected exactly 1 PERF078 (home-manager only, not clean-tool), got %d: %+v", len(perf078), perf078)
+	if len(perf078) != 2 {
+		t.Fatalf("expected 2 PERF078 (home-manager 1-hop + determinate.nix 2-hop, not clean-tool), got %d: %+v", len(perf078), perf078)
 	}
-	if perf078[0].Fix != nil {
+	if perf078[0].Fix != nil || perf078[1].Fix != nil {
 		t.Errorf("PERF078 must NOT have an auto-fix because .follows can change behavior")
 	}
-	if !strings.Contains(perf078[0].Message, "home-manager") {
-		t.Errorf("expected PERF078 message to name home-manager, got %q", perf078[0].Message)
+	foundHM, foundDet := false, false
+	for _, d := range perf078 {
+		if strings.Contains(d.Message, "home-manager") {
+			foundHM = true
+		}
+		if strings.Contains(d.Message, "determinate.inputs.nix.inputs.nixpkgs") {
+			foundDet = true
+		}
+	}
+	if !foundHM || !foundDet {
+		t.Errorf("expected both 1-hop home-manager and 2-hop determinate.inputs.nix.inputs.nixpkgs, got %+v", perf078)
 	}
 
 	// PERF079: cross-file repeated `import nixpkgs` and parameterized local imports

@@ -342,6 +342,84 @@ func (a *analyzer) checkAttrValsOfAttrNames(app *nixparse.AppExpr, namesArg, set
 		})
 }
 
+func (a *analyzer) checkDoubleReverseList(app *nixparse.AppExpr, arg nixparse.Expr) {
+	_, innerArgs, ok := matchCall(arg, "reverseList")
+	if !ok || len(innerArgs) != 1 {
+		return
+	}
+	repl := a.maybeWrapExpr(strings.TrimSpace(a.file.Slice(innerArgs[0].GetSpan())))
+	a.emit("PERF076", app.Span,
+		"`reverseList (reverseList xs)` allocates two reversed copies for a no-op.",
+		fmt.Sprintf("Replace with `%s`.", repl),
+		&Fix{
+			Title: "Remove redundant double `reverseList`",
+			Safe:  true,
+			Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+		})
+}
+
+func (a *analyzer) checkZeroTakeOrDrop(app *nixparse.AppExpr, fnShort string, countArg, listArg nixparse.Expr) {
+	if !isIntLitZero(countArg) {
+		return
+	}
+	if fnShort == "take" {
+		a.emit("PERF076", app.Span,
+			"`lib.take 0 xs` always returns `[ ]`.",
+			"Replace with `[ ]`.",
+			&Fix{
+				Title: "Replace `lib.take 0 xs` with `[ ]`",
+				Safe:  true,
+				Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: "[ ]"}},
+			})
+		return
+	}
+	repl := a.maybeWrapExpr(strings.TrimSpace(a.file.Slice(listArg.GetSpan())))
+	a.emit("PERF076", app.Span,
+		"`lib.drop 0 xs` allocates a full copy of `xs` for a no-op.",
+		fmt.Sprintf("Replace with `%s`.", repl),
+		&Fix{
+			Title: "Remove no-op `lib.drop 0`",
+			Safe:  true,
+			Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+		})
+}
+
+func (a *analyzer) checkTrivialFilterTrue(app *nixparse.AppExpr, predArg, listArg nixparse.Expr) {
+	lam, ok := nixparse.UnwrapParen(predArg).(*nixparse.LambdaExpr)
+	if !ok || lam.HasFormals {
+		return
+	}
+	if isIdentNamed(lam.Body, "true") {
+		repl := a.maybeWrapExpr(strings.TrimSpace(a.file.Slice(listArg.GetSpan())))
+		a.emit("PERF076", app.Span,
+			"`filter (_: true) xs` allocates a full copy of `xs` for a no-op.",
+			fmt.Sprintf("Replace with `%s`.", repl),
+			&Fix{
+				Title: "Remove no-op `filter (_: true)`",
+				Safe:  true,
+				Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+			})
+	}
+}
+
+func (a *analyzer) checkTrivialFilterAttrsTrue(app *nixparse.AppExpr, predArg, setArg nixparse.Expr) {
+	_, _, body, ok := extractTwoArgLambda(predArg)
+	if !ok {
+		return
+	}
+	if isIdentNamed(body, "true") {
+		repl := a.maybeWrapExpr(strings.TrimSpace(a.file.Slice(setArg.GetSpan())))
+		a.emit("PERF076", app.Span,
+			"`filterAttrs (_: _: true) s` rebuilds the entire attrset in pure Nix for a no-op.",
+			fmt.Sprintf("Replace with `%s`.", repl),
+			&Fix{
+				Title: "Remove no-op `filterAttrs (_: _: true)`",
+				Safe:  true,
+				Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+			})
+	}
+}
+
 // PERF077: `builtins.fetchTarball` without `sha256` / `hash`.
 func (a *analyzer) checkUnpinnedFetchTarball(app *nixparse.AppExpr, arg nixparse.Expr) {
 	u := nixparse.UnwrapParen(arg)
