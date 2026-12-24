@@ -1,6 +1,6 @@
 # Static Lint Rules {#rules}
 
-`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **100 pathological Nix performance rules** (`PERF001`–`PERF100`), 67 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
+`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **112 pathological Nix performance rules** (`PERF001`–`PERF112`), 71 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
 
 | Rule | Slug | Severity | Category | Auto-Fix | Summary |
 | --- | --- | --- | --- | --- | --- |
@@ -104,3 +104,15 @@
 | [PERF098](#perf098) | `lib-foreach-over-map` | info | evaluation | yes | `lib.forEach xs f` wraps `builtins.map` in a pure-Nix curried closure |
 | [PERF099](#perf099) | `concat-strings-sep-empty-literal-list` | info | memory | yes | `concatStringsSep`/`concatStrings` on a small literal list allocates a list instead of string interpolation |
 | [PERF100](#perf100) | `non-shallow-fetchgit` | warning | io | no | `builtins.fetchGit` with a remote URL and no `shallow = true;` clones full Git history during evaluation |
+| [PERF101](#perf101) | `sort-lambda-less-than` | warning | evaluation | yes | `builtins.sort (a: b: a < b)` bypasses C++ Nix's `prim_lessThan` fast path |
+| [PERF102](#perf102) | `list-concat-in-elem-any-all-length` | warning | memory | yes | `elem`/`any`/`all`/`length` over `a ++ b` allocates and copies the concatenated list |
+| [PERF103](#perf103) | `lib-count-over-length-filter` | info | evaluation | yes | `lib.count pred xs` runs pure-Nix `foldl'` instead of `builtins.length (builtins.filter pred xs)` |
+| [PERF104](#perf104) | `inline-attrset-dispatch-in-lambda` | warning | memory | no | Inline attrset dispatch `{ a = ...; b = ...; }.${x}` inside a lambda/loop allocates a fresh attrset per call |
+| [PERF105](#perf105) | `chained-string-plus` | info | memory | no | Chained binary string `+` allocates quadratic copies and re-parses string context at each `+` |
+| [PERF106](#perf106) | `empty-let-in` | info | memory | yes | Empty `let in expr` allocates an unused zero-slot `Env` frame |
+| [PERF107](#perf107) | `deep-seq-in-fold` | warning | complexity | no | `builtins.deepSeq` inside a fold re-traverses the entire accumulator in O(n^2 log n) |
+| [PERF108](#perf108) | `scoped-import-uncached` | warning | memory | no | `builtins.scopedImport` bypasses `fileEvalCache` and leaks parsed AST nodes |
+| [PERF109](#perf109) | `try-eval-in-loop` | warning | evaluation | no | `builtins.tryEval` inside a traversal loop unwinds C++ exceptions and registers Boehm GC finalizers |
+| [PERF110](#perf110) | `path-literal-in-string-primop` | warning | io | no | `stringLength`/`substring`/`unsafeDiscardStringContext` on a path literal silently copies it to `/nix/store` |
+| [PERF111](#perf111) | `multi-dynamic-attrset-literal` | info | complexity | no | Attrset literal mixing many dynamic keys triggers O(K * (S + K) log(S + K)) re-sorting |
+| [PERF112](#perf112) | `unhoisted-lib-selects-in-loop` | info | evaluation | no | Repeated `lib.*` attribute lookups inside a loop callback |

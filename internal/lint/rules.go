@@ -55,6 +55,7 @@ type analyzer struct {
 	lambdaDepth      int // total enclosing lambdas
 	innerLambdaDepth int // lambdas other than the file's top-level module function
 	loopDepth        int // inside map/filter/fold/concatMap/mapAttrs/genList callback
+	foldDepth        int // inside foldl'/foldl/foldr/foldlAttrs callback
 	withDepth        int // inside `with`
 
 	nixpkgsImports  int
@@ -199,6 +200,7 @@ func (a *analyzer) visit(e nixparse.Expr) {
 
 	case *nixparse.BinaryExpr:
 		a.checkBinary(n)
+		a.checkChainedStringPlus(n)
 		a.parents = append(a.parents, n)
 		a.visit(n.Left)
 		a.visit(n.Right)
@@ -217,6 +219,7 @@ func (a *analyzer) visit(e nixparse.Expr) {
 
 	case *nixparse.AttrSetExpr:
 		a.checkAttrSet(n)
+		a.checkMultiDynamicAttrSet(n)
 		if n.Rec || n.Legacy {
 			a.checkRecursiveTailBindings(n.Bindings)
 		}
@@ -234,6 +237,7 @@ func (a *analyzer) visit(e nixparse.Expr) {
 		return
 
 	case *nixparse.LetExpr:
+		a.checkEmptyLetIn(n)
 		a.checkRecursiveTailBindings(n.Bindings)
 		a.parents = append(a.parents, n)
 		sc := make(map[string]bool)
@@ -320,6 +324,7 @@ func (a *analyzer) visit(e nixparse.Expr) {
 
 	case *nixparse.SelectExpr:
 		a.checkImpureEvalCacheBusterSelect(n)
+		a.checkInlineAttrSetDispatch(n)
 		a.parents = append(a.parents, n)
 		a.visit(n.Target)
 		for _, seg := range n.Path {
@@ -398,11 +403,24 @@ func (a *analyzer) visitBindings(bindings []nixparse.Binding) {
 
 func (a *analyzer) visitTraversalApp(app *nixparse.AppExpr, fn nixparse.Expr, args []nixparse.Expr) {
 	a.visit(fn)
+	fnName, _ := nixparse.StaticCallPath(fn)
+	isFold := isFoldFn(fnName) || shortFnName(fnName) == "foldlAttrs"
 	// First arg is the callback for map/filter/concatMap/foldl'/foldr/any/all/genList/mapAttrs/filterAttrs.
+	cbIdx := 0
+	if shortFnName(fnName) == "forEach" || shortFnName(fnName) == "genAttrs" || shortFnName(fnName) == "concatMapStringsSep" || shortFnName(fnName) == "concatMapAttrsStringSep" {
+		cbIdx = 1
+	}
 	for i, arg := range args {
-		if i == 0 {
+		if i == cbIdx {
+			a.checkUnhoistedLibSelectsInCallback(arg)
 			a.loopDepth++
+			if isFold {
+				a.foldDepth++
+			}
 			a.visit(arg)
+			if isFold {
+				a.foldDepth--
+			}
 			a.loopDepth--
 		} else {
 			a.visit(arg)
@@ -527,9 +545,40 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkIdentityMapAttrs(app, args[0], args[1])
 	}
 
-	// PERF076: `length (map/sort/reverseList ...)`
+	// PERF076 & PERF102: `length` checks
 	if len(args) == 1 && isBuiltinOrLib(fnName, "length") {
 		a.checkLengthOfLengthPreserving(app, args[0])
+		a.checkListConcatInConsumer(app, "length", args)
+	}
+
+	// PERF101: `sort (a: b: a < b)` bypasses `prim_lessThan` fast path (works for 1- or 2-arg applications)
+	if (len(args) == 1 || len(args) == 2) && isBuiltinOrLib(fnName, "sort") {
+		a.checkSortLambdaLessThan(app, args[0])
+	}
+
+	// PERF103: `lib.count pred xs` -> `builtins.length (builtins.filter pred xs)`
+	if len(args) == 2 && (fnName == "lib.count" || fnName == "lib.lists.count" || fnName == "lists.count" || fnName == "count") {
+		a.checkLibCount(app, fnName, args[0], args[1])
+	}
+
+	// PERF107: `builtins.deepSeq` inside a fold
+	if len(args) == 2 && isBuiltinOrLib(fnName, "deepSeq") {
+		a.checkDeepSeqInFold(app)
+	}
+
+	// PERF108: `builtins.scopedImport` bypasses fileEvalCache
+	if (len(args) == 1 || len(args) == 2) && (fnName == "builtins.scopedImport" || fnName == "scopedImport") {
+		a.checkScopedImport(app)
+	}
+
+	// PERF109: `builtins.tryEval` inside a loop
+	if len(args) == 1 && (fnName == "builtins.tryEval" || fnName == "tryEval") {
+		a.checkTryEvalInLoop(app)
+	}
+
+	// PERF110: `stringLength`/`substring`/`unsafeDiscardStringContext` on a path literal
+	if isBuiltinOrLib(fnName, "stringLength") || isBuiltinOrLib(fnName, "substring") || isBuiltinOrLib(fnName, "unsafeDiscardStringContext") {
+		a.checkPathInStringPrimop(app, shortFnName(fnName), args)
 	}
 
 	// PERF076: `lib.attrVals (attrNames s) s`
@@ -635,7 +684,7 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkGenAttrsOfAttrNames(app, args[0], args[1])
 	}
 
-	// PERF036, PERF037, PERF063, PERF086 & PERF094: `any`/`all` checks
+	// PERF036, PERF037, PERF063, PERF086, PERF094 & PERF102: `any`/`all` checks
 	if len(args) == 2 && (isBuiltinOrLib(fnName, "any") || isBuiltinOrLib(fnName, "all")) {
 		a.checkAnyAllPatterns(app, shortFnName(fnName), args[0], args[1])
 		if shortFnName(fnName) == "any" {
@@ -643,6 +692,7 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		}
 		a.checkLoopDirectLargeStaticElem(app, fnName, args[0], args[1])
 		a.checkEtaReducibleLoopCallback(app, fnName, args[0], args[1])
+		a.checkListConcatInConsumer(app, shortFnName(fnName), args)
 	}
 
 	// PERF059: `last (reverseList xs)` / `elemAt (drop n xs) m`
@@ -715,8 +765,10 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkRootListFilesRecursive(app, args[0])
 	}
 
-	// PERF005, PERF009, PERF037, PERF074 & PERF086: `elem` checks
+	// PERF005, PERF009, PERF037, PERF074, PERF076, PERF086 & PERF102: `elem` checks
 	if len(args) == 2 && (fnName == "builtins.elem" || fnName == "lib.elem" || fnName == "lib.lists.elem" || fnName == "elem") {
+		a.checkElemOfReverseList(app, args[0], args[1])
+		a.checkListConcatInConsumer(app, "elem", args)
 		if !a.checkElemSingletonOrEmpty(app, args[0], args[1]) {
 			a.checkElem(app, args[0], args[1])
 			a.checkElemOfMap(app, args[0], args[1])
@@ -2188,6 +2240,9 @@ func (a *analyzer) checkWith(w *nixparse.WithExpr) {
 			"`with` inside a loop/traversal callback performs dynamic attribute lookups on every iteration.",
 			"Use explicit attribute selection (`x.attr`) or `let inherit (...) ...; in` bindings.",
 			nil)
+		return
+	}
+	if w.Body == nil {
 		return
 	}
 	body := nixparse.UnwrapParen(w.Body)

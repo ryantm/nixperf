@@ -39,6 +39,8 @@ Use `lib.mergeAttrsList` for O(n log n) balanced binary merging (preserving righ
 
 `lib.mergeAttrsList` is implemented in pure Nix recursion, whereas `builtins.foldl'` loops in C++. When merging small numbers of tiny attrsets (roughly fewer than 64–128 sets of 1–3 keys each), C++ `foldl'` can be faster than `lib.mergeAttrsList`; for large lists or large sets, `lib.mergeAttrsList` or `builtins.listToAttrs` wins dramatically.
 
+Note also that modern C++ Nix's layered `Bindings` optimization (`src/libexpr/eval.cc:ExprOpUpdate`) only shares the **LHS** (`baseLayer`) and always copies the **RHS** in full: `foldl' (acc: x: { ${x} = 1; } // acc) { }` remains strictly $O(n^2)$ even on modern C++ Nix, whereas `acc // { ... }` is amortized $O(n \log n)$ (up to 8 layers) and both directions remain $O(n^2)$ in Lix.
+
 ## Related
 
 [RT001](#rt001), [PERF004](#perf004), [PERF010](#perf010)

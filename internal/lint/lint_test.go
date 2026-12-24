@@ -556,7 +556,27 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 		{
 			name: "PERF076_double_reverse_take0_drop0_filter_true",
 			rule: "PERF076",
-			expr: `let lib = { reverseList = xs: let l = builtins.length xs; in builtins.genList (n: builtins.elemAt xs (l - n - 1)) l; take = n: xs: builtins.genList (i: builtins.elemAt xs i) n; drop = n: xs: xs; filterAttrs = p: s: s; }; xs = [ 1 2 3 ]; s = { a = 1; }; in [ (lib.reverseList (lib.reverseList xs)) (lib.take 0 xs) (lib.drop 0 xs) (builtins.filter (_: true) xs) (lib.filterAttrs (_: _: true) s) ]`,
+			expr: `let lib = { reverseList = xs: let l = builtins.length xs; in builtins.genList (n: builtins.elemAt xs (l - n - 1)) l; take = n: xs: builtins.genList (i: builtins.elemAt xs i) n; drop = n: xs: xs; filterAttrs = p: s: s; }; xs = [ 1 2 3 ]; s = { a = 1; }; in [ (lib.reverseList (lib.reverseList xs)) (lib.take 0 xs) (lib.drop 0 xs) (builtins.filter (_: true) xs) (lib.filterAttrs (_: _: true) s) (builtins.elem 2 (lib.reverseList xs)) ]`,
+		},
+		{
+			name: "PERF101_sort_lambda_lessThan",
+			rule: "PERF101",
+			expr: `let xs = [ 5 1 4 2 3 ]; sortAsc = builtins.sort (a: b: a < b); in [ (builtins.sort (a: b: a < b) xs) (builtins.sort (a: b: builtins.lessThan a b) xs) (sortAsc xs) ]`,
+		},
+		{
+			name: "PERF102_list_concat_in_elem_any_all_length",
+			rule: "PERF102",
+			expr: `let a = [ 1 2 ]; b = [ 3 4 ]; c = [ 5 ]; isEven = x: (x / 2) * 2 == x; in [ (builtins.elem 3 (a ++ b ++ c)) (!(builtins.elem 9 (a ++ b))) (builtins.any isEven (a ++ b)) (builtins.all builtins.isInt (a ++ b ++ c)) (builtins.length (a ++ b ++ c)) (2 * builtins.length (a ++ b)) ]`,
+		},
+		{
+			name: "PERF103_lib_count_over_length_filter",
+			rule: "PERF103",
+			expr: `let lib = { count = pred: builtins.foldl' (c: x: if pred x then c + 1 else c) 0; }; xs = [ 1 2 3 4 5 ]; in [ (lib.count (x: x > 2) xs) (1 + lib.count (x: x < 4) xs) ]`,
+		},
+		{
+			name: "PERF106_empty_let_in",
+			rule: "PERF106",
+			expr: `let f = x: x + 1; in [ (let in 42) (f (let in 1 + 2)) (let in { a = 1; }) ]`,
 		},
 	}
 
@@ -969,6 +989,114 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 	}
 	if diags := lintString(t, `builtins.fetchGit { url = ./.; }`); hasRule(diags, "PERF100") {
 		t.Errorf("unexpected PERF100 on local path fetchGit: %+v", diags)
+	}
+
+	// PERF101: sort (a: b: a < b) vs reverseList (sort ...) and descending sort
+	if diags := lintString(t, `builtins.sort (a: b: a > b) xs`); hasRule(diags, "PERF101") {
+		t.Errorf("unexpected PERF101 on descending sort: %+v", diags)
+	}
+	if diags := lintString(t, `lib.reverseList (builtins.sort (a: b: a < b) xs)`); !hasRule(diags, "PERF052") || hasRule(diags, "PERF101") {
+		t.Errorf("expected PERF052 without duplicate PERF101 on reverseList(sort), got %+v", diags)
+	}
+
+	// PERF102: complex lambda in any/all emits diagnostic without unsafe duplication fix
+	if diags := lintString(t, `builtins.any (x: x.enable) (a ++ b)`); !hasRule(diags, "PERF102") {
+		t.Errorf("expected PERF102 on any lambda (a ++ b)")
+	} else {
+		for _, d := range diags {
+			if d.RuleID == "PERF102" && d.Fix != nil {
+				t.Errorf("PERF102 should not duplicate complex lambda in auto-fix: %+v", d)
+			}
+		}
+	}
+
+	// PERF103: count pred xs == 0 must fire PERF051 without duplicate PERF103; bare local count must not fire
+	if diags := lintString(t, `lib.count (x: x > 0) xs == 0`); !hasRule(diags, "PERF051") || hasRule(diags, "PERF103") {
+		t.Errorf("expected PERF051 without duplicate PERF103, got %+v", diags)
+	}
+	if diags := lintString(t, `let count = f: xs: 0; in count (x: x) xs`); hasRule(diags, "PERF103") {
+		t.Errorf("unexpected PERF103 on bare local count: %+v", diags)
+	}
+
+	// PERF104: inline attrset dispatch inside lambda vs top-level
+	if diags := lintString(t, `builtins.map (x: { a = 1; b = 2; }.${x}) xs`); !hasRule(diags, "PERF104") {
+		t.Errorf("expected PERF104 on inline attrset dispatch in lambda")
+	}
+	if diags := lintString(t, `{ a = 1; b = 2; }.${x}`); hasRule(diags, "PERF104") {
+		t.Errorf("unexpected PERF104 at top-level outside lambda: %+v", diags)
+	}
+
+	// PERF105: chained string `+` vs path `+` vs numeric `+`
+	if diags := lintString(t, `"a/" + s + "/b/" + t + "/c"`); !hasRule(diags, "PERF105") {
+		t.Errorf("expected PERF105 on 4-op string + chain")
+	}
+	if diags := lintString(t, `./src + "/a" + "/b" + "/c"`); hasRule(diags, "PERF105") {
+		t.Errorf("unexpected PERF105 on path + chain: %+v", diags)
+	}
+	if diags := lintString(t, `a + b + c + d`); hasRule(diags, "PERF105") {
+		t.Errorf("unexpected PERF105 on numeric + chain without strings: %+v", diags)
+	}
+
+	// PERF106: empty let with comment must not auto-fix (preserve comment)
+	if diags := lintString(t, "let # keep\nin 1"); !hasRule(diags, "PERF106") {
+		t.Errorf("expected PERF106 on commented empty let")
+	} else {
+		for _, d := range diags {
+			if d.RuleID == "PERF106" && d.Fix != nil {
+				t.Errorf("PERF106 should not strip comments in auto-fix: %+v", d)
+			}
+		}
+	}
+
+	// PERF107: deepSeq inside fold vs outside fold
+	if diags := lintString(t, `builtins.foldl' (acc: x: builtins.deepSeq acc (acc // { ${x} = 1; })) {} xs`); !hasRule(diags, "PERF107") {
+		t.Errorf("expected PERF107 on deepSeq inside foldl'")
+	}
+	if diags := lintString(t, `builtins.deepSeq result 0`); hasRule(diags, "PERF107") {
+		t.Errorf("unexpected PERF107 outside fold: %+v", diags)
+	}
+
+	// PERF108: scopedImport
+	if diags := lintString(t, `builtins.scopedImport scope ./a.nix`); !hasRule(diags, "PERF108") {
+		t.Errorf("expected PERF108 on builtins.scopedImport")
+	}
+
+	// PERF109: tryEval inside loop vs outside loop
+	if diags := lintString(t, `builtins.map (x: (builtins.tryEval x.v).success) xs`); !hasRule(diags, "PERF109") {
+		t.Errorf("expected PERF109 on tryEval inside map")
+	}
+	if diags := lintString(t, `builtins.tryEval pkg.drvPath`); hasRule(diags, "PERF109") {
+		t.Errorf("unexpected PERF109 outside loop: %+v", diags)
+	}
+
+	// PERF110: path literal in stringLength / substring / unsafeDiscardStringContext
+	if diags := lintString(t, `builtins.stringLength ./src`); !hasRule(diags, "PERF110") {
+		t.Errorf("expected PERF110 on stringLength ./src")
+	}
+	if diags := lintString(t, `builtins.substring 0 4 ./src`); !hasRule(diags, "PERF110") {
+		t.Errorf("expected PERF110 on substring on ./src")
+	}
+	if diags := lintString(t, `builtins.unsafeDiscardStringContext ./.`); !hasRule(diags, "PERF110") {
+		t.Errorf("expected PERF110 on unsafeDiscardStringContext ./.")
+	}
+	if diags := lintString(t, `builtins.stringLength (builtins.toString ./src)`); hasRule(diags, "PERF110") {
+		t.Errorf("unexpected PERF110 when wrapped in toString: %+v", diags)
+	}
+
+	// PERF111: multi-dynamic attrset literal vs small literal
+	if diags := lintString(t, `{ s1=1; s2=2; s3=3; s4=4; s5=5; s6=6; s7=7; ${k1}=1; ${k2}=2; ${k3}=3; }`); !hasRule(diags, "PERF111") {
+		t.Errorf("expected PERF111 on 7 static + 3 dynamic attrset")
+	}
+	if diags := lintString(t, `{ a = 1; ${k1} = 2; ${k2} = 3; }`); hasRule(diags, "PERF111") {
+		t.Errorf("unexpected PERF111 on small attrset: %+v", diags)
+	}
+
+	// PERF112: unhoisted lib selects in loop callback
+	if diags := lintString(t, `builtins.map (x: lib.strings.hasPrefix "a" x && lib.strings.hasSuffix "b" x) xs`); !hasRule(diags, "PERF112") {
+		t.Errorf("expected PERF112 on 2 deep lib selects in map callback")
+	}
+	if diags := lintString(t, `builtins.map (x: lib.hasPrefix "a" x) xs`); hasRule(diags, "PERF112") {
+		t.Errorf("unexpected PERF112 on single lib select: %+v", diags)
 	}
 }
 

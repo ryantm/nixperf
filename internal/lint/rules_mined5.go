@@ -358,6 +358,23 @@ func (a *analyzer) checkDoubleReverseList(app *nixparse.AppExpr, arg nixparse.Ex
 		})
 }
 
+func (a *analyzer) checkElemOfReverseList(app *nixparse.AppExpr, valArg, listArg nixparse.Expr) {
+	_, innerArgs, ok := matchCall(listArg, "reverseList")
+	if !ok || len(innerArgs) != 1 {
+		return
+	}
+	repl := a.maybeWrapExpr(fmt.Sprintf("builtins.elem %s %s",
+		formatAsArg(a.file, valArg), formatAsArg(a.file, innerArgs[0])))
+	a.emit("PERF076", app.Span,
+		"`elem x (reverseList xs)` allocates a full reversed copy just to test membership.",
+		fmt.Sprintf("Replace with `%s`.", repl),
+		&Fix{
+			Title: "Remove redundant `reverseList` inside `elem`",
+			Safe:  true,
+			Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+		})
+}
+
 func (a *analyzer) checkZeroTakeOrDrop(app *nixparse.AppExpr, fnShort string, countArg, listArg nixparse.Expr) {
 	if !isIntLitZero(countArg) {
 		return
