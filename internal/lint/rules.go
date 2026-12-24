@@ -511,9 +511,24 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		}
 	}
 
-	// PERF031 & PERF032: key-only `filterAttrs` -> `builtins.removeAttrs` / `builtins.intersectAttrs`
+	// PERF031, PERF032 & PERF067: `filterAttrs` checks
 	if len(args) == 2 && (fnName == "filterAttrs" || fnName == "lib.filterAttrs" || fnName == "lib.attrsets.filterAttrs") {
-		a.checkFilterAttrsBuiltins(app, args[0], args[1])
+		if !a.checkFilterAttrsOfFilterAttrs(app, fnName, args[0], args[1]) {
+			a.checkFilterAttrsBuiltins(app, args[0], args[1])
+		}
+	}
+
+	// PERF068: `lib.optional`/`optionals`/`optionalAttrs`/`optionalString` inside traversal loop
+	a.checkOptionalHelperInLoop(app, fnName, args)
+
+	// PERF069: redundant 0-1 stage `lib.pipe` or fusable adjacent stages inside `lib.pipe`
+	if len(args) == 2 && (fnName == "pipe" || fnName == "lib.pipe" || fnName == "lib.trivial.pipe") {
+		a.checkPipePatterns(app, args[0], args[1])
+	}
+
+	// PERF070: strict `lib.types.attrsOf` on package sets or nested attrsets
+	if len(args) == 1 && (fnName == "types.attrsOf" || fnName == "lib.types.attrsOf") {
+		a.checkStrictAttrsOf(app, fnName, args[0])
 	}
 
 	// PERF034: `lib.mapAttrs' (k: v: nameValuePair k expr) s` -> `builtins.mapAttrs`
@@ -1193,6 +1208,9 @@ func (a *analyzer) checkBinary(b *nixparse.BinaryExpr) {
 		if a.checkCountZeroCheck(b) {
 			return
 		}
+		if a.checkLengthUniqueDuplicateCheck(b) {
+			return
+		}
 		a.checkLengthEmptyList(b)
 	}
 }
@@ -1848,15 +1866,13 @@ func (a *analyzer) checkLibFlatten(app *nixparse.AppExpr, arg nixparse.Expr) {
 	if _, mapArgs, ok := matchCall(arg, "map"); ok && len(mapArgs) == 2 {
 		var fix *Fix
 		suggestion := "If `f` returns 1-level lists, replace with native `builtins.concatMap` (10x–50x faster than pure-Nix `lib.flatten`)."
-		if lam, ok := nixparse.UnwrapParen(mapArgs[0]).(*nixparse.LambdaExpr); ok {
-			if bodyList, ok := nixparse.UnwrapParen(lam.Body).(*nixparse.ListExpr); ok && isProvablyFlatList(bodyList) {
-				repl := a.maybeWrapExpr(fmt.Sprintf("builtins.concatMap %s %s", formatAsArg(a.file, mapArgs[0]), formatAsArg(a.file, mapArgs[1])))
-				suggestion = fmt.Sprintf("Replace with native `%s`.", repl)
-				fix = &Fix{
-					Title: "Replace `lib.flatten (map ...)` with `builtins.concatMap`",
-					Safe:  true,
-					Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
-				}
+		if isProvablyFlatListFn(mapArgs[0]) {
+			repl := a.maybeWrapExpr(fmt.Sprintf("builtins.concatMap %s %s", formatAsArg(a.file, mapArgs[0]), formatAsArg(a.file, mapArgs[1])))
+			suggestion = fmt.Sprintf("Replace with native `%s`.", repl)
+			fix = &Fix{
+				Title: "Replace `lib.flatten (map ...)` with `builtins.concatMap`",
+				Safe:  true,
+				Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
 			}
 		}
 		a.emit("PERF023", app.Span,

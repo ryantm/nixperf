@@ -75,12 +75,15 @@ func freshParam(base string, used map[string]bool) string {
 
 // PERF031 & PERF032: key-only `filterAttrs` -> `builtins.removeAttrs` / `builtins.intersectAttrs`.
 func (a *analyzer) checkFilterAttrsBuiltins(app *nixparse.AppExpr, predArg, setArg nixparse.Expr) {
-	// Skip if parent is `attrNames` or `attrValues` (handled in one pass by PERF033).
+	// Skip if parent is `attrNames`, `attrValues` (PERF033), or another `filterAttrs` (PERF067).
 	if pApp, ok := a.enclosingNonParenParent().(*nixparse.AppExpr); ok {
 		if _, pArgs, ok := matchCall(pApp, "attrNames"); ok && len(pArgs) == 1 && nixparse.UnwrapParen(pArgs[0]) == app {
 			return
 		}
 		if _, pArgs, ok := matchCall(pApp, "attrValues"); ok && len(pArgs) == 1 && nixparse.UnwrapParen(pArgs[0]) == app {
+			return
+		}
+		if _, pArgs, ok := matchCall(pApp, "filterAttrs"); ok && len(pArgs) == 2 && nixparse.UnwrapParen(pArgs[1]) == app {
 			return
 		}
 	}
@@ -212,32 +215,123 @@ func matchHasAttrKey(e nixparse.Expr, keyParam string) (nixparse.Expr, bool) {
 	return nil, false
 }
 
-// PERF033: `attrValues (filterAttrs (_: v: pred) s)` -> `builtins.filter (v: pred) (builtins.attrValues s)`
+// PERF033: `attrValues (filterAttrs ...)` -> avoid throwaway intermediate attrset.
 func (a *analyzer) checkAttrValuesOfFilterAttrs(app *nixparse.AppExpr, predArg, setArg nixparse.Expr) {
 	keyParam, valParam, body, ok := extractTwoArgLambda(predArg)
-	if !ok || usesIdent(body, keyParam) {
+	if !ok {
 		return
 	}
-	repl := a.maybeWrapExpr(fmt.Sprintf("builtins.filter (%s: %s) (builtins.attrValues %s)",
-		valParam, a.file.Slice(body.GetSpan()), formatAsArg(a.file, setArg)))
-	a.emit("PERF033", app.Span,
-		"`attrValues (filterAttrs ...)` builds a throwaway filtered attrset in pure Nix before extracting values.",
-		fmt.Sprintf("Replace with `%s`.", repl),
-		&Fix{
-			Title: "Replace `attrValues (filterAttrs ...)` with `builtins.filter` over `builtins.attrValues`",
-			Safe:  true,
-			Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
-		})
+	keyUsed := keyParam != valParam && usesIdent(body, keyParam)
+	valUsed := usesIdent(body, valParam)
+	if !keyUsed {
+		repl := a.maybeWrapExpr(fmt.Sprintf("builtins.filter (%s: %s) (builtins.attrValues %s)",
+			valParam, a.file.Slice(body.GetSpan()), formatAsArg(a.file, setArg)))
+		a.emit("PERF033", app.Span,
+			"`attrValues (filterAttrs ...)` builds a throwaway filtered attrset in pure Nix before extracting values.",
+			fmt.Sprintf("Replace with `%s`.", repl),
+			&Fix{
+				Title: "Replace `attrValues (filterAttrs ...)` with `builtins.filter` over `builtins.attrValues`",
+				Safe:  true,
+				Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+			})
+		return
+	}
+	if !valUsed {
+		// Key-only predicate: `builtins.map (k: s.${k}) (builtins.filter (k: pred) (builtins.attrNames s))`
+		setFV := freeVars(setArg)
+		_, isSimpleSet := nixparse.StaticCallPath(setArg)
+		bodySrc := strings.TrimSpace(a.file.Slice(body.GetSpan()))
+		var repl string
+		if isSimpleSet && !setFV[keyParam] {
+			sTarget := formatAsSelectTarget(a.file, setArg)
+			sArg := formatAsArg(a.file, setArg)
+			repl = a.maybeWrapExpr(fmt.Sprintf("builtins.map (%s: %s.${%s}) (builtins.filter (%s: %s) (builtins.attrNames %s))",
+				keyParam, sTarget, keyParam, keyParam, bodySrc, sArg))
+		} else {
+			used := freeVars(body)
+			for k := range setFV {
+				used[k] = true
+			}
+			used[keyParam] = true
+			sVar := freshParam("_s", used)
+			repl = a.maybeWrapLetOrIf(fmt.Sprintf("let %s = %s; in builtins.map (%s: %s.${%s}) (builtins.filter (%s: %s) (builtins.attrNames %s))",
+				sVar, strings.TrimSpace(a.file.Slice(setArg.GetSpan())), keyParam, sVar, keyParam, keyParam, bodySrc, sVar))
+		}
+		a.emit("PERF033", app.Span,
+			"`attrValues (filterAttrs ...)` builds a throwaway filtered attrset in pure Nix before extracting values.",
+			fmt.Sprintf("Replace with `%s`.", repl),
+			&Fix{
+				Title: "Replace `attrValues (filterAttrs ...)` with `builtins.map` + `builtins.filter` over `builtins.attrNames`",
+				Safe:  true,
+				Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+			})
+	}
 }
 
-// PERF033: `attrNames (filterAttrs (k: _: pred) s)` -> `builtins.filter (k: pred) (builtins.attrNames s)`
+// PERF033: `attrNames (filterAttrs ...)` -> `builtins.filter` over `builtins.attrNames` (all 4 key/value combinations!).
 func (a *analyzer) checkAttrNamesOfFilterAttrs(app *nixparse.AppExpr, predArg, setArg nixparse.Expr) {
 	keyParam, valParam, body, ok := extractTwoArgLambda(predArg)
-	if !ok || usesIdent(body, valParam) {
+	if !ok {
 		return
 	}
-	repl := a.maybeWrapExpr(fmt.Sprintf("builtins.filter (%s: %s) (builtins.attrNames %s)",
-		keyParam, a.file.Slice(body.GetSpan()), formatAsArg(a.file, setArg)))
+	keyUsed := keyParam != valParam && usesIdent(body, keyParam)
+	valUsed := usesIdent(body, valParam)
+	bodySrc := strings.TrimSpace(a.file.Slice(body.GetSpan()))
+
+	if !valUsed {
+		repl := a.maybeWrapExpr(fmt.Sprintf("builtins.filter (%s: %s) (builtins.attrNames %s)",
+			keyParam, bodySrc, formatAsArg(a.file, setArg)))
+		a.emit("PERF033", app.Span,
+			"`attrNames (filterAttrs ...)` builds a throwaway filtered attrset in pure Nix before extracting names.",
+			fmt.Sprintf("Replace with `%s`.", repl),
+			&Fix{
+				Title: "Replace `attrNames (filterAttrs ...)` with `builtins.filter` over `builtins.attrNames`",
+				Safe:  true,
+				Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+			})
+		return
+	}
+
+	// Value is used (with or without key): avoid building a throwaway filtered attrset via `listToAttrs`.
+	setFV := freeVars(setArg)
+	bodyFV := freeVars(body)
+	used := make(map[string]bool, len(setFV)+len(bodyFV)+2)
+	for k := range setFV {
+		used[k] = true
+	}
+	for k := range bodyFV {
+		used[k] = true
+	}
+	used[valParam] = true
+
+	kVar := keyParam
+	if !keyUsed || kVar == "_" || kVar == valParam {
+		kVar = freshParam("k", used)
+	}
+	_, isSimpleSet := nixparse.StaticCallPath(setArg)
+	var repl string
+	if isSimpleSet && !setFV[kVar] {
+		sTarget := formatAsSelectTarget(a.file, setArg)
+		sArg := formatAsArg(a.file, setArg)
+		if isIdentNamed(body, valParam) {
+			repl = a.maybeWrapExpr(fmt.Sprintf("builtins.filter (%s: %s.${%s}) (builtins.attrNames %s)",
+				kVar, sTarget, kVar, sArg))
+		} else {
+			repl = a.maybeWrapExpr(fmt.Sprintf("builtins.filter (%s: let %s = %s.${%s}; in %s) (builtins.attrNames %s)",
+				kVar, valParam, sTarget, kVar, bodySrc, sArg))
+		}
+	} else {
+		used[kVar] = true
+		sVar := freshParam("_s", used)
+		setSrc := strings.TrimSpace(a.file.Slice(setArg.GetSpan()))
+		if isIdentNamed(body, valParam) {
+			repl = a.maybeWrapLetOrIf(fmt.Sprintf("let %s = %s; in builtins.filter (%s: %s.${%s}) (builtins.attrNames %s)",
+				sVar, setSrc, kVar, sVar, kVar, sVar))
+		} else {
+			repl = a.maybeWrapLetOrIf(fmt.Sprintf("let %s = %s; in builtins.filter (%s: let %s = %s.${%s}; in %s) (builtins.attrNames %s)",
+				sVar, setSrc, kVar, valParam, sVar, kVar, bodySrc, sVar))
+		}
+	}
 	a.emit("PERF033", app.Span,
 		"`attrNames (filterAttrs ...)` builds a throwaway filtered attrset in pure Nix before extracting names.",
 		fmt.Sprintf("Replace with `%s`.", repl),

@@ -6,7 +6,7 @@
 
 ## Features
 
-- **Ultra-Fast Static Linter & Auto-Fixer (`nixperf lint`)**: Hand-written Nix lexer/parser + parallel single-pass AST analyzer scanning **>140 MiB/s**. Detects **66 pathological Nix patterns** ([Static Lint Rules](#rules)) with **48 deterministic auto-fixes** (`-fix`, `-fix-dry-run`, `-diff`) and CI outputs (`text`, `llm`, `json`, `sarif`, `github`).
+- **Ultra-Fast Static Linter & Auto-Fixer (`nixperf lint`)**: Hand-written Nix lexer/parser + parallel single-pass AST analyzer scanning **>140 MiB/s**. Detects **71 pathological Nix patterns** ([Static Lint Rules](#rules)) with **51 deterministic auto-fixes** (`-fix`, `-fix-dry-run`, `-diff`) and CI outputs (`text`, `llm`, `json`, `sarif`, `github`).
 - **LLM-Digestible Evaluation Traces (`nixperf profile`)**: Combines OS `getrusage` (wall time, user/sys CPU, peak RSS), Nix evaluator stats (`NIX_SHOW_STATS`, `NIX_COUNT_CALLS`), folded flamegraphs with user-code boundary attribution and recursion collapsing, optional nanosecond `--trace-function-calls`, and automatic runtime anomaly detection ([Runtime Anomalies](#anomalies)).
 - **Combined Optimization Dossier (`nixperf optimize`)**: Profiles an evaluation, discovers touched user-code `.nix` files, lints them, and correlates static anti-patterns directly with measured runtime hotspots.
 - **Before/After Comparison & CI Gating (`nixperf compare`)**: Diffs two profile JSON snapshots with optional regression thresholds (`-max-time-regression`, `-max-rss-regression`, `-max-alloc-regression`).
@@ -51,6 +51,6 @@ in x
 ## Documentation Index
 
 - [LLM Nix Optimization Workflow](#llm-workflow) — 4-step evidence-driven optimization loop for LLMs and humans.
-- [Static Lint Rules](#rules) — Complete reference for `PERF001`–`PERF066`, why each pattern is slow in the Nix evaluator, and how to fix it.
+- [Static Lint Rules](#rules) — Complete reference for `PERF001`–`PERF071`, why each pattern is slow in the Nix evaluator, and how to fix it.
 - [Runtime Anomalies](#anomalies) — Complete reference for `RT001`–`RT010` detected during `nixperf profile`.
 - Agent-friendly Markdown index: [`llms.txt`](llms.txt) and [`llms-full.txt`](llms-full.txt).

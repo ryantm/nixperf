@@ -1,6 +1,6 @@
 # Static Lint Rules {#rules}
 
-`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) against **66 pathological Nix performance rules** (`PERF001`–`PERF066`), 48 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
+`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) against **71 pathological Nix performance rules** (`PERF001`–`PERF071`), 51 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
 
 | Rule | Slug | Severity | Category | Auto-Fix | Summary |
 | --- | --- | --- | --- | --- | --- |
@@ -70,3 +70,8 @@
 | [PERF064](#perf064) | `lib-remove-over-filter` | info | evaluation | yes | `lib.remove val xs` wraps `builtins.filter` in pure Nix |
 | [PERF065](#perf065) | `repeated-static-read-file` | warning | io | no | Same static path read multiple times via `builtins.readFile` in one file |
 | [PERF066](#perf066) | `lib-override-existing` | info | evaluation | yes | `lib.overrideExisting a b` runs pure-Nix `mapAttrs` lookup instead of `a // builtins.intersectAttrs a b` |
+| [PERF067](#perf067) | `filter-attrs-of-filter-attrs` | warning | memory | yes | Nested `filterAttrs p (filterAttrs q s)` allocates two intermediate attrsets in pure Nix |
+| [PERF068](#perf068) | `optional-helper-in-loop` | info | evaluation | yes | `lib.optional`/`optionals`/`optionalAttrs`/`optionalString` inside traversal loop adds curried closure churn |
+| [PERF069](#perf069) | `redundant-or-fusable-pipe` | warning | evaluation | yes | Redundant 0–1 stage `lib.pipe` or fusable adjacent stages inside `lib.pipe` |
+| [PERF070](#perf070) | `strict-attrs-of-in-module-option` | info | nixpkgs | no | `lib.types.attrsOf` on package sets or nested attrsets strictly evaluates every attribute |
+| [PERF071](#perf071) | `length-unique-duplicate-check` | warning | complexity | no | Checking list uniqueness via `length (lib.unique xs) == length xs` runs in O(n^2) |

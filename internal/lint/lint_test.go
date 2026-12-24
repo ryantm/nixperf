@@ -447,6 +447,31 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF036",
 			expr: `let s = { a = 1; b = 2; }; in [ (builtins.any (k: k == "b") (builtins.attrNames s)) (builtins.all (k: k != "z") (builtins.attrNames s)) ]`,
 		},
+		{
+			name: "PERF033_all_four_combos",
+			rule: "PERF033",
+			expr: `let lib = { filterAttrs = pred: set: builtins.listToAttrs (builtins.concatMap (name: let v = set.${name}; in if pred name v then [ { inherit name; value = v; } ] else [ ]) (builtins.attrNames set)); }; s = { a = true; b = false; c = true; }; m = { a = 1; b = 2; c = 3; }; mk = _: m; in [ (builtins.attrNames (lib.filterAttrs (_: v: v) s)) (builtins.attrNames (lib.filterAttrs (_: v: v > 1) m)) (builtins.attrNames (lib.filterAttrs (k: v: k != "a" && v > 1) m)) (builtins.attrNames (lib.filterAttrs (_: v: v > 1) (mk 0))) (builtins.attrValues (lib.filterAttrs (k: _: k != "b") m)) ]`,
+		},
+		{
+			name: "PERF067_filterAttrs_of_filterAttrs",
+			rule: "PERF067",
+			expr: `let lib = { filterAttrs = pred: set: builtins.listToAttrs (builtins.concatMap (name: let v = set.${name}; in if pred name v then [ { inherit name; value = v; } ] else [ ]) (builtins.attrNames set)); }; s = { a = 1; b = 5; c = 15; d = 50; }; p = _: v: v > 2; in [ (lib.filterAttrs (_: v: v < 20) (lib.filterAttrs (_: v: v > 2) s)) (lib.filterAttrs (k: v: k != "b" && v < 20) (lib.filterAttrs p s)) ]`,
+		},
+		{
+			name: "PERF068_optional_helpers_in_loop",
+			rule: "PERF068",
+			expr: `let lib = { optional = c: x: if c then [ x ] else [ ]; optionals = c: xs: if c then xs else [ ]; optionalAttrs = c: a: if c then a else { }; optionalString = c: s: if c then s else ""; }; xs = [ 1 2 3 ]; in [ (builtins.map (x: lib.optional (x > 1) (x + 1)) xs) (builtins.map (x: lib.optionals (x > 1) [ x ]) xs) (builtins.map (x: lib.optionalAttrs (x > 1) { v = x; }) xs) (builtins.map (x: lib.optionalString (x > 1) (toString x)) xs) ]`,
+		},
+		{
+			name: "PERF069_pipe_redundant_and_fusable",
+			rule: "PERF069",
+			expr: `let lib = { pipe = builtins.foldl' (x: f: f x); filterAttrs = pred: set: builtins.listToAttrs (builtins.concatMap (name: let v = set.${name}; in if pred name v then [ { inherit name; value = v; } ] else [ ]) (builtins.attrNames set)); unique = builtins.foldl' (acc: e: if builtins.elem e acc then acc else acc ++ [ e ]) []; reverseList = xs: let l = builtins.length xs; in builtins.genList (n: builtins.elemAt xs (l - n - 1)) l; flatten = x: if builtins.isList x then builtins.concatMap lib.flatten x else [ x ]; }; xs = [ 3 1 4 1 5 9 2 ]; s = { a = 1; b = 5; c = 15; }; inc = x: x + 1; in [ (lib.pipe 42 [ ]) (lib.pipe 41 [ inc ]) (lib.pipe xs [ (builtins.filter (x: x > 1)) (builtins.filter (x: x < 6)) ]) (lib.pipe s [ (lib.filterAttrs (_: v: v > 1)) (lib.filterAttrs (_: v: v < 10)) ]) (lib.pipe xs [ lib.unique (builtins.filter (x: x > 2)) ]) (lib.pipe xs [ (builtins.sort (a: b: a < b)) lib.reverseList ]) (lib.pipe s [ (builtins.mapAttrs (_: v: v * 2)) builtins.attrValues ]) (lib.pipe [ { a = 1; } { b = 2; } ] [ (builtins.map builtins.attrNames) lib.flatten ]) ]`,
+		},
+		{
+			name: "PERF023_flatten_map_attrNames",
+			rule: "PERF023",
+			expr: `let lib = { flatten = x: if builtins.isList x then builtins.concatMap lib.flatten x else [ x ]; }; xs = [ { a = 1; b = 2; } { c = 3; } ]; in lib.flatten (builtins.map builtins.attrNames xs)`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {
@@ -606,6 +631,30 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 	}
 	if diags := lintString(t, `{ a = builtins.readFile ./a.pem; b = builtins.readFile ./b.pem; }`); hasRule(diags, "PERF065") {
 		t.Errorf("unexpected PERF065 on distinct readFile paths: %+v", diags)
+	}
+
+	// PERF068: optional outside loop must NOT trigger; concatMap (x: lib.optional ...) should trigger PERF048 only
+	if diags := lintString(t, `lib.optionalAttrs cfg.enable { a = 1; }`); hasRule(diags, "PERF068") {
+		t.Errorf("unexpected PERF068 outside loop: %+v", diags)
+	}
+	if diags := lintString(t, `builtins.concatMap (x: lib.optional (x > 0) x) xs`); !hasRule(diags, "PERF048") || hasRule(diags, "PERF068") {
+		t.Errorf("expected only PERF048 without duplicate PERF068 on concatMap+optional, got %+v", diags)
+	}
+
+	// PERF070: strict types.attrsOf on package or nested attrsOf
+	if diags := lintString(t, `lib.types.attrsOf lib.types.package`); !hasRule(diags, "PERF070") {
+		t.Errorf("expected PERF070 on lib.types.attrsOf lib.types.package")
+	}
+	if diags := lintString(t, `lib.types.attrsOf (lib.types.attrsOf lib.types.str)`); !hasRule(diags, "PERF070") {
+		t.Errorf("expected PERF070 on nested lib.types.attrsOf")
+	}
+	if diags := lintString(t, `lib.types.lazyAttrsOf lib.types.package`); hasRule(diags, "PERF070") {
+		t.Errorf("unexpected PERF070 on lazyAttrsOf: %+v", diags)
+	}
+
+	// PERF071: length (unique xs) == length xs
+	if diags := lintString(t, `builtins.length (lib.unique xs) == builtins.length xs`); !hasRule(diags, "PERF071") {
+		t.Errorf("expected PERF071 on length (unique xs) == length xs")
 	}
 }
 
