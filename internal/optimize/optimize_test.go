@@ -80,4 +80,34 @@ in a`
 	if !strings.Contains(md, "Priority 1b: Profile-Guided Dynamic Hotspots") || !strings.Contains(md, "PG001") {
 		t.Errorf("expected profile-guided section in LLM output:\n%s", md)
 	}
+
+	// Test PG006-PG010 detectors
+	expr2 := `let
+  a = lib.splitString ":" s;
+  b = lib.sourceByRegex ./. [ ".*" ];
+  c = builtins.fromTOML txt;
+  d = lib.naturalSort xs;
+  e = big // small;
+in e`
+	prof2 := &profile.ProfileResult{
+		Flamegraph: &profile.FlamegraphSummary{
+			UserHotspots: []profile.HotspotEntry{
+				{File: "<expr>", Line: 2, Scope: "expr", InclPct: 25.0, Display: "<expr>:2"},
+				{File: "<expr>", Line: 3, Scope: "expr", InclPct: 15.0, Display: "<expr>:3"},
+				{File: "<expr>", Line: 4, Scope: "expr", InclPct: 10.0, Display: "<expr>:4"},
+				{File: "<expr>", Line: 5, Scope: "expr", InclPct: 8.0, Display: "<expr>:5"},
+				{File: "<expr>", Line: 6, Scope: "expr", InclPct: 6.0, Display: "<expr>:6"},
+			},
+		},
+	}
+	pg2 := analyzeProfileGuidedHotspots(prof2, expr2, nil)
+	got2 := make(map[string]bool)
+	for _, f := range pg2 {
+		got2[f.Code] = true
+	}
+	for _, want := range []string{"PG006", "PG007", "PG008", "PG009", "PG010"} {
+		if !got2[want] {
+			t.Errorf("expected %s in profile-guided findings, got %+v", want, pg2)
+		}
+	}
 }

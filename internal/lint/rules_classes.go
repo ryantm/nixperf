@@ -238,6 +238,54 @@ func (a *analyzer) checkRedundantMkMerge(app *nixparse.AppExpr, arg nixparse.Exp
 		return
 	}
 
+	// Pattern 1b: Flatten nested `lib.mkMerge [ ... (lib.mkMerge [ a b ]) ... ]`
+	hasNestedMkMerge := false
+	for _, el := range lst.Elems {
+		if _, mArgs, ok := matchCall(el, "mkMerge"); ok && len(mArgs) == 1 {
+			if _, ok := nixparse.UnwrapParen(mArgs[0]).(*nixparse.ListExpr); ok {
+				hasNestedMkMerge = true
+				break
+			}
+		}
+	}
+	if hasNestedMkMerge {
+		// Skip if parent is also an outer `mkMerge` so edits don't overlap.
+		if pList, ok := a.enclosingNonParenParent().(*nixparse.ListExpr); ok {
+			if len(a.parents) >= 2 {
+				if pApp, ok := a.parents[len(a.parents)-2].(*nixparse.AppExpr); ok {
+					if _, pmArgs, ok := matchCall(pApp, "mkMerge"); ok && len(pmArgs) == 1 && nixparse.UnwrapParen(pmArgs[0]) == pList {
+						return
+					}
+				}
+			}
+		}
+		var flattened []string
+		var collect func(elems []nixparse.Expr)
+		collect = func(elems []nixparse.Expr) {
+			for _, el := range elems {
+				if _, mArgs, ok := matchCall(el, "mkMerge"); ok && len(mArgs) == 1 {
+					if innerList, ok := nixparse.UnwrapParen(mArgs[0]).(*nixparse.ListExpr); ok {
+						collect(innerList.Elems)
+						continue
+					}
+				}
+				flattened = append(flattened, strings.TrimSpace(a.file.Slice(el.GetSpan())))
+			}
+		}
+		collect(lst.Elems)
+		mkMergeHead := strings.TrimSpace(a.file.Slice(app.Fn.GetSpan()))
+		repl := a.maybeWrapExpr(fmt.Sprintf("%s [ %s ]", mkMergeHead, strings.Join(flattened, " ")))
+		a.emit("PERF084", app.Span,
+			"Nested `lib.mkMerge` inside `lib.mkMerge [ ... ]` allocates redundant module merge wrapper layers.",
+			fmt.Sprintf("Flatten into a single `%s`: `%s`.", mkMergeHead, repl),
+			&Fix{
+				Title: "Flatten nested `lib.mkMerge` lists",
+				Safe:  true,
+				Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+			})
+		return
+	}
+
 	// Pattern 2: Multiple plain non-recursive attrset literals with provably disjoint single-segment static keys.
 	seenKeys := make(map[string]bool)
 	var bindingTexts []string

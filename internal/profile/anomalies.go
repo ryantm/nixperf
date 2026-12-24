@@ -210,6 +210,186 @@ func DetectAnomalies(r *ProfileResult) []Anomaly {
 		}
 	}
 
+	// RT011: High regex / string-scan primop volume (`match`, `split`, `replaceStrings`)
+	if s != nil {
+		reOps := s.PrimOps["match"] + s.PrimOps["split"]
+		repOps := s.PrimOps["replaceStrings"]
+		if reOps >= 5_000 || repOps >= 10_000 {
+			sev := "medium"
+			if reOps >= 25_000 || repOps >= 50_000 {
+				sev = "high"
+			}
+			out = append(out, Anomaly{
+				Code:       "RT011",
+				Severity:   sev,
+				Title:      "High regex / string-scanning primop volume",
+				Evidence:   fmt.Sprintf("match=%d, split=%d, replaceStrings=%d", s.PrimOps["match"], s.PrimOps["split"], repOps),
+				Suggestion: "Keep regex patterns static (for `RegexCache`), avoid `lib.splitString` in hot loops (double-pass regex), and prefer `hasPrefix`/`substring` or single-pass `builtins.match`.",
+			})
+		}
+	}
+
+	// RT012: Excessive `builtins.tryEval` exception unwinding
+	if s != nil && s.PrimOps["tryEval"] >= 500 {
+		sev := "medium"
+		if s.PrimOps["tryEval"] >= 5_000 {
+			sev = "high"
+		}
+		out = append(out, Anomaly{
+			Code:       "RT012",
+			Severity:   sev,
+			Title:      "Excessive `builtins.tryEval` calls during evaluation",
+			Evidence:   fmt.Sprintf("`builtins.tryEval` invoked %d times", s.PrimOps["tryEval"]),
+			Suggestion: "Replace exception-driven control flow with `?`, `or`, `builtins.isAttrs`, or explicit flags to avoid C++ exception unwinding and Boehm GC finalizer registration.",
+		})
+	}
+
+	// RT013: Hot `builtins.deepSeq` graph forcing
+	if s != nil {
+		dsCalls := s.PrimOps["deepSeq"]
+		dsFlamePct := 0.0
+		if r.Flamegraph != nil && r.Flamegraph.TotalSamples >= 20 {
+			for _, h := range r.Flamegraph.TopInclusive {
+				if strings.Contains(h.Display, "primop deepSeq") || strings.Contains(h.Display, "primop:deepSeq") {
+					if h.InclPct > dsFlamePct {
+						dsFlamePct = h.InclPct
+					}
+				}
+			}
+		}
+		if dsCalls >= 1_000 || dsFlamePct >= 5.0 {
+			sev := "medium"
+			if dsCalls >= 10_000 || dsFlamePct >= 20.0 {
+				sev = "high"
+			}
+			out = append(out, Anomaly{
+				Code:       "RT013",
+				Severity:   sev,
+				Title:      "Heavy `builtins.deepSeq` graph forcing",
+				Evidence:   fmt.Sprintf("`builtins.deepSeq` invoked %d times (flamegraph share %.1f%%)", dsCalls, dsFlamePct),
+				Suggestion: "`forceValueDeep` re-walks the entire graph with a fresh `std::set` on every call. Move `deepSeq` out of loops/folds and use targeted `builtins.seq`.",
+			})
+		}
+	}
+
+	// RT014: High linear `elem` or attrset-rebuild (`listToAttrs`/`attrNames`) primop churn
+	if s != nil {
+		elemOps := s.PrimOps["elem"]
+		ltaOps := s.PrimOps["listToAttrs"]
+		anOps := s.PrimOps["attrNames"]
+		setsShare := 0.0
+		if d.StructuredBytesTotal > 0 {
+			setsShare = float64(s.Sets.Bytes) / float64(d.StructuredBytesTotal)
+		}
+		if elemOps >= 10_000 || ((ltaOps >= 5_000 || anOps >= 10_000) && setsShare >= 0.30) {
+			sev := "medium"
+			if elemOps >= 50_000 || ltaOps >= 25_000 {
+				sev = "high"
+			}
+			out = append(out, Anomaly{
+				Code:       "RT014",
+				Severity:   sev,
+				Title:      "High linear `elem` or attrset-rebuild primop churn",
+				Evidence:   fmt.Sprintf("elem=%d, listToAttrs=%d, attrNames=%d (sets %.1f%% of structured bytes)", elemOps, ltaOps, anOps, setsShare*100),
+				Suggestion: "Pre-index repeatedly searched lists into attrsets (`set ? ${x}`) and replace pure-Nix `filterAttrs`/`mapAttrs'`/`genAttrs` rebuilds with native `builtins.mapAttrs`/`removeAttrs`/`intersectAttrs`.",
+			})
+		}
+	}
+
+	// RT015: Non-GC'd Symbol Table bloat
+	if s != nil {
+		symShare := 0.0
+		if d.StructuredBytesTotal > 0 {
+			symShare = float64(s.Symbols.Bytes) / float64(d.StructuredBytesTotal)
+		}
+		if s.Symbols.Number >= 100_000 || s.Symbols.Bytes >= 16*1024*1024 || (s.Symbols.Bytes >= 4*1024*1024 && symShare >= 0.15) {
+			sev := "medium"
+			if s.Symbols.Bytes >= 64*1024*1024 || s.Symbols.Number >= 500_000 {
+				sev = "high"
+			}
+			out = append(out, Anomaly{
+				Code:       "RT015",
+				Severity:   sev,
+				Title:      "High non-GC'd SymbolTable memory growth",
+				Evidence:   fmt.Sprintf("%d interned symbols consuming %.1f MiB (%.1f%% of structured bytes)", s.Symbols.Number, bytesToMiB(s.Symbols.Bytes), symShare*100),
+				Suggestion: "Nix's `SymbolTable` is never garbage-collected. Avoid keying attrsets (`groupBy`, `listToAttrs`, `?`) by huge raw strings or unbounded dynamic paths; use compact keys or hashes.",
+			})
+		}
+	}
+
+	// RT016: Closure `Env` dominance & high pure-Nix dispatch ratio
+	if s != nil {
+		envShare := 0.0
+		if d.StructuredBytesTotal > 0 {
+			envShare = float64(s.Envs.Bytes) / float64(d.StructuredBytesTotal)
+		}
+		primDenom := s.NrPrimOpCalls
+		if primDenom <= 0 {
+			primDenom = 1
+		}
+		fnRatio := float64(s.NrFunctionCalls) / float64(primDenom)
+		if (s.Envs.Bytes >= 16*1024*1024 && envShare >= 0.35) || (s.NrFunctionCalls >= 500_000 && fnRatio >= 8.0) {
+			sev := "medium"
+			if s.Envs.Bytes >= 64*1024*1024 || fnRatio >= 15.0 {
+				sev = "high"
+			}
+			out = append(out, Anomaly{
+				Code:       "RT016",
+				Severity:   sev,
+				Title:      "High closure `Env` allocation or pure-Nix function dispatch overhead",
+				Evidence:   fmt.Sprintf("envs %.1f MiB (%.1f%% share, %d envs); %d Nix calls vs %d primops (%.1fx ratio)", bytesToMiB(s.Envs.Bytes), envShare*100, s.Envs.Number, s.NrFunctionCalls, s.NrPrimOpCalls, fnRatio),
+				Suggestion: "Replace curried pure-Nix wrappers (`lib.foldl`, `lib.forEach`, `lib.nameValuePair`, `lib.count`, inline `(a: b: a < b)`) with direct C++ builtins and eta-reduced callbacks.",
+			})
+		}
+	}
+
+	// RT017: Wall-vs-CPU I/O stall, high Sys CPU, or eval-time fetching
+	if pm.UserCPUMs+pm.SysCPUMs > 0 || (s != nil && (s.PrimOps["fetchTarball"]+s.PrimOps["fetchGit"]+s.PrimOps["fetchTree"]) > 0) {
+		hasIFD := r.CallTrace != nil && len(r.CallTrace.IFDEvents) > 0
+		totalCPU := pm.UserCPUMs + pm.SysCPUMs
+		fetchOps := int64(0)
+		if s != nil {
+			fetchOps = s.PrimOps["fetchTarball"] + s.PrimOps["fetchGit"] + s.PrimOps["fetchTree"]
+		}
+		ioStall := !hasIFD && r.WallMs >= 500 && totalCPU/r.WallMs < 0.50
+		highSys := pm.SysCPUMs >= 100 && totalCPU > 0 && pm.SysCPUMs/totalCPU >= 0.30
+		if ioStall || highSys || fetchOps >= 5 {
+			sev := "medium"
+			if fetchOps >= 10 || (ioStall && r.WallMs >= 3000) {
+				sev = "high"
+			}
+			out = append(out, Anomaly{
+				Code:       "RT017",
+				Severity:   sev,
+				Title:      "Evaluation I/O stall, high kernel Sys CPU, or eval-time fetching",
+				Evidence:   fmt.Sprintf("wall=%.0f ms, user=%.0f ms, sys=%.0f ms, fetchPrimOps=%d", r.WallMs, pm.UserCPUMs, pm.SysCPUMs, fetchOps),
+				Suggestion: "Avoid unfiltered `./.` store copies, pin `fetchTarball` hashes, pass `shallow = true` to `fetchGit`, and narrow `readDir`/`listFilesRecursive` paths.",
+			})
+		}
+	}
+
+	// RT018: Concentrated single-site attribute lookup (`Derived.TopAttributes`)
+	if s != nil && len(d.TopAttributes) > 0 {
+		top := d.TopAttributes[0]
+		share := 0.0
+		if s.NrLookups > 0 {
+			share = float64(top.Count) / float64(s.NrLookups)
+		}
+		if top.Count >= 25_000 || (top.Scope == "user" && top.Count >= 5_000 && share >= 0.05) {
+			sev := "medium"
+			if top.Count >= 100_000 {
+				sev = "high"
+			}
+			out = append(out, Anomaly{
+				Code:       "RT018",
+				Severity:   sev,
+				Title:      "Concentrated single-site attribute lookup hotspot",
+				Evidence:   fmt.Sprintf("`%s` executed %d lookups (%.1f%% of all `nrLookups`)", top.Display, top.Count, share*100),
+				Suggestion: "Hoist repeated `lib.*` or `with`-scoped attribute accesses at this location into an enclosing `let inherit (...) ...; in` binding.",
+			})
+		}
+	}
+
 	for i := range out {
 		if out[i].DocsURL == "" && out[i].Code != "" {
 			out[i].DocsURL = AnomalyDocURL(out[i].Code)

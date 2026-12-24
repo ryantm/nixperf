@@ -701,6 +701,31 @@ func (a *analyzer) checkListSetOpAttrNames(app *nixparse.AppExpr, fnShort string
 		return
 	}
 	setExpr := anArgs[0]
+	// Fast C++ path when BOTH sides are `attrNames`:
+	//   `intersectLists (attrNames a) (attrNames b)` -> `builtins.attrNames (builtins.intersectAttrs a b)`
+	//   `subtractLists (attrNames a) (attrNames b)`  -> `builtins.attrNames (builtins.removeAttrs b (builtins.attrNames a))`
+	if _, anArgs2, ok2 := matchCall(secondArg, "attrNames"); ok2 && len(anArgs2) == 1 {
+		setExpr2 := anArgs2[0]
+		var repl, title string
+		if fnShort == "intersectLists" {
+			repl = a.maybeWrapExpr(fmt.Sprintf("builtins.attrNames (builtins.intersectAttrs %s %s)",
+				formatAsArg(a.file, setExpr), formatAsArg(a.file, setExpr2)))
+			title = "Replace `intersectLists (attrNames a) (attrNames b)` with `builtins.attrNames (builtins.intersectAttrs a b)`"
+		} else {
+			repl = a.maybeWrapExpr(fmt.Sprintf("builtins.attrNames (builtins.removeAttrs %s (builtins.attrNames %s))",
+				formatAsArg(a.file, setExpr2), formatAsArg(a.file, setExpr)))
+			title = "Replace `subtractLists (attrNames a) (attrNames b)` with `builtins.attrNames (builtins.removeAttrs b (builtins.attrNames a))`"
+		}
+		a.emit("PERF039", app.Span,
+			fmt.Sprintf("`%s (attrNames a) (attrNames b)` allocates both key lists and scans in O(n * m) instead of native C++ attrset set operations.", fnShort),
+			fmt.Sprintf("Replace with O(n log m) `%s`.", repl),
+			&Fix{
+				Title: title,
+				Safe:  true,
+				Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+			})
+		return
+	}
 	fv := freeVars(setExpr)
 	p := freshParam("x", fv)
 	cond := fmt.Sprintf("builtins.isString %s && builtins.hasAttr %s %s", p, p, formatAsArg(a.file, setExpr))

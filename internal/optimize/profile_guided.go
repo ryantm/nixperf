@@ -130,13 +130,9 @@ func analyzeProfileGuidedHotspots(profRes *profile.ProfileResult, inlineExpr str
 			snippet = snippet[:157] + "..."
 		}
 
-		// Inspect AST call nodes overlapping site.line.
+		// Inspect AST nodes overlapping site.line (both AppExpr calls and hot operators/scopes).
 		nixparse.Walk(pf.Root, func(node nixparse.Expr) bool {
-			app, ok := node.(*nixparse.AppExpr)
-			if !ok {
-				return true
-			}
-			sp := app.GetSpan()
+			sp := node.GetSpan()
 			startLn := pf.Lines.LineCol(sp.Start).Line
 			endOff := sp.End
 			if endOff > sp.Start {
@@ -146,43 +142,103 @@ func analyzeProfileGuidedHotspots(profRes *profile.ProfileResult, inlineExpr str
 			if site.line < startLn || site.line > endLn {
 				return true
 			}
-			fn, _ := nixparse.FlattenApp(app)
-			fnPath, ok := nixparse.StaticCallPath(fn)
-			if !ok {
-				return true
-			}
-			short := fnPath
-			if idx := strings.LastIndex(fnPath, "."); idx >= 0 {
-				short = fnPath[idx+1:]
-			}
 
 			var code, title, msg, sugg string
-			switch short {
-			case "unique", "subtractLists", "intersectLists", "mutuallyExclusive":
-				code = "PG001"
-				title = "Hot O(n^2) / O(n * m) pure-Nix list set operation"
-				msg = fmt.Sprintf("Confirmed hot `lib.%s` at %.1f%% runtime share runs quadratic/O(n*m) linear scanning in pure Nix.", short, site.pct)
-				sugg = "For string lists, index with `builtins.groupBy (x: x)` or `builtins.listToAttrs` and query via `set ? ${x}` in O(n log n)."
-			case "elem":
-				code = "PG002"
-				title = "Hot linear `builtins.elem` scan on dynamic list"
-				msg = fmt.Sprintf("Confirmed hot `elem` call at %.1f%% runtime share scans a list linearly.", site.pct)
-				sugg = "Pre-index the searched list once into an attrset (`builtins.listToAttrs`) outside the loop and test `set ? ${x}` in O(log n)."
-			case "mkMerge", "evalModules", "attrsOf":
-				code = "PG003"
-				title = "Hot NixOS module-system evaluation site"
-				msg = fmt.Sprintf("Confirmed hot `%s` at %.1f%% runtime share is spending significant time inside module merging/type-checking.", fnPath, site.pct)
-				sugg = "Prefer `lib.types.lazyAttrsOf` over strict `types.attrsOf`, hoist `mkIf` above large attrsets, and minimize stacked `mkMerge` layers."
-			case "deepSeq", "callPackage", "override", "overrideAttrs":
-				code = "PG004"
-				title = "Hot strict forcing or repeated package instantiation"
-				msg = fmt.Sprintf("Confirmed hot `%s` at %.1f%% runtime share forces deep evaluation or repeatedly instantiates packages.", fnPath, site.pct)
-				sugg = "Hoist/memoize `callPackage`/`.override` calls outside loops and avoid unnecessary `builtins.deepSeq` on large attrsets."
-			case "recursiveUpdate", "mapAttrsRecursive", "filterAttrsRecursive":
-				code = "PG005"
-				title = "Hot deep attrset recursion"
-				msg = fmt.Sprintf("Confirmed hot `%s` at %.1f%% runtime share recursively walks nested attrsets in pure Nix.", fnPath, site.pct)
-				sugg = "Use shallow C++ `//` when deep merging is unnecessary, or guard recursive walks with `mapAttrsRecursiveCond (as: !(lib.isDerivation as))`."
+
+			switch n := node.(type) {
+			case *nixparse.AppExpr:
+				fn, _ := nixparse.FlattenApp(n)
+				fnPath, ok := nixparse.StaticCallPath(fn)
+				if !ok {
+					return true
+				}
+				short := fnPath
+				if idx := strings.LastIndex(fnPath, "."); idx >= 0 {
+					short = fnPath[idx+1:]
+				}
+				switch short {
+				case "unique", "subtractLists", "intersectLists", "mutuallyExclusive":
+					code = "PG001"
+					title = "Hot O(n^2) / O(n * m) pure-Nix list set operation"
+					msg = fmt.Sprintf("Confirmed hot `lib.%s` at %.1f%% runtime share runs quadratic/O(n*m) linear scanning in pure Nix.", short, site.pct)
+					sugg = "For string lists, index with `builtins.groupBy builtins.unsafeDiscardStringContext` or `builtins.listToAttrs` and query via `set ? ${x}` in O(n log n)."
+				case "elem":
+					code = "PG002"
+					title = "Hot linear `builtins.elem` scan on dynamic list"
+					msg = fmt.Sprintf("Confirmed hot `elem` call at %.1f%% runtime share scans a list linearly.", site.pct)
+					sugg = "Pre-index the searched list once into an attrset (`builtins.listToAttrs`) outside the loop and test `set ? ${x}` in O(log n)."
+				case "mkMerge", "evalModules", "attrsOf":
+					code = "PG003"
+					title = "Hot NixOS module-system evaluation site"
+					msg = fmt.Sprintf("Confirmed hot `%s` at %.1f%% runtime share is spending significant time inside module merging/type-checking.", fnPath, site.pct)
+					sugg = "Prefer `lib.types.lazyAttrsOf` over strict `types.attrsOf`, hoist `mkIf` above large attrsets, and minimize stacked `mkMerge` layers."
+				case "deepSeq", "callPackage", "override", "overrideAttrs":
+					code = "PG004"
+					title = "Hot strict forcing or repeated package instantiation"
+					msg = fmt.Sprintf("Confirmed hot `%s` at %.1f%% runtime share forces deep evaluation or repeatedly instantiates packages.", fnPath, site.pct)
+					sugg = "Hoist/memoize `callPackage`/`.override` calls outside loops and avoid unnecessary `builtins.deepSeq` on large attrsets."
+				case "recursiveUpdate", "mapAttrsRecursive", "filterAttrsRecursive":
+					code = "PG005"
+					title = "Hot deep attrset recursion"
+					msg = fmt.Sprintf("Confirmed hot `%s` at %.1f%% runtime share recursively walks nested attrsets in pure Nix.", fnPath, site.pct)
+					sugg = "Use shallow C++ `//` when deep merging is unnecessary, or guard recursive walks with `mapAttrsRecursiveCond (as: !(lib.isDerivation as))`."
+				case "match", "split", "splitString", "splitStringBy", "hasInfix", "replaceStrings", "replaceString", "trim", "trimWith", "stringAsChars", "normalizePath", "toCamelCase":
+					code = "PG006"
+					title = "Hot regex or string-parsing operation"
+					msg = fmt.Sprintf("Confirmed hot `%s` at %.1f%% runtime share executes expensive regex or per-character string processing.", fnPath, site.pct)
+					sugg = "Keep regex patterns static for `RegexCache`, prefer `substring`/`hasPrefix` or single-pass `builtins.match` over `lib.splitString`, and replace `stringAsChars`/`normalizePath` with `builtins.replaceStrings`/`builtins.split`."
+				case "sourceByRegex", "sourceByGlobs", "sourceFilesBySuffices", "cleanSource", "cleanSourceWith", "filterSource":
+					code = "PG007"
+					title = "Hot legacy source-filtering combinator"
+					msg = fmt.Sprintf("Confirmed hot `%s` at %.1f%% runtime share walks source files with pure-Nix regex/filter closures.", fnPath, site.pct)
+					sugg = "Migrate to `lib.fileset.toSource` for declarative single-pass source filtering."
+				case "fromJSON", "toJSON", "fromTOML", "importJSON", "importTOML", "fromHexString", "readFile", "readDir", "import":
+					code = "PG008"
+					title = "Hot JSON/TOML/hex parsing or filesystem I/O"
+					msg = fmt.Sprintf("Confirmed hot `%s` at %.1f%% runtime share repeatedly parses or reads files during evaluation.", fnPath, site.pct)
+					sugg = "Memoize `readFile`/`fromJSON`/`fromTOML` results in an outer `let`, avoid `toJSON` round-trips, and prefer `.nix` files (cached by `fileEvalCache`) for large static datasets."
+				case "naturalSort", "toposort", "listDfs", "compareLists", "findFirst", "findFirstIndex", "allUnique", "cartesianProduct", "mapCartesianProduct", "concatMapAttrs", "foldAttrs", "groupBy'", "zipAttrsWithNames":
+					code = "PG009"
+					title = "Hot O(n^2) or high-allocation `lib` collection helper"
+					msg = fmt.Sprintf("Confirmed hot `lib.%s` at %.1f%% runtime share runs pure-Nix recursion, lazy folding, or multi-pass collection rebuilding.", short, site.pct)
+					sugg = "Replace with native C++ builtins where possible (`builtins.sort builtins.lessThan`, `builtins.groupBy`, `builtins.zipAttrsWith`, `builtins.foldl'`, `builtins.listToAttrs`)."
+				default:
+					return true
+				}
+
+			case *nixparse.BinaryExpr:
+				if startLn != site.line {
+					return true
+				}
+				switch n.Op {
+				case nixparse.TokUpdate:
+					code = "PG010"
+					title = "Hot attribute set update (`//`) operator"
+					msg = fmt.Sprintf("Confirmed hot `//` operator at %.1f%% runtime share is copying attrset bindings.", site.pct)
+					sugg = "Keep the larger attrset on the LHS (`big // small`), merge batches via `builtins.listToAttrs` or `lib.mergeAttrsList`, and avoid `//` inside loops."
+				case nixparse.TokConcat:
+					code = "PG010"
+					title = "Hot list concatenation (`++`) operator"
+					msg = fmt.Sprintf("Confirmed hot `++` operator at %.1f%% runtime share is copying list arrays.", site.pct)
+					sugg = "Collect sublists and flatten once with `builtins.concatLists` or `builtins.concatMap` instead of incremental `++`."
+				case nixparse.TokEq:
+					code = "PG010"
+					title = "Hot structural equality (`==`) comparison"
+					msg = fmt.Sprintf("Confirmed hot `==` at %.1f%% runtime share performs deep structural comparison (C++ Nix does not pointer-short-circuit top-level attrsets/lists).", site.pct)
+					sugg = "Compare compact scalar keys (`a.outPath == b.outPath`, `a.id == b.id`) instead of whole attrsets/lists."
+				default:
+					return true
+				}
+
+			case *nixparse.WithExpr:
+				if startLn != site.line {
+					return true
+				}
+				code = "PG010"
+				title = "Hot dynamic `with` scope"
+				msg = fmt.Sprintf("Confirmed hot `with` scope at %.1f%% runtime share forces dynamic attribute lookups (`nrLookups`).", site.pct)
+				sugg = "Replace with lexical `let inherit (...) ...; in` bindings."
+
 			default:
 				return true
 			}

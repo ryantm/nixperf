@@ -1,6 +1,6 @@
 # Runtime Anomalies {#anomalies}
 
-`nixperf profile` and `nixperf optimize` automatically analyze OS `getrusage` metrics, Nix evaluator counters (`NIX_SHOW_STATS`, `NIX_COUNT_CALLS`), flamegraph samples, and IFD events to surface **10 runtime performance anomalies** (`RT001`–`RT010`).
+`nixperf profile` and `nixperf optimize` automatically analyze OS `getrusage` metrics, Nix evaluator counters (`NIX_SHOW_STATS`, `NIX_COUNT_CALLS`), flamegraph samples, and IFD events to surface **18 runtime performance anomalies** (`RT001`–`RT018`).
 
 | Code | Anomaly | Related Static Rules |
 | --- | --- | --- |
@@ -14,3 +14,11 @@
 | [RT008](#rt008) | High dynamic attribute lookup volume (`nrLookups`) | [PERF018](#perf018) |
 | [RT009](#rt009) | Very high thunk allocation count | [PERF013](#perf013), [PERF023](#perf023), [PERF025](#perf025), [PERF026](#perf026) |
 | [RT010](#rt010) | Dominant evaluation hotspot | [LLM Workflow](#llm-workflow) |
+| [RT011](#rt011) | High regex / string-scanning primop volume | [PERF024](#perf024), [PERF119](#perf119), [PERF121](#perf121), [PERF122](#perf122) |
+| [RT012](#rt012) | Excessive `builtins.tryEval` calls during evaluation | [PERF109](#perf109) |
+| [RT013](#rt013) | Heavy `builtins.deepSeq` graph forcing | [PERF107](#perf107) |
+| [RT014](#rt014) | High linear `elem` or attrset-rebuild primop churn | [PERF005](#perf005), [PERF086](#perf086), [PERF113](#perf113) |
+| [RT015](#rt015) | High non-GC'd SymbolTable memory growth | [RT004](#rt004), [PERF111](#perf111) |
+| [RT016](#rt016) | High closure `Env` allocation or pure-Nix function dispatch overhead | [PERF094](#perf094), [PERF101](#perf101), [PERF103](#perf103), [PERF115](#perf115) |
+| [RT017](#rt017) | Evaluation I/O stall, high kernel Sys CPU, or eval-time fetching | [PERF016](#perf016), [PERF077](#perf077), [PERF100](#perf100), [PERF110](#perf110), [PERF122](#perf122) |
+| [RT018](#rt018) | Concentrated single-site attribute lookup hotspot | [RT008](#rt008), [PERF018](#perf018), [PERF112](#perf112) |

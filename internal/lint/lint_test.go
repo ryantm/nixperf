@@ -578,6 +578,61 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF106",
 			expr: `let f = x: x + 1; in [ (let in 42) (f (let in 1 + 2)) (let in { a = 1; }) ]`,
 		},
+		{
+			name: "PERF039_both_attrNames_intersect_and_subtract",
+			rule: "PERF039",
+			expr: `let lib = { intersectLists = e: builtins.filter (x: builtins.elem x e); subtractLists = e: builtins.filter (x: !(builtins.elem x e)); }; a = { x = 1; y = 2; }; b = { y = 3; z = 4; }; in [ (lib.intersectLists (builtins.attrNames a) (builtins.attrNames b)) (lib.subtractLists (builtins.attrNames a) (builtins.attrNames b)) ]`,
+		},
+		{
+			name: "PERF062_ifilter0_and_concatImapStrings_unused_idx",
+			rule: "PERF062",
+			expr: `let lib = { ifilter0 = f: xs: builtins.map (i: builtins.elemAt xs i) (builtins.filter (i: f i (builtins.elemAt xs i)) (builtins.genList (i: i) (builtins.length xs))); concatImapStrings = f: xs: builtins.concatStringsSep "" (builtins.genList (i: f (i + 1) (builtins.elemAt xs i)) (builtins.length xs)); concatImapStringsSep = sep: f: xs: builtins.concatStringsSep sep (builtins.genList (i: f (i + 1) (builtins.elemAt xs i)) (builtins.length xs)); }; in [ (lib.ifilter0 (_: v: v > 1) [ 1 2 3 ]) (lib.concatImapStrings (_: v: "x${v}") [ "a" "b" ]) (lib.concatImapStringsSep "," (_: v: "x${v}") [ "a" "b" ]) ]`,
+		},
+		{
+			name: "PERF084_nested_mkMerge_flatten",
+			rule: "PERF084",
+			expr: `let lib = { mkMerge = contents: { _type = "merge"; inherit contents; }; }; evalMerge = x: if x._type or "" == "merge" then builtins.concatMap evalMerge x.contents else [ x ]; in evalMerge (lib.mkMerge [ { a = [ 1 ]; } (lib.mkMerge [ { a = [ 2 ]; } { a = [ 3 ]; } ]) ])`,
+		},
+		{
+			name: "PERF113_mapAttrsPrime_of_filterAttrs_unused_key",
+			rule: "PERF113",
+			expr: `let lib = { mapAttrs' = f: s: builtins.listToAttrs (builtins.attrValues (builtins.mapAttrs f s)); filterAttrs = p: s: builtins.removeAttrs s (builtins.filter (k: !(p k s.${k})) (builtins.attrNames s)); }; s = { a = { id = "x"; ok = true; }; b = { id = "y"; ok = false; }; }; in lib.mapAttrs' (_: v: { name = v.id; value = v.ok; }) (lib.filterAttrs (_: v: v.ok) s)`,
+		},
+		{
+			name: "PERF114_redundant_nonempty_optional_guard",
+			rule: "PERF114",
+			expr: `let lib = { optionals = c: xs: if c then xs else [ ]; optionalString = c: s: if c then s else ""; optionalAttrs = c: s: if c then s else { }; }; xs = [ "a" "b" ]; empty = [ ]; s = "hi"; es = ""; m = { a = 1; }; em = { }; in [ (lib.optionals (xs != [ ]) xs) (lib.optionals (empty != [ ]) (builtins.map (x: x + "!") empty)) (lib.optionals (xs != [ ]) (builtins.map (x: x + "!") xs)) (lib.optionalString (s != "") s) (lib.optionalString (es != "") es) (lib.optionalString (xs != [ ]) (builtins.concatStringsSep "," xs)) (lib.optionalString (empty != [ ]) (builtins.concatStringsSep "," empty)) (lib.optionalAttrs (m != { }) m) (lib.optionalAttrs (em != { }) em) ]`,
+		},
+		{
+			name: "PERF115_foldl_lambda_arith_over_builtin",
+			rule: "PERF115",
+			expr: `let xs = [ 1 2 3 4 ]; in [ (builtins.foldl' (a: b: a + b) 0 xs) (builtins.foldl' (a: b: a * b) 1 xs) ]`,
+		},
+		{
+			name: "PERF116_nested_mkIf",
+			rule: "PERF116",
+			expr: `let lib = { mkIf = condition: content: { _type = "if"; inherit condition content; }; }; evalIf = x: if x._type or "" == "if" then (if x.condition then evalIf x.content else null) else x; in [ (evalIf (lib.mkIf true (lib.mkIf false { a = 1; }))) (evalIf (lib.mkIf (1 == 1 || 2 == 3) (lib.mkIf true { b = 2; }))) (evalIf (lib.mkIf false (lib.mkIf (throw "lazy") { c = 3; }))) ]`,
+		},
+		{
+			name: "PERF117_getAttrs_static_list",
+			rule: "PERF117",
+			expr: `let lib = { getAttrs = names: attrs: builtins.listToAttrs (builtins.map (n: { name = n; value = attrs.${n}; }) names); }; s = { a = 1; "proxy-runtime" = 2; "or" = 3; extra = 4; }; in lib.getAttrs [ "a" "proxy-runtime" "or" ] s`,
+		},
+		{
+			name: "PERF118_lib_foldAttrs_lazy_foldr",
+			rule: "PERF118",
+			expr: `let lib = { foldAttrs = op: nul: sets: builtins.zipAttrsWith (_: xs: let go = i: if i == builtins.length xs then nul else op (builtins.elemAt xs i) (go (i + 1)); in go 0) sets; }; in [ (lib.foldAttrs (x: acc: x ++ acc) [ ] [ { a = [ 1 ]; } { a = [ 2 ]; b = [ 3 ]; } ]) (lib.foldAttrs (x: acc: x + acc) 0 [ { a = 10; } { a = 20; } ]) ]`,
+		},
+		{
+			name: "PERF119_lib_replaceString_over_builtins",
+			rule: "PERF119",
+			expr: `let lib = { replaceString = from: to: builtins.replaceStrings [ from ] [ to ]; }; in [ (lib.replaceString "-" "_" "a-b-c") (lib.replaceString "b" "B" (lib.replaceString "a" "A" "a-b-c")) ]`,
+		},
+		{
+			name: "PERF120_lib_singleton_over_list_literal",
+			rule: "PERF120",
+			expr: `let lib = { singleton = x: [ x ]; }; in [ (lib.singleton 1) (lib.singleton (1 + 2)) ]`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {
@@ -1097,6 +1152,71 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 	}
 	if diags := lintString(t, `builtins.map (x: lib.hasPrefix "a" x) xs`); hasRule(diags, "PERF112") {
 		t.Errorf("unexpected PERF112 on single lib select: %+v", diags)
+	}
+
+	// PERF070 upgrade: types.attrsOf (types.submodule ...)
+	if diags := lintString(t, `lib.types.attrsOf (lib.types.submodule { options = {}; })`); !hasRule(diags, "PERF070") {
+		t.Errorf("expected PERF070 on types.attrsOf (types.submodule ...)")
+	}
+
+	// PERF071 upgrade: lib.allUnique
+	if diags := lintString(t, `lib.allUnique items`); !hasRule(diags, "PERF071") {
+		t.Errorf("expected PERF071 on lib.allUnique")
+	}
+
+	// PERF115: string concat `+` with "" init must NOT trigger PERF115 (only numeric init)
+	if diags := lintString(t, `builtins.foldl' (a: b: a + b) "" xs`); hasRule(diags, "PERF115") {
+		t.Errorf("unexpected PERF115 on string concat fold: %+v", diags)
+	}
+
+	// PERF117: duplicate key in static list must NOT trigger PERF117
+	if diags := lintString(t, `lib.getAttrs [ "a" "a" ] s`); hasRule(diags, "PERF117") {
+		t.Errorf("unexpected PERF117 on duplicate static keys: %+v", diags)
+	}
+
+	// PERF118: reverse order `acc ++ x` must NOT auto-fix to concatLists
+	if diags := lintString(t, `lib.foldAttrs (x: acc: acc ++ x) [] sets`); !hasRule(diags, "PERF118") {
+		t.Errorf("expected PERF118 advisory on reverse-order foldAttrs")
+	} else {
+		for _, d := range diags {
+			if d.RuleID == "PERF118" && d.Fix != nil {
+				t.Errorf("PERF118 must not auto-fix reverse-order acc ++ x: %+v", d)
+			}
+		}
+	}
+
+	// PERF120: bare local `singleton` outside `with` must NOT trigger PERF120
+	if diags := lintString(t, `let singleton = x: { inherit x; }; in singleton 1`); hasRule(diags, "PERF120") {
+		t.Errorf("unexpected PERF120 on bare local singleton: %+v", diags)
+	}
+
+	// PERF121: head/last/elemAt 0 of splitString
+	if diags := lintString(t, `builtins.head (lib.splitString ":" s)`); !hasRule(diags, "PERF121") {
+		t.Errorf("expected PERF121 on head (splitString ...)")
+	}
+	if diags := lintString(t, `builtins.elemAt (lib.splitString ":" s) 1`); hasRule(diags, "PERF121") {
+		t.Errorf("unexpected PERF121 on elemAt ... 1: %+v", diags)
+	}
+
+	// PERF122: legacy regex/glob source filter & stacked filterSource
+	if diags := lintString(t, `lib.sourceByRegex ./. [ "^src" ]`); !hasRule(diags, "PERF122") {
+		t.Errorf("expected PERF122 on lib.sourceByRegex")
+	}
+	if diags := lintString(t, `builtins.filterSource f1 (builtins.filterSource f2 ./.)`); !hasRule(diags, "PERF122") {
+		t.Errorf("expected PERF122 on stacked filterSource")
+	}
+
+	// PERF123: wrapProgram repeated --prefix on same env var vs distinct vars
+	if diags := lintString(t, "''wrapProgram $out/bin/app --prefix PATH : a --prefix PATH : b --prefix PATH : c --prefix PATH : d''"); !hasRule(diags, "PERF123") {
+		t.Errorf("expected PERF123 on 4x repeated --prefix PATH")
+	}
+	if diags := lintString(t, "''wrapProgram $out/bin/app --prefix PATH : a --prefix LD_LIBRARY_PATH : b --prefix XDG_DATA_DIRS : c --prefix PYTHONPATH : d''"); hasRule(diags, "PERF123") {
+		t.Errorf("unexpected PERF123 when --prefix targets distinct vars: %+v", diags)
+	}
+
+	// PERF124: lib.stringAsChars
+	if diags := lintString(t, `lib.stringAsChars (c: c) s`); !hasRule(diags, "PERF124") {
+		t.Errorf("expected PERF124 on lib.stringAsChars")
 	}
 }
 

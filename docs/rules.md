@@ -1,6 +1,6 @@
 # Static Lint Rules {#rules}
 
-`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **112 pathological Nix performance rules** (`PERF001`–`PERF112`), 71 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
+`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **124 pathological Nix performance rules** (`PERF001`–`PERF124`), 79 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
 
 | Rule | Slug | Severity | Category | Auto-Fix | Summary |
 | --- | --- | --- | --- | --- | --- |
@@ -116,3 +116,15 @@
 | [PERF110](#perf110) | `path-literal-in-string-primop` | warning | io | no | `stringLength`/`substring`/`unsafeDiscardStringContext` on a path literal silently copies it to `/nix/store` |
 | [PERF111](#perf111) | `multi-dynamic-attrset-literal` | info | complexity | no | Attrset literal mixing many dynamic keys triggers O(K * (S + K) log(S + K)) re-sorting |
 | [PERF112](#perf112) | `unhoisted-lib-selects-in-loop` | info | evaluation | no | Repeated `lib.*` attribute lookups inside a loop callback |
+| [PERF113](#perf113) | `map-attrs-prime-of-filter-attrs-unused-key` | warning | memory | yes | `mapAttrs'` over `filterAttrs` ignores keys and allocates two throwaway attrsets |
+| [PERF114](#perf114) | `redundant-nonempty-optional-guard` | warning | evaluation | yes | Redundant non-empty guard in `lib.optionals`/`optionalString`/`optionalAttrs` |
+| [PERF115](#perf115) | `foldl-lambda-arith-over-builtin` | warning | evaluation | yes | `builtins.foldl'` with `(a: b: a + b)` / `(a: b: a * b)` misses C++ primop fast path |
+| [PERF116](#perf116) | `nested-mk-if` | info | nixpkgs | yes | Nested `lib.mkIf c1 (lib.mkIf c2 body)` allocates extra module merge wrappers |
+| [PERF117](#perf117) | `get-attrs-static-list` | warning | evaluation | yes | `lib.getAttrs` with a static literal list runs pure-Nix `genAttrs`/`listToAttrs` instead of `inherit` |
+| [PERF118](#perf118) | `lib-fold-attrs-lazy-foldr` | warning | complexity | yes | `lib.foldAttrs` uses lazy pure-Nix `lib.foldr` per key instead of `builtins.zipAttrsWith` |
+| [PERF119](#perf119) | `lib-replace-string-over-builtins` | info | evaluation | yes | `lib.replaceString` wraps `builtins.replaceStrings` in a pure-Nix curried closure |
+| [PERF120](#perf120) | `lib-singleton-over-list-literal` | info | evaluation | yes | `lib.singleton x` invokes a pure-Nix function call instead of `[ x ]` |
+| [PERF121](#perf121) | `head-or-last-of-split-string` | warning | memory | no | `head`/`last`/`elemAt 0` over `lib.splitString` runs double-pass regex splitting to extract one segment |
+| [PERF122](#perf122) | `legacy-regex-source-filter` | warning | io | no | Legacy `sourceByRegex`/`sourceByGlobs`/`sourceFilesBySuffices` or stacked `filterSource` |
+| [PERF123](#perf123) | `wrap-program-repeated-prefix` | warning | build | no | `wrapProgram`/`makeWrapper` repeats `--prefix`/`--suffix` on the same env var |
+| [PERF124](#perf124) | `string-as-chars-char-subst` | warning | memory | no | `lib.stringAsChars` allocates N single-character substrings and thunks |

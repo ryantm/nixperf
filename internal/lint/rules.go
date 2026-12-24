@@ -471,9 +471,12 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		return
 	}
 
-	// PERF001, PERF002, PERF003, PERF004, PERF013, PERF026, PERF028, PERF053, PERF055: Fold rules
+	// PERF001, PERF002, PERF003, PERF004, PERF013, PERF026, PERF028, PERF053, PERF055, PERF115: Fold rules
 	if len(args) == 3 && isFoldFn(fnName) {
 		a.checkFold(app, fnName, args[0], args[1], args[2])
+	}
+	if (len(args) == 2 || len(args) == 3) && isFoldFn(fnName) {
+		a.checkFoldlLambdaArith(app, fnName, args[0], args[1])
 	}
 	// PERF001-PERF004, PERF046, PERF055, PERF097: foldlAttrs rules
 	if len(args) == 3 && (fnName == "foldlAttrs" || fnName == "lib.foldlAttrs" || fnName == "lib.attrsets.foldlAttrs") {
@@ -621,8 +624,61 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		}
 	}
 
-	// PERF068: `lib.optional`/`optionals`/`optionalAttrs`/`optionalString` inside traversal loop
-	a.checkOptionalHelperInLoop(app, fnName, args)
+	// PERF068 & PERF114: `lib.optional`/`optionals`/`optionalAttrs`/`optionalString` checks
+	redundantOpt := false
+	if len(args) == 2 && (shortFnName(fnName) == "optionals" || shortFnName(fnName) == "optionalString" || shortFnName(fnName) == "optionalAttrs") {
+		redundantOpt = a.checkRedundantNonEmptyOptional(app, shortFnName(fnName), args[0], args[1])
+	}
+	if !redundantOpt {
+		a.checkOptionalHelperInLoop(app, fnName, args)
+	}
+
+	// PERF071: `lib.allUnique xs` runs O(n^2) `length (unique xs) == length xs`
+	if len(args) == 1 && (fnName == "lib.allUnique" || fnName == "lib.lists.allUnique" || (fnName == "allUnique" && a.withDepth > 0)) {
+		a.checkLibAllUnique(app)
+	}
+
+	// PERF116: nested `lib.mkIf c1 (lib.mkIf c2 body)`
+	if len(args) == 2 && (fnName == "mkIf" || fnName == "lib.mkIf" || fnName == "lib.modules.mkIf") {
+		a.checkNestedMkIf(app, fn, args[0], args[1])
+	}
+
+	// PERF117: `lib.getAttrs [ "a" "b" ] s` -> `{ inherit (s) a b; }`
+	if len(args) == 2 && (fnName == "getAttrs" || fnName == "lib.getAttrs" || fnName == "lib.attrsets.getAttrs") {
+		a.checkGetAttrsStaticList(app, args[0], args[1])
+	}
+
+	// PERF118: `lib.foldAttrs` lazy `foldr` per key
+	if len(args) == 3 && (fnName == "foldAttrs" || fnName == "lib.foldAttrs" || fnName == "lib.attrsets.foldAttrs") {
+		a.checkLibFoldAttrs(app, args[0], args[1], args[2])
+	}
+
+	// PERF119: `lib.replaceString` -> `builtins.replaceStrings`
+	if len(args) == 3 && (fnName == "lib.replaceString" || fnName == "lib.strings.replaceString" || fnName == "strings.replaceString" || (fnName == "replaceString" && a.withDepth > 0)) {
+		a.checkLibReplaceString(app, args[0], args[1], args[2])
+	}
+
+	// PERF120: `lib.singleton x` -> `[ x ]`
+	if len(args) == 1 && (fnName == "lib.singleton" || fnName == "lib.lists.singleton" || fnName == "lists.singleton" || fnName == "singleton") {
+		a.checkLibSingleton(app, fnName, args[0])
+	}
+
+	// PERF121: `head`/`last`/`elemAt 0` over `lib.splitString`
+	if isBuiltinOrLib(fnName, "head") || isBuiltinOrLib(fnName, "last") || isBuiltinOrLib(fnName, "elemAt") {
+		a.checkHeadOrLastOfSplitString(app, shortFnName(fnName), args)
+	}
+
+	// PERF122: Legacy regex/glob source filters and stacked `filterSource`/`cleanSourceWith`
+	if shortFnName(fnName) == "sourceByRegex" || shortFnName(fnName) == "sourceByGlobs" ||
+		shortFnName(fnName) == "sourceFilesBySuffices" || shortFnName(fnName) == "filterSource" ||
+		shortFnName(fnName) == "cleanSourceWith" {
+		a.checkLegacySourceFilter(app, shortFnName(fnName), args)
+	}
+
+	// PERF124: `lib.stringAsChars`
+	if len(args) == 2 && (fnName == "lib.stringAsChars" || fnName == "lib.strings.stringAsChars" || fnName == "strings.stringAsChars" || fnName == "stringAsChars") {
+		a.checkLibStringAsChars(app, fnName)
+	}
 
 	// PERF069: redundant 0-1 stage `lib.pipe` or fusable adjacent stages inside `lib.pipe`
 	if len(args) == 2 && (fnName == "pipe" || fnName == "lib.pipe" || fnName == "lib.trivial.pipe") {
@@ -674,9 +730,11 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkFetchSubmodulesOrDotGit(app, fnName, args[0])
 	}
 
-	// PERF034: `lib.mapAttrs' (k: v: nameValuePair k expr) s` -> `builtins.mapAttrs`
+	// PERF034 & PERF113: `lib.mapAttrs'` checks
 	if len(args) == 2 && (fnName == "mapAttrs'" || fnName == "lib.mapAttrs'" || fnName == "lib.attrsets.mapAttrs'") {
-		a.checkMapAttrsPrimeSameKey(app, args[0], args[1])
+		if !a.checkMapAttrsPrimeOfFilterAttrs(app, args[0], args[1]) {
+			a.checkMapAttrsPrimeSameKey(app, args[0], args[1])
+		}
 	}
 
 	// PERF035: `lib.genAttrs (attrNames s) ...` -> `builtins.mapAttrs`
@@ -708,10 +766,19 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkMergeAttrsListSmall(app, args[0])
 	}
 
-	// PERF062: `lib.imap0` / `lib.imap1` ignoring index
+	// PERF062: `lib.imap0` / `lib.imap1` / `lib.ifilter0` / `lib.concatImapStrings` / `lib.concatImapStringsSep` ignoring index
 	if len(args) == 2 && (fnName == "imap0" || fnName == "lib.imap0" || fnName == "lib.lists.imap0" ||
 		fnName == "imap1" || fnName == "lib.imap1" || fnName == "lib.lists.imap1") {
 		a.checkImapUnusedIndex(app, args[0], args[1])
+	}
+	if len(args) == 2 && (fnName == "ifilter0" || fnName == "lib.ifilter0" || fnName == "lib.lists.ifilter0") {
+		a.checkIfilterUnusedIndex(app, args[0], args[1])
+	}
+	if len(args) == 2 && (fnName == "concatImapStrings" || fnName == "lib.concatImapStrings" || fnName == "lib.strings.concatImapStrings") {
+		a.checkConcatImapStringsUnusedIndex(app, nil, args[0], args[1])
+	}
+	if len(args) == 3 && (fnName == "concatImapStringsSep" || fnName == "lib.concatImapStringsSep" || fnName == "lib.strings.concatImapStringsSep") {
+		a.checkConcatImapStringsUnusedIndex(app, args[0], args[1], args[2])
 	}
 
 	// PERF064: `lib.remove val xs` -> `builtins.filter (x: x != val) xs`
@@ -2370,6 +2437,8 @@ func recSetHasSelfRef(as *nixparse.AttrSetExpr) bool {
 }
 
 func (a *analyzer) checkString(s *nixparse.StringExpr) {
+	// PERF123: `wrapProgram`/`makeWrapper` repeated `--prefix`/`--suffix` on the same env var
+	a.checkWrapProgramRepeatedPrefix(s)
 	// PERF080: `"${./.}/subpath"` or `"${./dir}/file"` copies entire parent directory into /nix/store.
 	if a.checkParentDirPathInterpolation(s) {
 		return

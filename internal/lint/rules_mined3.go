@@ -173,6 +173,44 @@ func (a *analyzer) checkImapUnusedIndex(app *nixparse.AppExpr, fnArg, listArg ni
 		})
 }
 
+func (a *analyzer) checkIfilterUnusedIndex(app *nixparse.AppExpr, fnArg, listArg nixparse.Expr) {
+	idxParam, valParam, body, ok := extractTwoArgLambda(fnArg)
+	if !ok || usesIdent(body, idxParam) {
+		return
+	}
+	repl := a.maybeWrapExpr(fmt.Sprintf("builtins.filter (%s: %s) %s",
+		valParam, strings.TrimSpace(a.file.Slice(body.GetSpan())), formatAsArg(a.file, listArg)))
+	a.emit("PERF062", app.Span,
+		"`lib.ifilter0` ignores the index parameter, allocating 3 intermediate lists instead of C++ `builtins.filter`.",
+		fmt.Sprintf("Replace with `%s`.", repl),
+		&Fix{
+			Title: "Replace index-ignoring `lib.ifilter0` with `builtins.filter`",
+			Safe:  true,
+			Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+		})
+}
+
+func (a *analyzer) checkConcatImapStringsUnusedIndex(app *nixparse.AppExpr, sepArg, fnArg, listArg nixparse.Expr) {
+	idxParam, valParam, body, ok := extractTwoArgLambda(fnArg)
+	if !ok || usesIdent(body, idxParam) {
+		return
+	}
+	sepText := `""`
+	if sepArg != nil {
+		sepText = formatAsArg(a.file, sepArg)
+	}
+	repl := a.maybeWrapExpr(fmt.Sprintf("builtins.concatStringsSep %s (builtins.map (%s: %s) %s)",
+		sepText, valParam, strings.TrimSpace(a.file.Slice(body.GetSpan())), formatAsArg(a.file, listArg)))
+	a.emit("PERF062", app.Span,
+		"`concatImapStrings`/`concatImapStringsSep` ignores the index parameter, incurring pure-Nix `imap1` overhead.",
+		fmt.Sprintf("Replace with `%s`.", repl),
+		&Fix{
+			Title: "Replace index-ignoring `concatImapStrings*` with `builtins.concatStringsSep` + `builtins.map`",
+			Safe:  true,
+			Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+		})
+}
+
 // PERF063: `any (k: elem k list) (attrNames s)` -> `builtins.any (k: builtins.isString k && builtins.hasAttr k s) list`.
 func (a *analyzer) checkAnyElemOverAttrNames(app *nixparse.AppExpr, predArg, listArg nixparse.Expr) {
 	_, anArgs, ok := matchCall(listArg, "attrNames")

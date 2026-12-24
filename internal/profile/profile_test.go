@@ -96,3 +96,48 @@ func TestLiveProfileQuadraticVsOptimized(t *testing.T) {
 		t.Errorf("unexpected LLM report output:\n%s", llmReport)
 	}
 }
+
+func TestDetectAnomaliesRT011ToRT018(t *testing.T) {
+	res := &ProfileResult{
+		WallMs: 2000,
+		Process: ProcessMetrics{
+			UserCPUMs: 200,
+			SysCPUMs:  200,
+		},
+		NixStats: &NixStats{
+			NrLookups:       100_000,
+			NrFunctionCalls: 1_000_000,
+			NrPrimOpCalls:   50_000,
+			Sets:            NixAllocBucket{Bytes: 40 * 1024 * 1024},
+			Envs:            NixAllocBucket{Bytes: 40 * 1024 * 1024, Number: 600_000},
+			Symbols:         NixAllocBucket{Bytes: 20 * 1024 * 1024, Number: 150_000},
+			PrimOps: map[string]int64{
+				"match":        4_000,
+				"split":        2_000,
+				"tryEval":      800,
+				"deepSeq":      1_500,
+				"elem":         15_000,
+				"fetchTarball": 6,
+			},
+		},
+		Derived: DerivedStats{
+			StructuredBytesTotal: 100 * 1024 * 1024,
+			TopAttributes: []HotAttrLookup{
+				{Display: "lib.nix:12:5", Scope: "user", Count: 30_000},
+			},
+		},
+	}
+	anomalies := DetectAnomalies(res)
+	got := make(map[string]bool)
+	for _, a := range anomalies {
+		got[a.Code] = true
+		if a.DocsURL != AnomalyDocURL(a.Code) {
+			t.Errorf("anomaly %s missing expected DocsURL, got %q", a.Code, a.DocsURL)
+		}
+	}
+	for _, want := range []string{"RT011", "RT012", "RT013", "RT014", "RT015", "RT016", "RT017", "RT018"} {
+		if !got[want] {
+			t.Errorf("expected anomaly %s to trigger, got %+v", want, got)
+		}
+	}
+}

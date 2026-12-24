@@ -12,7 +12,7 @@ nixperf optimize -save-baseline /tmp/nixperf-before.json <target>
 
 The Markdown output fits in ~1–3K tokens and gives the LLM:
 
-1. **Priority 1: Confirmed-Hot Pathological Patterns** — static lint rules ([`PERF001`–`PERF112`](#rules)) directly matched to lines active in the runtime flamegraph, plus **Priority 1b: Profile-Guided Dynamic Hotspots (`PG001`–`PG005`)** for scale-dependent patterns (`lib.unique`, dynamic `elem`, `mkMerge`/`evalModules`, `deepSeq`/`callPackage`, `recursiveUpdate`) confirmed hot at ≥2% runtime share.
+1. **Priority 1: Confirmed-Hot Pathological Patterns** — static lint rules ([`PERF001`–`PERF124`](#rules)) directly matched to lines active in the runtime flamegraph, plus **Priority 1b: Profile-Guided Dynamic Hotspots (`PG001`–`PG010`)** for scale-dependent patterns (`lib.unique`, dynamic `elem`, `mkMerge`/`evalModules`, `deepSeq`/`callPackage`, `recursiveUpdate`, regex/string parsing, legacy source filters, JSON/TOML I/O, O(n^2) `lib` helpers, and hot `//`/`++`/`==`/`with` operators) confirmed hot at ≥2% runtime share.
 2. **Headline Metrics** — wall time, user/sys CPU, GC time & fraction, peak RSS, GC total allocated bytes (churn vs live retention), thunks, function/primop calls, `//` value copies, and `++` list concats.
 3. **Runtime Anomalies ([`RT001`–`RT010`](#anomalies))** — automatic diagnoses of quadratic `//`, heavy `++`, GC thrashing, repeated `pkgs.extend`/`import nixpkgs`, IFD, excessive I/O primops, and dominant hotspots.
 4. **User-Code Boundary Attribution** — time spent deep inside `<nixpkgs>/lib/...` attributed back to the deepest caller in your repo, with inline source lines.
@@ -25,7 +25,7 @@ nixperf lint -fix-dry-run -diff <paths>
 nixperf lint -fix <paths>
 ```
 
-Safe deterministic rewrites handle 71 rules including [PERF001](#perf001), [PERF002](#perf002) (when `lib` is in scope), [PERF003](#perf003), [PERF006](#perf006), [PERF008](#perf008), [PERF009](#perf009), [PERF010](#perf010), [PERF011](#perf011), [PERF012](#perf012), [PERF013](#perf013), [PERF019](#perf019), [PERF023](#perf023), [PERF028](#perf028)–[PERF043](#perf043), [PERF045](#perf045)–[PERF057](#perf057), [PERF059](#perf059)–[PERF064](#perf064), [PERF066](#perf066)–[PERF069](#perf069), [PERF072](#perf072)–[PERF076](#perf076), [PERF080](#perf080), [PERF082](#perf082), [PERF084](#perf084)–[PERF086](#perf086), [PERF094](#perf094)–[PERF099](#perf099), [PERF101](#perf101)–[PERF103](#perf103), and [PERF106](#perf106).
+Safe deterministic rewrites handle 79 rules including [PERF001](#perf001), [PERF002](#perf002) (when `lib` is in scope), [PERF003](#perf003), [PERF006](#perf006), [PERF008](#perf008), [PERF009](#perf009), [PERF010](#perf010), [PERF011](#perf011), [PERF012](#perf012), [PERF013](#perf013), [PERF019](#perf019), [PERF023](#perf023), [PERF028](#perf028)–[PERF043](#perf043), [PERF045](#perf045)–[PERF057](#perf057), [PERF059](#perf059)–[PERF064](#perf064), [PERF066](#perf066)–[PERF069](#perf069), [PERF072](#perf072)–[PERF076](#perf076), [PERF080](#perf080), [PERF082](#perf082), [PERF084](#perf084)–[PERF086](#perf086), [PERF094](#perf094)–[PERF099](#perf099), [PERF101](#perf101)–[PERF103](#perf103), [PERF106](#perf106), and [PERF113](#perf113)–[PERF120](#perf120).
 
 ### Step 3: Refactor Remaining Hotspots Using Trace Evidence
 

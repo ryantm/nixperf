@@ -378,7 +378,23 @@ func (a *analyzer) checkStrictAttrsOf(app *nixparse.AppExpr, fnName string, elem
 			"Nested `types.attrsOf (types.attrsOf ...)` strictly evaluates all inner entries whenever any outer key is accessed.",
 			"Consider `lib.types.lazyAttrsOf` to defer evaluation of unused keys.",
 			nil)
+		return
 	}
+	if innerFn, innerArgs, ok := matchCall(elemTypeArg, "submodule"); ok && len(innerArgs) >= 1 &&
+		(innerFn == "types.submodule" || innerFn == "lib.types.submodule" || innerFn == "submodule") {
+		a.emit("PERF070", app.Span,
+			"`types.attrsOf (types.submodule ...)` strictly evaluates every submodule entry whenever any single key is accessed.",
+			"Consider `lib.types.lazyAttrsOf (lib.types.submodule ...)` when entries do not rely on cross-module `mkIf` conditions.",
+			nil)
+	}
+}
+
+// PERF071: `lib.allUnique xs` runs O(n^2) `length (unique xs) == length xs`.
+func (a *analyzer) checkLibAllUnique(app *nixparse.AppExpr) {
+	a.emit("PERF071", app.Span,
+		"`lib.allUnique xs` is implemented as `length (lib.unique xs) == length xs` and runs in O(n^2) time.",
+		"For lists of strings, use `builtins.length (builtins.attrNames (builtins.groupBy builtins.unsafeDiscardStringContext xs)) == builtins.length xs` (O(n log n)).",
+		nil)
 }
 
 // PERF071: `length (unique xs) == length xs` (or !=, <, >) O(n^2) duplicate check.
