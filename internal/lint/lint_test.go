@@ -472,6 +472,26 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF023",
 			expr: `let lib = { flatten = x: if builtins.isList x then builtins.concatMap lib.flatten x else [ x ]; }; xs = [ { a = 1; b = 2; } { c = 3; } ]; in lib.flatten (builtins.map builtins.attrNames xs)`,
 		},
+		{
+			name: "PERF073_findFirst_null_check",
+			rule: "PERF073",
+			expr: `let lib = { findFirst = pred: default: list: let found = builtins.filter pred list; in if found == [ ] then default else builtins.head found; }; xs = [ "a" "b" "c" ]; objs = [ { name = "x"; } { name = "y"; } ]; in [ (lib.findFirst (x: x == "b") null xs != null) (lib.findFirst (x: x == "z") null xs == null) (lib.findFirst ({ name }: name == "y") null objs != null) (lib.findFirst ({ name }: name == "w") null objs == null) ]`,
+		},
+		{
+			name: "PERF074_elem_singleton_and_empty",
+			rule: "PERF074",
+			expr: `let x = "ok"; in [ (builtins.elem x [ "ok" ]) (builtins.elem x [ "no" ]) (builtins.elem x [ ]) ]`,
+		},
+		{
+			name: "PERF075_filter_nonnull_of_map_if",
+			rule: "PERF075",
+			expr: `let xs = [ 1 2 3 4 ]; objs = [ { a = 10; } { b = 20; } { a = 30; } ]; in [ (builtins.filter (x: x != null) (builtins.map (x: if x > 2 then x else null) xs)) (builtins.filter (x: x != null) (builtins.map (x: if x ? a then x else null) objs)) (builtins.filter (x: x != null) (builtins.map (x: if x > 2 then "v-${toString x}" else null) xs)) ]`,
+		},
+		{
+			name: "PERF076_identity_collection_transforms",
+			rule: "PERF076",
+			expr: `let lib = { id = x: x; reverseList = xs: let l = builtins.length xs; in builtins.genList (n: builtins.elemAt xs (l - n - 1)) l; attrVals = nameList: set: builtins.map (x: set.${x}) nameList; }; xs = [ 3 1 2 ]; s = { a = 1; b = 2; }; in [ (builtins.map (x: x) xs) (builtins.map lib.id xs) (builtins.mapAttrs (_: v: v) s) (builtins.concatLists [ xs ]) (builtins.length (builtins.map (x: x + 1) xs)) (builtins.length (builtins.sort (a: b: a < b) xs)) (builtins.length (lib.reverseList xs)) (lib.attrVals (builtins.attrNames s) s) ]`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {
@@ -596,7 +616,7 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 		t.Errorf("expected PERF058 fix to be Safe: false")
 	}
 
-	// PERF023 enhanced: flatten (attrValues ...) and flatten (concatMap ...)
+	// PERF023 enhanced: flatten (attrValues ...), flatten (concatMap ...), flatten [ ... optional ... ]
 	if diags := lintString(t, `lib.flatten (builtins.attrValues s)`); !hasRule(diags, "PERF023") {
 		t.Errorf("expected PERF023 on lib.flatten (builtins.attrValues s)")
 	}
@@ -605,6 +625,9 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 	}
 	if diags := lintString(t, `lib.flatten (lib.forEach xs (x: [ x ]))`); !hasRule(diags, "PERF023") {
 		t.Errorf("expected PERF023 on lib.flatten (lib.forEach ...)")
+	}
+	if diags := lintString(t, `lib.flatten [ "a" (lib.optional c "b") (lib.optionals d [ "e" ]) ]`); !hasRule(diags, "PERF023") {
+		t.Errorf("expected PERF023 on lib.flatten [ ... optional ... ]")
 	}
 
 	// PERF002 enhanced: mergeAttrs inside fold lambda
@@ -655,6 +678,67 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 	// PERF071: length (unique xs) == length xs
 	if diags := lintString(t, `builtins.length (lib.unique xs) == builtins.length xs`); !hasRule(diags, "PERF071") {
 		t.Errorf("expected PERF071 on length (unique xs) == length xs")
+	}
+
+	// PERF072: system-only import nixpkgs in flake.nix or via inputs.nixpkgs
+	lintNamed := func(path, src string) []Diagnostic {
+		f := nixparse.ParseBytes(path, []byte(src))
+		if len(f.Errors) > 0 {
+			t.Fatalf("parse errors in %s: %v", path, f.Errors)
+		}
+		return AnalyzeFile(f, Options{})
+	}
+	if diags := lintNamed("flake.nix", `{ outputs = { nixpkgs, ... }: let pkgs = import nixpkgs { inherit system; }; in pkgs; }`); !hasRule(diags, "PERF072") {
+		t.Errorf("expected PERF072 in flake.nix for import nixpkgs { inherit system; }")
+	} else {
+		fixed, applied, _ := ApplyFixes([]byte(`{ outputs = { nixpkgs, ... }: let pkgs = import nixpkgs { inherit system; }; in pkgs; }`), diags, false)
+		if applied == 0 || !strings.Contains(string(fixed), "nixpkgs.legacyPackages.${system}") {
+			t.Errorf("unexpected PERF072 fix: applied=%d fixed=%s", applied, string(fixed))
+		}
+	}
+	if diags := lintNamed("modules/foo.nix", `import inputs.nixpkgs { system = "x86_64-linux"; }`); !hasRule(diags, "PERF072") {
+		t.Errorf("expected PERF072 on import inputs.nixpkgs { system = ...; }")
+	}
+	if diags := lintNamed("default.nix", `import nixpkgs { inherit system; }`); hasRule(diags, "PERF072") {
+		t.Errorf("unexpected PERF072 on bare nixpkgs outside flake.nix: %+v", diags)
+	}
+	if diags := lintNamed("flake.nix", `import nixpkgs { inherit system; config.allowUnfree = true; }`); hasRule(diags, "PERF072") {
+		t.Errorf("unexpected PERF072 when config is passed: %+v", diags)
+	}
+	if diags := lintNamed("flake.nix", `import nixpkgs { inherit system; overlays = [ myOverlay ]; }`); hasRule(diags, "PERF072") {
+		t.Errorf("unexpected PERF072 when overlays are passed: %+v", diags)
+	}
+
+	// PERF073: non-provably-non-null target warns without Safe autofix
+	if diags := lintString(t, `lib.findFirst (x: x == target) null xs != null`); !hasRule(diags, "PERF073") {
+		t.Errorf("expected PERF073 on lib.findFirst (x: x == target) null xs != null")
+	} else if diags[0].Fix != nil && diags[0].Fix.Safe {
+		t.Errorf("expected PERF073 with variable target not to be marked safe autofix")
+	}
+
+	// PERF076: false positive guards (select expr `b.map`, mismatched attrVals sets, attrValues (mapAttrs) overlap)
+	if diags := lintString(t, `builtins.length b.map`); hasRule(diags, "PERF076") {
+		t.Errorf("unexpected PERF076 on length of field select b.map: %+v", diags)
+	}
+	if diags := lintString(t, `lib.attrVals (builtins.attrNames a) b`); hasRule(diags, "PERF076") {
+		t.Errorf("unexpected PERF076 on attrVals (attrNames a) b with distinct sets: %+v", diags)
+	}
+	if diags := lintString(t, `builtins.attrValues (builtins.mapAttrs (_: v: v) s)`); !hasRule(diags, "PERF030") || hasRule(diags, "PERF076") {
+		t.Errorf("expected PERF030 without duplicate PERF076 on attrValues (mapAttrs (_: v: v) s), got %+v", diags)
+	}
+
+	// PERF077: unpinned builtins.fetchTarball
+	if diags := lintString(t, `builtins.fetchTarball "https://example.com/a.tar.gz"`); !hasRule(diags, "PERF077") {
+		t.Errorf("expected PERF077 on unpinned string fetchTarball")
+	}
+	if diags := lintString(t, `builtins.fetchTarball { url = "https://example.com/a.tar.gz"; }`); !hasRule(diags, "PERF077") {
+		t.Errorf("expected PERF077 on fetchTarball attrset without sha256/hash")
+	}
+	if diags := lintString(t, `builtins.fetchTarball { url = "https://example.com/a.tar.gz"; sha256 = "0000"; }`); hasRule(diags, "PERF077") {
+		t.Errorf("unexpected PERF077 on fetchTarball with sha256: %+v", diags)
+	}
+	if diags := lintString(t, `builtins.fetchTarball { url = "https://example.com/a.tar.gz"; inherit sha256; }`); hasRule(diags, "PERF077") {
+		t.Errorf("unexpected PERF077 on fetchTarball with inherit sha256: %+v", diags)
 	}
 }
 

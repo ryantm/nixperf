@@ -1,0 +1,378 @@
+package lint
+
+import (
+	"fmt"
+	"path/filepath"
+	"strings"
+
+	"github.com/ryantm/nixperf/internal/nixparse"
+)
+
+// PERF072: `import nixpkgs { inherit system; }` (no config/overlays) in a flake -> `nixpkgs.legacyPackages.${system}`.
+func (a *analyzer) checkFlakeImportNixpkgsSystemOnly(app *nixparse.AppExpr, args []nixparse.Expr) {
+	if len(args) != 2 {
+		return
+	}
+	targetPath, ok := nixparse.StaticCallPath(args[0])
+	if !ok {
+		return
+	}
+	isFlakeTarget := targetPath == "inputs.nixpkgs" || strings.HasSuffix(targetPath, ".nixpkgs")
+	if !isFlakeTarget {
+		// Bare `nixpkgs` only counts inside `flake.nix` (where nixpkgs is a flake input).
+		if targetPath != "nixpkgs" || filepath.Base(a.file.Path) != "flake.nix" {
+			return
+		}
+	}
+	as, ok := nixparse.UnwrapParen(args[1]).(*nixparse.AttrSetExpr)
+	if !ok || as.Rec || as.Legacy || len(as.Bindings) != 1 {
+		return
+	}
+	var sysExpr nixparse.Expr
+	switch b := as.Bindings[0].(type) {
+	case *nixparse.AttrBinding:
+		if len(b.Path) == 1 && !b.Path[0].IsDynamic && b.Path[0].Static == "system" {
+			sysExpr = b.Value
+		}
+	case *nixparse.InheritBinding:
+		if b.From == nil && len(b.Attrs) == 1 && !b.Attrs[0].IsDynamic && b.Attrs[0].Static == "system" {
+			sysExpr = &nixparse.Ident{Span: b.Attrs[0].Span, Name: "system"}
+		}
+	}
+	if sysExpr == nil {
+		return
+	}
+	sysSrc := strings.TrimSpace(a.file.Slice(sysExpr.GetSpan()))
+	repl := fmt.Sprintf("%s.legacyPackages.${%s}", targetPath, sysSrc)
+	a.emit("PERF072", app.Span,
+		fmt.Sprintf("`import %s { system = ...; }` re-evaluates Nixpkgs instead of reusing flake-cached `legacyPackages`.", targetPath),
+		fmt.Sprintf("Replace with `%s` (only use `import` when passing `config`, `overlays`, or `crossSystem`).", repl),
+		&Fix{
+			Title: "Replace system-only `import nixpkgs` with `legacyPackages.${system}`",
+			Safe:  true,
+			Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+		})
+}
+
+func isProvablyNonNullExpr(e nixparse.Expr) bool {
+	switch nixparse.UnwrapParen(e).(type) {
+	case *nixparse.StringExpr, *nixparse.IntLit, *nixparse.FloatLit,
+		*nixparse.ListExpr, *nixparse.AttrSetExpr, *nixparse.PathExpr, *nixparse.LambdaExpr:
+		return true
+	case *nixparse.Ident:
+		id := nixparse.UnwrapParen(e).(*nixparse.Ident)
+		return id.Name == "true" || id.Name == "false"
+	}
+	return false
+}
+
+// PERF073: `lib.findFirst pred null xs != null` / `== null` -> `builtins.elem` / `builtins.any`.
+func (a *analyzer) checkFindFirstNullCheck(b *nixparse.BinaryExpr) bool {
+	if b.Op != nixparse.TokEq && b.Op != nixparse.TokNeq {
+		return false
+	}
+	var ffArgs []nixparse.Expr
+	check := func(callSide, nullSide nixparse.Expr) bool {
+		if !isIdentNamed(nullSide, "null") {
+			return false
+		}
+		if _, args, ok := matchCall(callSide, "findFirst"); ok && len(args) == 3 && isIdentNamed(args[1], "null") {
+			ffArgs = args
+			return true
+		}
+		return false
+	}
+	if !check(b.Left, b.Right) && !check(b.Right, b.Left) {
+		return false
+	}
+	predArg, listArg := ffArgs[0], ffArgs[2]
+	isNotFound := b.Op == nixparse.TokEq
+
+	// Check if pred is `(x: x == target)` where target is provably non-null -> `builtins.elem target xs`!
+	var core string
+	safe := false
+	if lam, ok := nixparse.UnwrapParen(predArg).(*nixparse.LambdaExpr); ok {
+		if lam.HasFormals {
+			// Attrset formal lambda `{ a, ... }: ...` can never match `null`.
+			core = fmt.Sprintf("builtins.any %s %s", formatAsArg(a.file, predArg), formatAsArg(a.file, listArg))
+			safe = true
+		} else if lam.Param != "" && lam.Param != "_" {
+			if eq, ok := nixparse.UnwrapParen(lam.Body).(*nixparse.BinaryExpr); ok && eq.Op == nixparse.TokEq {
+				var target nixparse.Expr
+				if isIdentNamed(eq.Left, lam.Param) && !usesIdent(eq.Right, lam.Param) {
+					target = eq.Right
+				} else if isIdentNamed(eq.Right, lam.Param) && !usesIdent(eq.Left, lam.Param) {
+					target = eq.Left
+				}
+				if target != nil {
+					core = fmt.Sprintf("builtins.elem %s %s", formatAsArg(a.file, target), formatAsArg(a.file, listArg))
+					if isProvablyNonNullExpr(target) {
+						safe = true
+					}
+				}
+			}
+		}
+	}
+	if core == "" {
+		core = fmt.Sprintf("builtins.any %s %s", formatAsArg(a.file, predArg), formatAsArg(a.file, listArg))
+	}
+	repl := core
+	if isNotFound {
+		repl = "!(" + core + ")"
+	} else {
+		repl = a.maybeWrapExpr(core)
+	}
+	var fix *Fix
+	if safe {
+		fix = &Fix{
+			Title: "Replace `lib.findFirst ... null xs != null` with short-circuiting `builtins.elem`/`builtins.any`",
+			Safe:  true,
+			Edits: []TextEdit{{Start: b.Span.Start, End: b.Span.End, Replacement: repl}},
+		}
+	}
+	a.emit("PERF073", b.Span,
+		"`lib.findFirst pred null xs` runs pure-Nix `foldl'` over the entire list just to check existence.",
+		fmt.Sprintf("Replace with short-circuiting `%s`.", repl),
+		fix)
+	return true
+}
+
+// PERF074: `builtins.elem x [ a ]` -> `x == a`, `builtins.elem x [ ]` -> `false`.
+func (a *analyzer) checkElemSingletonOrEmpty(app *nixparse.AppExpr, needle, haystack nixparse.Expr) bool {
+	lst, ok := nixparse.UnwrapParen(haystack).(*nixparse.ListExpr)
+	if !ok || len(lst.Elems) > 1 {
+		return false
+	}
+	if len(lst.Elems) == 0 {
+		a.emit("PERF074", app.Span,
+			"`elem x [ ]` is always `false`.",
+			"Replace with `false`.",
+			&Fix{
+				Title: "Replace `elem x [ ]` with `false`",
+				Safe:  true,
+				Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: "false"}},
+			})
+		return true
+	}
+	repl := a.maybeWrapCompound(fmt.Sprintf("%s == %s",
+		formatAsEqOperand(a.file, needle), formatAsEqOperand(a.file, lst.Elems[0])), true)
+	a.emit("PERF074", app.Span,
+		"`elem x [ a ]` allocates a 1-element list and dispatches `elem` instead of a direct `==` comparison.",
+		fmt.Sprintf("Replace with `%s`.", repl),
+		&Fix{
+			Title: "Replace singleton `elem x [ a ]` with `x == a`",
+			Safe:  true,
+			Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+		})
+	return true
+}
+
+// PERF075: `filter (x: x != null) (map (x: if cond then expr else null) xs)`.
+func (a *analyzer) checkFilterNonNullOfMapIf(app *nixparse.AppExpr, predArg, listArg nixparse.Expr) {
+	fLam, ok := nixparse.UnwrapParen(predArg).(*nixparse.LambdaExpr)
+	if !ok || fLam.HasFormals || fLam.Param == "" || fLam.Param == "_" {
+		return
+	}
+	neq, ok := nixparse.UnwrapParen(fLam.Body).(*nixparse.BinaryExpr)
+	if !ok || neq.Op != nixparse.TokNeq {
+		return
+	}
+	if !((isIdentNamed(neq.Left, fLam.Param) && isIdentNamed(neq.Right, "null")) ||
+		(isIdentNamed(neq.Right, fLam.Param) && isIdentNamed(neq.Left, "null"))) {
+		return
+	}
+	_, mapArgs, ok := matchCall(listArg, "map")
+	if !ok || len(mapArgs) != 2 {
+		return
+	}
+	mLam, ok := nixparse.UnwrapParen(mapArgs[0]).(*nixparse.LambdaExpr)
+	if !ok || mLam.HasFormals || mLam.Param == "" || mLam.Param == "_" {
+		return
+	}
+	ie, ok := nixparse.UnwrapParen(mLam.Body).(*nixparse.IfExpr)
+	if !ok {
+		return
+	}
+	var condSrc string
+	var valExpr nixparse.Expr
+	if isIdentNamed(ie.Else, "null") && !isIdentNamed(ie.Then, "null") {
+		condSrc = strings.TrimSpace(a.file.Slice(ie.Cond.GetSpan()))
+		valExpr = ie.Then
+	} else if isIdentNamed(ie.Then, "null") && !isIdentNamed(ie.Else, "null") {
+		condSrc = fmt.Sprintf("!(%s)", strings.TrimSpace(a.file.Slice(ie.Cond.GetSpan())))
+		valExpr = ie.Else
+	} else {
+		return
+	}
+	xsArg := formatAsArg(a.file, mapArgs[1])
+	var repl string
+	var safe bool
+	if isIdentNamed(valExpr, mLam.Param) {
+		// Safe when `cond` is a filter keeping `x` — wait: if `x` itself could be `null` and `cond` is true for `null`,
+		// we must keep `x != null` unless `cond` doesn't allow null. Adding `&& (x != null)`? No, only mark safe when valExpr is provably non-null!
+		repl = a.maybeWrapExpr(fmt.Sprintf("builtins.filter (%s: %s) %s", mLam.Param, condSrc, xsArg))
+		// Check if cond already implies non-null (e.g. `x ? ...`, `x > ...`, `x < ...`, `x != null`)
+		if _, isHa := nixparse.UnwrapParen(ie.Cond).(*nixparse.HasAttrExpr); isHa && isIdentNamed(ie.Else, "null") {
+			safe = true
+		} else if bin, ok := nixparse.UnwrapParen(ie.Cond).(*nixparse.BinaryExpr); ok &&
+			(bin.Op == nixparse.TokGt || bin.Op == nixparse.TokLt || bin.Op == nixparse.TokGeq || bin.Op == nixparse.TokLeq) {
+			safe = true
+		}
+	} else {
+		repl = a.maybeWrapExpr(fmt.Sprintf("builtins.map (%s: %s) (builtins.filter (%s: %s) %s)",
+			mLam.Param, strings.TrimSpace(a.file.Slice(valExpr.GetSpan())), mLam.Param, condSrc, xsArg))
+		safe = isProvablyNonNullExpr(valExpr)
+	}
+	var fix *Fix
+	if safe {
+		fix = &Fix{
+			Title: "Filter before mapping instead of allocating `null` sentinels",
+			Safe:  true,
+			Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+		}
+	}
+	a.emit("PERF075", app.Span,
+		"`filter (x: x != null) (map (x: if cond then expr else null) xs)` allocates an intermediate list containing `null` sentinels.",
+		fmt.Sprintf("Filter first: `%s`.", repl),
+		fix)
+}
+
+// PERF076: Identity/redundant collection transforms.
+func (a *analyzer) checkIdentityMap(app *nixparse.AppExpr, fnArg, listArg nixparse.Expr) {
+	if !isIdentityFnExpr(fnArg) {
+		return
+	}
+	repl := a.maybeWrapExpr(strings.TrimSpace(a.file.Slice(listArg.GetSpan())))
+	a.emit("PERF076", app.Span,
+		"`map (x: x)` / `map lib.id` allocates a redundant copy of the list.",
+		fmt.Sprintf("Remove the identity `map`: `%s`.", repl),
+		&Fix{
+			Title: "Remove redundant identity `map`",
+			Safe:  true,
+			Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+		})
+}
+
+func (a *analyzer) checkIdentityMapAttrs(app *nixparse.AppExpr, fnArg, setArg nixparse.Expr) {
+	// Skip if parent is `attrValues` (PERF030 handles `attrValues (mapAttrs (_: v: v) s)` -> `builtins.attrValues s`).
+	if pApp, ok := a.enclosingNonParenParent().(*nixparse.AppExpr); ok {
+		if _, avArgs, ok := matchCall(pApp, "attrValues"); ok && len(avArgs) == 1 && nixparse.UnwrapParen(avArgs[0]) == app {
+			return
+		}
+	}
+	kParam, vParam, body, ok := extractTwoArgLambda(fnArg)
+	if !ok || kParam == vParam {
+		return
+	}
+	if !isIdentNamed(body, vParam) {
+		return
+	}
+	repl := a.maybeWrapExpr(strings.TrimSpace(a.file.Slice(setArg.GetSpan())))
+	a.emit("PERF076", app.Span,
+		"`mapAttrs (_: v: v) s` allocates a redundant copy of the attrset with identity thunks.",
+		fmt.Sprintf("Remove the identity `mapAttrs`: `%s`.", repl),
+		&Fix{
+			Title: "Remove redundant identity `mapAttrs`",
+			Safe:  true,
+			Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+		})
+}
+
+func (a *analyzer) checkConcatListsSingleton(app *nixparse.AppExpr, arg nixparse.Expr) {
+	lst, ok := nixparse.UnwrapParen(arg).(*nixparse.ListExpr)
+	if !ok || len(lst.Elems) != 1 {
+		return
+	}
+	repl := a.maybeWrapExpr(strings.TrimSpace(a.file.Slice(lst.Elems[0].GetSpan())))
+	a.emit("PERF076", app.Span,
+		"`concatLists [ xs ]` allocates a 1-element wrapper list and copies `xs` unnecessarily.",
+		fmt.Sprintf("Replace with `%s`.", repl),
+		&Fix{
+			Title: "Remove redundant singleton `concatLists`",
+			Safe:  true,
+			Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+		})
+}
+
+func (a *analyzer) checkLengthOfLengthPreserving(app *nixparse.AppExpr, arg nixparse.Expr) {
+	// Verify inner expression is a real AppExpr (not a field select like `b.map`).
+	if _, isApp := nixparse.UnwrapParen(arg).(*nixparse.AppExpr); !isApp {
+		return
+	}
+	var innerList nixparse.Expr
+	var kind string
+	if _, mArgs, ok := matchCall(arg, "map"); ok && len(mArgs) == 2 {
+		kind, innerList = "map", mArgs[1]
+	} else if _, sArgs, ok := matchCall(arg, "sort"); ok && len(sArgs) == 2 {
+		kind, innerList = "sort", sArgs[1]
+	} else if _, rArgs, ok := matchCall(arg, "reverseList"); ok && len(rArgs) == 1 {
+		kind, innerList = "reverseList", rArgs[0]
+	} else {
+		return
+	}
+	repl := a.maybeWrapExpr("builtins.length " + formatAsArg(a.file, innerList))
+	a.emit("PERF076", app.Span,
+		fmt.Sprintf("`length (%s ...)` allocates a transformed copy just to measure its unchanged length.", kind),
+		fmt.Sprintf("Replace with `%s`.", repl),
+		&Fix{
+			Title: fmt.Sprintf("Remove length-preserving `%s` inside `length`", kind),
+			Safe:  true,
+			Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+		})
+}
+
+func (a *analyzer) checkAttrValsOfAttrNames(app *nixparse.AppExpr, namesArg, setArg nixparse.Expr) {
+	_, anArgs, ok := matchCall(namesArg, "attrNames")
+	if !ok || len(anArgs) != 1 {
+		return
+	}
+	p1, ok1 := nixparse.StaticCallPath(anArgs[0])
+	p2, ok2 := nixparse.StaticCallPath(setArg)
+	if !ok1 || !ok2 || p1 != p2 {
+		return
+	}
+	repl := a.maybeWrapExpr("builtins.attrValues " + formatAsArg(a.file, setArg))
+	a.emit("PERF076", app.Span,
+		"`lib.attrVals (attrNames s) s` allocates all keys and performs N binary searches instead of `builtins.attrValues s`.",
+		fmt.Sprintf("Replace with `%s`.", repl),
+		&Fix{
+			Title: "Replace `attrVals (attrNames s) s` with `builtins.attrValues s`",
+			Safe:  true,
+			Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+		})
+}
+
+// PERF077: `builtins.fetchTarball` without `sha256` / `hash`.
+func (a *analyzer) checkUnpinnedFetchTarball(app *nixparse.AppExpr, arg nixparse.Expr) {
+	u := nixparse.UnwrapParen(arg)
+	if _, isStr := u.(*nixparse.StringExpr); isStr {
+		a.emit("PERF077", app.Span,
+			"`builtins.fetchTarball` with a plain URL (no `sha256`) re-downloads on `tarball-ttl` expiry during evaluation.",
+			"Pin a `sha256` in `builtins.fetchTarball { url = ...; sha256 = ...; }` or move to flake inputs.",
+			nil)
+		return
+	}
+	if as, ok := u.(*nixparse.AttrSetExpr); ok && len(as.Bindings) > 0 {
+		hasHash := false
+		for _, b := range as.Bindings {
+			switch nb := b.(type) {
+			case *nixparse.AttrBinding:
+				if len(nb.Path) == 1 && !nb.Path[0].IsDynamic && (nb.Path[0].Static == "sha256" || nb.Path[0].Static == "hash") {
+					hasHash = true
+				}
+			case *nixparse.InheritBinding:
+				for _, seg := range nb.Attrs {
+					if !seg.IsDynamic && (seg.Static == "sha256" || seg.Static == "hash") {
+						hasHash = true
+					}
+				}
+			}
+		}
+		if !hasHash {
+			a.emit("PERF077", app.Span,
+				"`builtins.fetchTarball { ... }` without `sha256` re-downloads on `tarball-ttl` expiry during evaluation.",
+				"Add `sha256 = ...;` or move the dependency to a flake input.",
+				nil)
+		}
+	}
+}

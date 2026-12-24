@@ -1,6 +1,6 @@
 # Static Lint Rules {#rules}
 
-`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) against **71 pathological Nix performance rules** (`PERF001`–`PERF071`), 51 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
+`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) against **77 pathological Nix performance rules** (`PERF001`–`PERF077`), 56 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
 
 | Rule | Slug | Severity | Category | Auto-Fix | Summary |
 | --- | --- | --- | --- | --- | --- |
@@ -75,3 +75,9 @@
 | [PERF069](#perf069) | `redundant-or-fusable-pipe` | warning | evaluation | yes | Redundant 0–1 stage `lib.pipe` or fusable adjacent stages inside `lib.pipe` |
 | [PERF070](#perf070) | `strict-attrs-of-in-module-option` | info | nixpkgs | no | `lib.types.attrsOf` on package sets or nested attrsets strictly evaluates every attribute |
 | [PERF071](#perf071) | `length-unique-duplicate-check` | warning | complexity | no | Checking list uniqueness via `length (lib.unique xs) == length xs` runs in O(n^2) |
+| [PERF072](#perf072) | `flake-import-nixpkgs-system-only` | warning | nixpkgs | yes | `import nixpkgs { inherit system; }` in a flake re-instantiates Nixpkgs instead of `legacyPackages.${system}` |
+| [PERF073](#perf073) | `find-first-null-check` | warning | evaluation | yes | `lib.findFirst pred null xs != null` scans via pure-Nix `foldl'` instead of short-circuiting `builtins.any`/`builtins.elem` |
+| [PERF074](#perf074) | `elem-singleton-or-empty-list` | info | evaluation | yes | `builtins.elem x [ a ]` or `builtins.elem x [ ]` invokes list membership primop for a 0–1 element literal |
+| [PERF075](#perf075) | `filter-nonnull-of-map-if` | warning | memory | yes | `filter (x: x != null) (map (x: if cond then expr else null) xs)` allocates null sentinels before filtering |
+| [PERF076](#perf076) | `identity-collection-transform` | warning | memory | yes | No-op or redundant collection transform (`map (x: x)`, `mapAttrs (_: v: v)`, `concatLists [ xs ]`, `length (map ...)`, `attrVals (attrNames s) s`) |
+| [PERF077](#perf077) | `unpinned-fetch-tarball` | warning | io | no | `builtins.fetchTarball` without a `sha256`/`hash` re-downloads on TTL expiry during evaluation |

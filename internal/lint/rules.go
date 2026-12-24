@@ -484,10 +484,31 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkRedundantUnique(app, args[0])
 	}
 
-	// PERF029 & PERF058: `map (k: s.${k}) (attrNames s)` / `map (x: x.k) (filter (x: x ? k) xs)`
+	// PERF029, PERF058 & PERF076: `map` checks
 	if len(args) == 2 && (fnName == "map" || fnName == "builtins.map" || fnName == "lib.map") {
 		a.checkMapAttrNamesGetAttr(app, args[0], args[1])
 		a.checkMapAttrOfFilterHasAttr(app, args[0], args[1])
+		a.checkIdentityMap(app, args[0], args[1])
+	}
+
+	// PERF076: identity `mapAttrs (_: v: v) s`
+	if len(args) == 2 && isBuiltinOrLib(fnName, "mapAttrs") {
+		a.checkIdentityMapAttrs(app, args[0], args[1])
+	}
+
+	// PERF076: `length (map/sort/reverseList ...)`
+	if len(args) == 1 && isBuiltinOrLib(fnName, "length") {
+		a.checkLengthOfLengthPreserving(app, args[0])
+	}
+
+	// PERF076: `lib.attrVals (attrNames s) s`
+	if len(args) == 2 && (fnName == "attrVals" || fnName == "lib.attrVals" || fnName == "lib.attrsets.attrVals") {
+		a.checkAttrValsOfAttrNames(app, args[0], args[1])
+	}
+
+	// PERF077: `builtins.fetchTarball` without `sha256`
+	if len(args) == 1 && (fnName == "builtins.fetchTarball" || fnName == "fetchTarball") {
+		a.checkUnpinnedFetchTarball(app, args[0])
 	}
 
 	// PERF030: `lib.mapAttrsToList (_: v: body) s` or `attrValues (mapAttrs (_: v: body) s)`
@@ -603,10 +624,11 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkConcatStringsIntersperse(app, args[0])
 	}
 
-	// PERF043 & PERF060: `filter p (filter q xs)` / `filter p (unique xs)`
+	// PERF043, PERF060 & PERF075: `filter` checks
 	if len(args) == 2 && isBuiltinOrLib(fnName, "filter") {
 		a.checkFilterOfFilter(app, args[0], args[1])
 		a.checkFilterOfUnique(app, args[0], args[1])
+		a.checkFilterNonNullOfMapIf(app, args[0], args[1])
 	}
 
 	// PERF044: `listFilesRecursive ./.`
@@ -614,10 +636,12 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkRootListFilesRecursive(app, args[0])
 	}
 
-	// PERF005, PERF009 & PERF037: `elem` checks
+	// PERF005, PERF009, PERF037 & PERF074: `elem` checks
 	if len(args) == 2 && (fnName == "builtins.elem" || fnName == "lib.elem" || fnName == "lib.lists.elem" || fnName == "elem") {
-		a.checkElem(app, args[0], args[1])
-		a.checkElemOfMap(app, args[0], args[1])
+		if !a.checkElemSingletonOrEmpty(app, args[0], args[1]) {
+			a.checkElem(app, args[0], args[1])
+			a.checkElemOfMap(app, args[0], args[1])
+		}
 	}
 
 	// PERF007, PERF041 & PERF059: `head (filter pred xs)` / `head (reverseList xs)` / `head (tail/drop ...)`
@@ -634,8 +658,9 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkHeadOfTailOrDrop(app, args[0])
 	}
 
-	// PERF008: `concatLists (map f xs)` -> `builtins.concatMap f xs` (and `concatLists (mapAttrsToList (_: v: body) s)`)
+	// PERF008 & PERF076: `concatLists` checks
 	if len(args) == 1 && isBuiltinOrLib(fnName, "concatLists") {
+		a.checkConcatListsSingleton(app, args[0])
 		if _, mapArgs, ok := matchCall(args[0], "map"); ok && len(mapArgs) == 2 {
 			repl := fmt.Sprintf("builtins.concatMap %s %s", formatAsArg(a.file, mapArgs[0]), formatAsArg(a.file, mapArgs[1]))
 			repl = a.maybeWrapExpr(repl)
@@ -674,9 +699,10 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkGenListElemAt(app, args[0], args[1])
 	}
 
-	// PERF014: `import nixpkgs { ... }`
+	// PERF014 & PERF072: `import nixpkgs { ... }`
 	if fnName == "import" && len(args) >= 1 {
 		a.checkImportNixpkgs(app, args)
+		a.checkFlakeImportNixpkgsSystemOnly(app, args)
 	}
 
 	// PERF017: Import From Derivation (IFD)
@@ -1209,6 +1235,9 @@ func (a *analyzer) checkBinary(b *nixparse.BinaryExpr) {
 			return
 		}
 		if a.checkLengthUniqueDuplicateCheck(b) {
+			return
+		}
+		if a.checkFindFirstNullCheck(b) {
 			return
 		}
 		a.checkLengthEmptyList(b)
@@ -1945,26 +1974,46 @@ func (a *analyzer) checkLibFlatten(app *nixparse.AppExpr, arg nixparse.Expr) {
 		return
 	}
 
-	// Pattern 4: `lib.flatten [ [a b] [c d] ]`
-	if outerList, ok := nixparse.UnwrapParen(arg).(*nixparse.ListExpr); ok && len(outerList.Elems) >= 2 {
-		allFlatSublists := true
+	// Pattern 4: `lib.flatten [ [a b] [c d] ]` or `lib.flatten [ a (lib.optional c b) ... ]`
+	if outerList, ok := nixparse.UnwrapParen(arg).(*nixparse.ListExpr); ok && len(outerList.Elems) >= 1 {
+		if len(outerList.Elems) >= 2 {
+			allFlatSublists := true
+			for _, el := range outerList.Elems {
+				sub, ok := nixparse.UnwrapParen(el).(*nixparse.ListExpr)
+				if !ok || !isProvablyFlatList(sub) {
+					allFlatSublists = false
+					break
+				}
+			}
+			if allFlatSublists {
+				repl := a.maybeWrapExpr("builtins.concatLists " + formatAsArg(a.file, arg))
+				a.emit("PERF023", app.Span,
+					"`lib.flatten` on a 2-level list literal runs pure-Nix recursion instead of native `builtins.concatLists`.",
+					fmt.Sprintf("Replace with `%s`.", repl),
+					&Fix{
+						Title: "Replace `lib.flatten` with `builtins.concatLists`",
+						Safe:  true,
+						Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+					})
+				return
+			}
+		}
+		hasOptional := false
 		for _, el := range outerList.Elems {
-			sub, ok := nixparse.UnwrapParen(el).(*nixparse.ListExpr)
-			if !ok || !isProvablyFlatList(sub) {
-				allFlatSublists = false
+			if _, oArgs, ok := matchCall(el, "optional"); ok && len(oArgs) == 2 {
+				hasOptional = true
+				break
+			}
+			if _, oArgs, ok := matchCall(el, "optionals"); ok && len(oArgs) == 2 {
+				hasOptional = true
 				break
 			}
 		}
-		if allFlatSublists {
-			repl := a.maybeWrapExpr("builtins.concatLists " + formatAsArg(a.file, arg))
+		if hasOptional {
 			a.emit("PERF023", app.Span,
-				"`lib.flatten` on a 2-level list literal runs pure-Nix recursion instead of native `builtins.concatLists`.",
-				fmt.Sprintf("Replace with `%s`.", repl),
-				&Fix{
-					Title: "Replace `lib.flatten` with `builtins.concatLists`",
-					Safe:  true,
-					Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
-				})
+				"`lib.flatten [ ... (lib.optional/optionals ...) ... ]` recursively walks every element in pure Nix just to splice optional items.",
+				"Use `[ a b ] ++ lib.optional c d` (or `builtins.concatLists`) instead of recursive `lib.flatten`.",
+				nil)
 		}
 	}
 }
