@@ -1,4 +1,4 @@
-# PERF057: `lib.nameValuePair` inside `listToAttrs (map ...)` adds per-element closure overhead {#perf057}
+# PERF057: `lib.nameValuePair` inside `listToAttrs (map ...)` or `lib.mapAttrs'` adds per-element closure overhead {#perf057}
 
 | Field | Value |
 | --- | --- |
@@ -11,7 +11,7 @@
 
 ## Overview
 
-Calling `lib.nameValuePair k v` inside `builtins.listToAttrs (builtins.map (x: ...) xs)` invokes a curried 2-argument pure-Nix helper on every element instead of constructing `{ name = k; value = v; }` directly.
+Calling `lib.nameValuePair k v` inside `builtins.listToAttrs (builtins.map (x: ...) xs)` or `lib.mapAttrs' (k: v: ...)` invokes a curried 2-argument pure-Nix helper on every element instead of constructing `{ name = k; value = v; }` directly.
 
 ## Why this is slow
 

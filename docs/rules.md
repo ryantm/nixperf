@@ -1,6 +1,6 @@
 # Static Lint Rules {#rules}
 
-`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) against **58 pathological Nix performance rules** (`PERF001`–`PERF058`), 41 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
+`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) against **66 pathological Nix performance rules** (`PERF001`–`PERF066`), 48 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
 
 | Rule | Slug | Severity | Category | Auto-Fix | Summary |
 | --- | --- | --- | --- | --- | --- |
@@ -60,5 +60,13 @@
 | [PERF054](#perf054) | `redundant-unique` | warning | complexity | yes | Redundant O(n^2) `lib.unique` on an already-unique list (`attrNames` or nested `unique`) |
 | [PERF055](#perf055) | `cubic-unique-in-fold` | error | complexity | yes | O(n^2) `lib.unique` called inside a fold accumulator causes O(n^3) blowup |
 | [PERF056](#perf056) | `map-attrs-to-list-filter-attrs-unused-key` | warning | memory | yes | `mapAttrsToList` over `filterAttrs` ignores keys and allocates two throwaway attrsets |
-| [PERF057](#perf057) | `list-to-attrs-name-value-pair` | info | evaluation | yes | `lib.nameValuePair` inside `listToAttrs (map ...)` adds per-element closure overhead |
+| [PERF057](#perf057) | `list-to-attrs-name-value-pair` | info | evaluation | yes | `lib.nameValuePair` inside `listToAttrs (map ...)` or `lib.mapAttrs'` adds per-element closure overhead |
 | [PERF058](#perf058) | `map-attr-of-filter-has-attr` | info | evaluation | no | `map (x: x.k) (filter (x: x ? k) xs)` runs two passes instead of native `builtins.catAttrs` |
+| [PERF059](#perf059) | `head-of-tail-or-drop` | warning | memory | yes | `head (tail xs)` / `head (drop n xs)` / `last (reverseList xs)` copies the list just to index one element |
+| [PERF060](#perf060) | `filter-of-unique` | warning | complexity | yes | `filter pred (lib.unique xs)` runs O(n^2) deduplication before shrinking the list |
+| [PERF061](#perf061) | `merge-attrs-list-small-literal` | warning | evaluation | yes | `lib.mergeAttrsList` on a 1–3 element literal list adds pure-Nix divide-and-conquer overhead over `//` |
+| [PERF062](#perf062) | `imap-unused-index` | warning | evaluation | yes | `lib.imap0` / `lib.imap1` ignores the index parameter instead of using `builtins.map` |
+| [PERF063](#perf063) | `any-elem-over-attr-names` | warning | complexity | yes | `any (k: elem k list) (attrNames s)` allocates keys and scans in O(n * m) instead of O(m log n) `hasAttr` |
+| [PERF064](#perf064) | `lib-remove-over-filter` | info | evaluation | yes | `lib.remove val xs` wraps `builtins.filter` in pure Nix |
+| [PERF065](#perf065) | `repeated-static-read-file` | warning | io | no | Same static path read multiple times via `builtins.readFile` in one file |
+| [PERF066](#perf066) | `lib-override-existing` | info | evaluation | yes | `lib.overrideExisting a b` runs pure-Nix `mapAttrs` lookup instead of `a // builtins.intersectAttrs a b` |

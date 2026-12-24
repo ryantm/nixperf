@@ -259,6 +259,20 @@ func (a *analyzer) checkMapAttrsPrimeSameKey(app *nixparse.AppExpr, fnArg, setAr
 	if _, nvpArgs, ok := matchCall(unwrappedBody, "nameValuePair"); ok && len(nvpArgs) == 2 {
 		if isIdentNamed(nvpArgs[0], keyParam) {
 			valExpr = nvpArgs[1]
+		} else if nvpApp, ok := unwrappedBody.(*nixparse.AppExpr); ok {
+			// PERF057: `lib.mapAttrs' (k: v: lib.nameValuePair newKey newVal) s` -> inline `{ name = ...; value = ...; }`
+			repl := fmt.Sprintf("{ name = %s; value = %s; }",
+				strings.TrimSpace(a.file.Slice(nvpArgs[0].GetSpan())),
+				strings.TrimSpace(a.file.Slice(nvpArgs[1].GetSpan())))
+			a.emit("PERF057", nvpApp.Span,
+				"Calling curried pure-Nix `lib.nameValuePair` inside `mapAttrs'` adds per-element thunk overhead.",
+				fmt.Sprintf("Replace with inline attrset literal `%s`.", repl),
+				&Fix{
+					Title: "Replace `lib.nameValuePair` with inline `{ name = ...; value = ...; }` literal",
+					Safe:  true,
+					Edits: []TextEdit{{Start: nvpApp.Span.Start, End: nvpApp.Span.End, Replacement: repl}},
+				})
+			return
 		}
 	} else if as, ok := unwrappedBody.(*nixparse.AttrSetExpr); ok && !as.Rec && !as.Legacy && len(as.Bindings) == 2 {
 		nameMatches := false
@@ -397,6 +411,20 @@ func (a *analyzer) checkAnyAllPatterns(app *nixparse.AppExpr, fnShort string, pr
 			}
 			if target != nil {
 				if fnShort == "any" && b.Op == nixparse.TokEq {
+					// Fuse directly to `builtins.hasAttr target s` when listArg is `attrNames s`!
+					if _, anArgs, ok := matchCall(listArg, "attrNames"); ok && len(anArgs) == 1 {
+						repl := a.maybeWrapExpr(fmt.Sprintf("builtins.hasAttr %s %s",
+							formatAsArg(a.file, target), formatAsArg(a.file, anArgs[0])))
+						a.emit("PERF036", app.Span,
+							"`any (k: k == target) (attrNames s)` allocates all keys and scans linearly instead of O(log n) `builtins.hasAttr`.",
+							fmt.Sprintf("Replace with `%s`.", repl),
+							&Fix{
+								Title: "Replace `any (k: k == target) (attrNames s)` with `builtins.hasAttr`",
+								Safe:  true,
+								Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+							})
+						return
+					}
 					repl := a.maybeWrapExpr(fmt.Sprintf("builtins.elem %s %s",
 						formatAsArg(a.file, target), formatAsArg(a.file, listArg)))
 					a.emit("PERF036", app.Span,
@@ -410,6 +438,19 @@ func (a *analyzer) checkAnyAllPatterns(app *nixparse.AppExpr, fnShort string, pr
 					return
 				}
 				if fnShort == "all" && b.Op == nixparse.TokNeq {
+					if _, anArgs, ok := matchCall(listArg, "attrNames"); ok && len(anArgs) == 1 {
+						repl := fmt.Sprintf("!(builtins.hasAttr %s %s)",
+							formatAsArg(a.file, target), formatAsArg(a.file, anArgs[0]))
+						a.emit("PERF036", app.Span,
+							"`all (k: k != target) (attrNames s)` allocates all keys and scans linearly instead of O(log n) `builtins.hasAttr`.",
+							fmt.Sprintf("Replace with `%s`.", repl),
+							&Fix{
+								Title: "Replace `all (k: k != target) (attrNames s)` with `!(builtins.hasAttr ...)`",
+								Safe:  true,
+								Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+							})
+						return
+					}
 					repl := fmt.Sprintf("!(builtins.elem %s %s)",
 						formatAsArg(a.file, target), formatAsArg(a.file, listArg))
 					a.emit("PERF036", app.Span,
