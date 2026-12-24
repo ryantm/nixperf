@@ -409,9 +409,9 @@ func isTraversalFn(fn nixparse.Expr) bool {
 		return false
 	}
 	switch shortFnName(name) {
-	case "map", "filter", "concatMap", "foldl'", "foldl", "foldr", "fold",
+	case "map", "filter", "concatMap", "foldl'", "foldl", "foldr", "fold", "foldlAttrs",
 		"any", "all", "genList", "mapAttrs", "filterAttrs", "concatMapStrings",
-		"concatMapStringsSep", "genAttrs", "forEach":
+		"concatMapStringsSep", "concatMapAttrsStringSep", "genAttrs", "forEach":
 		return true
 	}
 	return false
@@ -446,14 +446,47 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		return
 	}
 
-	// PERF001, PERF002, PERF003, PERF004, PERF013, PERF026, PERF028: Fold rules
+	// PERF001, PERF002, PERF003, PERF004, PERF013, PERF026, PERF028, PERF053, PERF055: Fold rules
 	if len(args) == 3 && isFoldFn(fnName) {
 		a.checkFold(app, fnName, args[0], args[1], args[2])
 	}
+	// PERF001-PERF004, PERF046, PERF055: foldlAttrs rules
+	if len(args) == 3 && (fnName == "foldlAttrs" || fnName == "lib.foldlAttrs" || fnName == "lib.attrsets.foldlAttrs") {
+		a.checkFoldlAttrs(app, fnName, args[0], args[1], args[2])
+	}
 
-	// PERF029: `map (k: s.${k}) (attrNames s)` -> `builtins.attrValues s`
+	// PERF045: static string-literal path passed to attrByPath/hasAttrByPath/getAttrFromPath/setAttrByPath
+	a.checkStaticAttrPathHelper(app, fnName, args)
+
+	// PERF047: `lib.concatMapAttrsStringSep sep (_: v: body) s`
+	if len(args) == 3 && (fnName == "concatMapAttrsStringSep" || fnName == "lib.concatMapAttrsStringSep" || fnName == "lib.strings.concatMapAttrsStringSep") {
+		a.checkConcatMapAttrsStringSepUnusedKey(app, args[0], args[1], args[2])
+	}
+
+	// PERF048: `concatMap` with singleton list, conditional singleton, or `lib.optional`
+	if len(args) == 2 && isBuiltinOrLib(fnName, "concatMap") {
+		a.checkConcatMapSingletonOrFilter(app, args[0], args[1])
+	}
+
+	// PERF049: identity `concatMapStringsSep` / `concatMapStrings`
+	if isBuiltinOrLib(fnName, "concatMapStringsSep") || isBuiltinOrLib(fnName, "concatMapStrings") {
+		a.checkIdentityConcatMapStrings(app, shortFnName(fnName), args)
+	}
+
+	// PERF052: `lib.reverseList (builtins.sort ...)`
+	if len(args) == 1 && isBuiltinOrLib(fnName, "reverseList") {
+		a.checkReverseListOfSort(app, args[0])
+	}
+
+	// PERF054: redundant `lib.unique (attrNames ...)` / `lib.unique (lib.unique ...)`
+	if len(args) == 1 && isBuiltinOrLib(fnName, "unique") {
+		a.checkRedundantUnique(app, args[0])
+	}
+
+	// PERF029 & PERF058: `map (k: s.${k}) (attrNames s)` / `map (x: x.k) (filter (x: x ? k) xs)`
 	if len(args) == 2 && (fnName == "map" || fnName == "builtins.map" || fnName == "lib.map") {
 		a.checkMapAttrNamesGetAttr(app, args[0], args[1])
+		a.checkMapAttrOfFilterHasAttr(app, args[0], args[1])
 	}
 
 	// PERF030: `lib.mapAttrsToList (_: v: body) s` or `attrValues (mapAttrs (_: v: body) s)`
@@ -570,9 +603,10 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		}
 	}
 
-	// PERF010: `listToAttrs (map (k: { name = k; value = ...; }) (attrNames s))`
+	// PERF010 & PERF057: `listToAttrs (map ...)`
 	if len(args) == 1 && isBuiltinOrLib(fnName, "listToAttrs") {
 		a.checkListToAttrsMap(app, args[0])
+		a.checkListToAttrsNameValuePair(app, args[0])
 	}
 
 	// PERF012: `genList (i: ... elemAt xs i ...) (length xs)`
@@ -744,6 +778,16 @@ func (a *analyzer) checkFold(app *nixparse.AppExpr, fnName string, stepFn, initE
 	}
 	bodyUnwrapped := unwrapLetBody(nixparse.UnwrapParen(body))
 	isDirectBody := bodyUnwrapped == nixparse.UnwrapParen(body)
+
+	// PERF053: `foldl' (acc: k: removeAttrs acc [ k ]) s keys` -> `builtins.removeAttrs s keys`
+	if a.checkFoldRemoveAttrs(app, fnName, accParam, elemParam, bodyUnwrapped, initExpr, listExpr, isDirectBody) {
+		return
+	}
+
+	// PERF055: O(n^3) `unique` inside fold accumulator
+	if a.checkUniqueInFoldBody(app, fnName, accParam, elemParam, bodyUnwrapped, initExpr, listExpr, isDirectBody && !isRight) {
+		return
+	}
 
 	// Check PERF004: `lib.recursiveUpdate acc ...`
 	if callFn, callArgs := nixparse.FlattenApp(bodyUnwrapped); len(callArgs) == 2 {
@@ -1018,13 +1062,19 @@ func (a *analyzer) checkBinary(b *nixparse.BinaryExpr) {
 		a.checkChainedListConcat(b)
 		return
 	}
-	// PERF006, PERF011, PERF027: length(filter p xs) == 0, length(attrNames/attrValues s) == 0, length xs == 0
+	// PERF006, PERF011, PERF027, PERF050, PERF051: emptiness and zero comparisons
 	switch b.Op {
 	case nixparse.TokEq, nixparse.TokNeq, nixparse.TokGt, nixparse.TokLt, nixparse.TokGeq, nixparse.TokLeq:
 		if a.checkFilterEmptiness(b) {
 			return
 		}
 		if a.checkAttrNamesEmptiness(b) {
+			return
+		}
+		if a.checkListSetOpEmptiness(b) {
+			return
+		}
+		if a.checkCountZeroCheck(b) {
 			return
 		}
 		a.checkLengthEmptyList(b)
@@ -1110,17 +1160,54 @@ func (a *analyzer) checkMapAttrNamesGetAttr(app *nixparse.AppExpr, fnArg, listAr
 }
 
 func (a *analyzer) checkMapAttrsToListUnusedKey(app *nixparse.AppExpr, fnArg, setArg nixparse.Expr) {
-	// Skip if parent is `concatLists` (handled in one pass by PERF008).
+	// Skip if parent is `concatLists` (handled in one pass by PERF008) or `lib.flatten` with provably flat list (handled by PERF023).
 	if pApp, ok := a.enclosingNonParenParent().(*nixparse.AppExpr); ok {
 		if _, clArgs, ok := matchCall(pApp, "concatLists"); ok && len(clArgs) == 1 && nixparse.UnwrapParen(clArgs[0]) == app {
 			return
+		}
+		if pFn, flArgs, ok := matchCall(pApp, "flatten"); ok && len(flArgs) == 1 && nixparse.UnwrapParen(flArgs[0]) == app && (pFn == "lib.flatten" || pFn == "lib.lists.flatten") {
+			if kParam, _, body, ok := extractTwoArgLambda(fnArg); ok {
+				if bodyList, ok := nixparse.UnwrapParen(body).(*nixparse.ListExpr); ok && isProvablyFlatListWithStrings(bodyList, kParam) {
+					return
+				}
+			}
 		}
 	}
 	keyParam, valParam, body, ok := extractTwoArgLambda(fnArg)
 	if !ok {
 		return
 	}
+	// Identity key projection: `mapAttrsToList (k: _: k) s` or `attrValues (mapAttrs (k: _: k) s)` -> `builtins.attrNames s`
+	if isIdentNamed(body, keyParam) {
+		repl := a.maybeWrapExpr("builtins.attrNames " + formatAsArg(a.file, setArg))
+		a.emit("PERF030", app.Span,
+			"`mapAttrsToList (k: _: k) s` allocates a throwaway intermediate attrset just to extract attribute names.",
+			fmt.Sprintf("Replace with `%s`.", repl),
+			&Fix{
+				Title: "Replace key-identity `mapAttrsToList` with `builtins.attrNames`",
+				Safe:  true,
+				Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+			})
+		return
+	}
 	if usesIdent(body, keyParam) {
+		return
+	}
+	// PERF056: `mapAttrsToList (_: v: body) (filterAttrs (_: v: pred) s)` -> fused `builtins.map` + `builtins.filter` over `builtins.attrValues`
+	if a.checkMapAttrsToListOfFilterAttrs(app, keyParam, valParam, body, setArg) {
+		return
+	}
+	// Identity value projection: `mapAttrsToList (_: v: v) s` -> `builtins.attrValues s`
+	if isIdentNamed(body, valParam) {
+		repl := a.maybeWrapExpr("builtins.attrValues " + formatAsArg(a.file, setArg))
+		a.emit("PERF030", app.Span,
+			"`mapAttrsToList (_: v: v) s` allocates a throwaway intermediate attrset just to extract attribute values.",
+			fmt.Sprintf("Replace with `%s`.", repl),
+			&Fix{
+				Title: "Replace value-identity `mapAttrsToList` with `builtins.attrValues`",
+				Safe:  true,
+				Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+			})
 		return
 	}
 	repl := a.maybeWrapExpr(fmt.Sprintf("builtins.map (%s: %s) (builtins.attrValues %s)",
@@ -1662,7 +1749,50 @@ func (a *analyzer) checkLibFlatten(app *nixparse.AppExpr, arg nixparse.Expr) {
 		return
 	}
 
-	// Pattern 2: `lib.flatten [ [a b] [c d] ]`
+	// Pattern 2: `lib.flatten (mapAttrsToList f s)` -> `builtins.concatLists` (or `builtins.concatMap` if key unused)
+	if _, matlArgs, ok := matchCall(arg, "mapAttrsToList"); ok && len(matlArgs) == 2 {
+		var fix *Fix
+		suggestion := "If `f` returns 1-level lists, replace `lib.flatten` with native `builtins.concatLists` (avoids pure-Nix recursive traversal)."
+		if kParam, vParam, body, ok := extractTwoArgLambda(matlArgs[0]); ok {
+			if bodyList, ok := nixparse.UnwrapParen(body).(*nixparse.ListExpr); ok && isProvablyFlatListWithStrings(bodyList, kParam) {
+				var repl string
+				if !usesIdent(body, kParam) {
+					repl = a.maybeWrapExpr(fmt.Sprintf("builtins.concatMap (%s: %s) (builtins.attrValues %s)",
+						vParam, a.file.Slice(body.GetSpan()), formatAsArg(a.file, matlArgs[1])))
+				} else {
+					repl = a.maybeWrapExpr("builtins.concatLists " + formatAsArg(a.file, arg))
+				}
+				suggestion = fmt.Sprintf("Replace with native `%s`.", repl)
+				fix = &Fix{
+					Title: "Replace `lib.flatten (mapAttrsToList ...)` with native `builtins.concatLists`/`builtins.concatMap`",
+					Safe:  true,
+					Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+				}
+			}
+		}
+		a.emit("PERF023", app.Span,
+			"`lib.flatten (mapAttrsToList ...)` recursively walks every element in pure Nix instead of using native `builtins.concatLists`.",
+			suggestion, fix)
+		return
+	}
+
+	// Pattern 3: `lib.flatten (attrValues s)` or `lib.flatten (concatMap f xs)`
+	if _, avArgs, ok := matchCall(arg, "attrValues"); ok && len(avArgs) == 1 {
+		a.emit("PERF023", app.Span,
+			"`lib.flatten (attrValues ...)` recursively walks every element in pure Nix instead of single-level `builtins.concatLists`.",
+			fmt.Sprintf("If each attribute value is a 1-level list, replace with `builtins.concatLists %s`.", formatAsArg(a.file, arg)),
+			nil)
+		return
+	}
+	if _, cmArgs, ok := matchCall(arg, "concatMap"); ok && len(cmArgs) == 2 {
+		a.emit("PERF023", app.Span,
+			"`lib.flatten (concatMap ...)` recursively flattens an already-concatenated list in pure Nix.",
+			"If `concatMap` already returns flat elements, remove `lib.flatten` (or use `builtins.concatLists` for one extra level).",
+			nil)
+		return
+	}
+
+	// Pattern 4: `lib.flatten [ [a b] [c d] ]`
 	if outerList, ok := nixparse.UnwrapParen(arg).(*nixparse.ListExpr); ok && len(outerList.Elems) >= 2 {
 		allFlatSublists := true
 		for _, el := range outerList.Elems {
@@ -1687,14 +1817,28 @@ func (a *analyzer) checkLibFlatten(app *nixparse.AppExpr, arg nixparse.Expr) {
 }
 
 func isProvablyFlatList(l *nixparse.ListExpr) bool {
+	return isProvablyFlatListWithStrings(l, "")
+}
+
+func isProvablyFlatListWithStrings(l *nixparse.ListExpr, stringParam string) bool {
 	for _, el := range l.Elems {
-		switch nixparse.UnwrapParen(el).(type) {
+		u := nixparse.UnwrapParen(el)
+		switch x := u.(type) {
 		case *nixparse.IntLit, *nixparse.FloatLit, *nixparse.StringExpr,
 			*nixparse.PathExpr, *nixparse.AttrSetExpr:
 			continue
+		case *nixparse.Ident:
+			if stringParam != "" && x.Name == stringParam {
+				continue
+			}
+			return false
+		case *nixparse.AppExpr:
+			if _, tsArgs, ok := matchCall(x, "toString"); ok && len(tsArgs) == 1 {
+				continue
+			}
+			return false
 		case *nixparse.BinaryExpr:
-			b := nixparse.UnwrapParen(el).(*nixparse.BinaryExpr)
-			if b.Op == nixparse.TokPlus || b.Op == nixparse.TokMinus || b.Op == nixparse.TokStar || b.Op == nixparse.TokSlash {
+			if x.Op == nixparse.TokPlus || x.Op == nixparse.TokMinus || x.Op == nixparse.TokStar || x.Op == nixparse.TokSlash {
 				continue
 			}
 			return false

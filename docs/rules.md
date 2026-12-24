@@ -1,6 +1,6 @@
 # Static Lint Rules {#rules}
 
-`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) against **44 pathological Nix performance rules** (`PERF001`–`PERF044`), 28 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
+`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) against **58 pathological Nix performance rules** (`PERF001`–`PERF058`), 41 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
 
 | Rule | Slug | Severity | Category | Auto-Fix | Summary |
 | --- | --- | --- | --- | --- | --- |
@@ -48,3 +48,17 @@
 | [PERF042](#perf042) | `concat-strings-intersperse` | warning | memory | yes | `concatStrings (intersperse sep xs)` allocates an interleaved list instead of `builtins.concatStringsSep` |
 | [PERF043](#perf043) | `filter-of-filter` | info | memory | yes | Nested `filter p (filter q xs)` allocates an intermediate filtered list |
 | [PERF044](#perf044) | `root-list-files-recursive` | warning | io | no | `lib.filesystem.listFilesRecursive` called on repository or parent root (`./.` or `../.`) |
+| [PERF045](#perf045) | `static-attr-path-helper` | warning | evaluation | yes | `attrByPath`/`hasAttrByPath`/`getAttrFromPath`/`setAttrByPath` with a static literal path |
+| [PERF046](#perf046) | `foldl-attrs-unused-key` | warning | evaluation | yes | `lib.foldlAttrs` ignores the attribute key instead of folding `builtins.attrValues` |
+| [PERF047](#perf047) | `concat-map-attrs-string-sep-unused-key` | warning | memory | yes | `lib.concatMapAttrsStringSep` ignores the attribute key and allocates a throwaway attrset |
+| [PERF048](#perf048) | `concat-map-singleton-or-filter` | warning | evaluation | yes | `concatMap` returning singleton/optional lists instead of `builtins.map` or `builtins.filter` |
+| [PERF049](#perf049) | `identity-concat-map-strings` | warning | evaluation | yes | `concatMapStringsSep`/`concatMapStrings` with identity function instead of `builtins.concatStringsSep` |
+| [PERF050](#perf050) | `intersect-or-subtract-lists-empty-check` | warning | evaluation | yes | Testing `intersectLists`/`subtractLists` emptiness instead of short-circuiting `builtins.any`/`builtins.all` |
+| [PERF051](#perf051) | `count-zero-check` | warning | evaluation | yes | Checking `lib.count pred xs == 0` / `> 0` instead of short-circuiting `builtins.any` |
+| [PERF052](#perf052) | `reverse-list-of-sort` | warning | memory | yes | `lib.reverseList (builtins.sort ...)` allocates an extra reversed copy instead of inverting the comparator |
+| [PERF053](#perf053) | `fold-remove-attrs` | error | complexity | yes | Folding `builtins.removeAttrs` one key at a time instead of a single bulk call |
+| [PERF054](#perf054) | `redundant-unique` | warning | complexity | yes | Redundant O(n^2) `lib.unique` on an already-unique list (`attrNames` or nested `unique`) |
+| [PERF055](#perf055) | `cubic-unique-in-fold` | error | complexity | yes | O(n^2) `lib.unique` called inside a fold accumulator causes O(n^3) blowup |
+| [PERF056](#perf056) | `map-attrs-to-list-filter-attrs-unused-key` | warning | memory | yes | `mapAttrsToList` over `filterAttrs` ignores keys and allocates two throwaway attrsets |
+| [PERF057](#perf057) | `list-to-attrs-name-value-pair` | info | evaluation | yes | `lib.nameValuePair` inside `listToAttrs (map ...)` adds per-element closure overhead |
+| [PERF058](#perf058) | `map-attr-of-filter-has-attr` | info | evaluation | no | `map (x: x.k) (filter (x: x ? k) xs)` runs two passes instead of native `builtins.catAttrs` |

@@ -555,6 +555,12 @@ func (a *analyzer) checkChainedListConcat(b *nixparse.BinaryExpr) {
 
 // PERF039: `subtractLists (attrNames s) xs` / `intersectLists (attrNames s) xs`
 func (a *analyzer) checkListSetOpAttrNames(app *nixparse.AppExpr, fnShort string, firstArg, secondArg nixparse.Expr) {
+	// Skip if parent is `== []` or `!= []` (handled cleanly in one pass by PERF050).
+	if pBin, ok := a.enclosingNonParenParent().(*nixparse.BinaryExpr); ok && (pBin.Op == nixparse.TokEq || pBin.Op == nixparse.TokNeq) {
+		if isEmptyList(pBin.Left) || isEmptyList(pBin.Right) {
+			return
+		}
+	}
 	_, anArgs, ok := matchCall(firstArg, "attrNames")
 	if !ok || len(anArgs) != 1 {
 		return
