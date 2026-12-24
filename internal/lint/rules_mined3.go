@@ -286,7 +286,7 @@ func (a *analyzer) checkBuiltinsPathUnfilteredRoot(app *nixparse.AppExpr, arg ni
 			if len(nb.Path) == 1 && !nb.Path[0].IsDynamic {
 				if nb.Path[0].Static == "path" {
 					if pe, ok := nixparse.UnwrapParen(nb.Value).(*nixparse.PathExpr); ok {
-						if lit, static := pe.StaticPath(); static && isRootSelfPath(lit) {
+						if lit, static := pe.StaticPath(); static && isRootOrParentPath(lit) {
 							hasRoot = true
 						}
 					}

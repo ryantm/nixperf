@@ -47,3 +47,37 @@ func TestOptimizeCorrelatesHotspotsWithStaticFindings(t *testing.T) {
 		t.Errorf("missing expected section in LLM dossier:\n%s", md)
 	}
 }
+
+func TestProfileGuidedHotspotAnalysis(t *testing.T) {
+	expr := `let
+  xs = [ "a" "b" "c" ];
+  a = lib.unique xs;
+  b = lib.recursiveUpdate x y;
+  c = builtins.deepSeq z 1;
+in a`
+	prof := &profile.ProfileResult{
+		Flamegraph: &profile.FlamegraphSummary{
+			UserHotspots: []profile.HotspotEntry{
+				{File: "<expr>", Line: 3, Scope: "expr", InclPct: 45.0, Display: "<expr>:3"},
+				{File: "<expr>", Line: 4, Scope: "expr", InclPct: 12.0, Display: "<expr>:4"},
+				{File: "<expr>", Line: 5, Scope: "expr", InclPct: 5.0, Display: "<expr>:5"},
+			},
+		},
+	}
+	pg := analyzeProfileGuidedHotspots(prof, expr, nil)
+	if len(pg) != 3 {
+		t.Fatalf("expected 3 profile-guided findings, got %d: %+v", len(pg), pg)
+	}
+	wantCodes := map[string]bool{"PG001": true, "PG004": true, "PG005": true}
+	for _, f := range pg {
+		delete(wantCodes, f.Code)
+	}
+	if len(wantCodes) != 0 {
+		t.Errorf("missing expected profile-guided codes: %+v (got %+v)", wantCodes, pg)
+	}
+	rep := &Report{Profile: prof, ProfileGuided: pg}
+	md := FormatLLM(rep)
+	if !strings.Contains(md, "Priority 1b: Profile-Guided Dynamic Hotspots") || !strings.Contains(md, "PG001") {
+		t.Errorf("expected profile-guided section in LLM output:\n%s", md)
+	}
+}

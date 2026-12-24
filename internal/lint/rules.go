@@ -40,6 +40,7 @@ func AnalyzeFile(f *nixparse.File, opts Options) []Diagnostic {
 		parents: make([]nixparse.Expr, 0, 32),
 	}
 	a.visit(f.Root)
+	a.checkFlakeLockDuplicateNixpkgs()
 	return a.diags
 }
 
@@ -318,6 +319,7 @@ func (a *analyzer) visit(e nixparse.Expr) {
 		return
 
 	case *nixparse.SelectExpr:
+		a.checkImpureEvalCacheBusterSelect(n)
 		a.parents = append(a.parents, n)
 		a.visit(n.Target)
 		for _, seg := range n.Path {
@@ -360,17 +362,19 @@ func (a *analyzer) visitBindings(bindings []nixparse.Binding) {
 	for _, b := range bindings {
 		switch nb := b.(type) {
 		case *nixparse.AttrBinding:
-			// Check PERF016: src = ./.;
+			// Check PERF016: src = ./. or ../.
 			if len(nb.Path) == 1 && !nb.Path[0].IsDynamic && nb.Path[0].Static == "src" {
 				if p, ok := nixparse.UnwrapParen(nb.Value).(*nixparse.PathExpr); ok {
-					if lit, static := p.StaticPath(); static && isRootSelfPath(lit) {
+					if lit, static := p.StaticPath(); static && isRootOrParentPath(lit) {
 						a.emit("PERF016", nb.Span,
-							"Unfiltered `src = ./.` copies the entire working tree into the Nix store on evaluation.",
-							"Wrap with `lib.cleanSource ./.`, `lib.fileset.toSource`, or `builtins.path { path = ./.; filter = ...; }`.",
+							fmt.Sprintf("Unfiltered `src = %s` copies the entire working/parent tree into the Nix store on evaluation.", lit),
+							fmt.Sprintf("Wrap with `lib.cleanSource %s`, `lib.fileset.toSource`, or `builtins.path { path = %s; filter = ...; }`.", lit, lit),
 							nil)
 					}
 				}
 			}
+			// Check PERF083: dynamic `imports = ... readDir/listFilesRecursive ...`
+			a.checkModuleDynamicImports(nb)
 			for _, seg := range nb.Path {
 				if seg.IsDynamic {
 					a.visit(seg.Dynamic)
@@ -552,6 +556,46 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkStrictAttrsOf(app, fnName, args[0])
 	}
 
+	// PERF082: `lib.types.either` / `lib.types.oneOf` ordering (complex composite before cheap scalar)
+	if len(args) >= 1 && (shortFnName(fnName) == "either" || shortFnName(fnName) == "oneOf") {
+		a.checkModuleTypesEitherOrOneOf(app, fnName, args)
+	}
+
+	// PERF084: redundant `lib.mkMerge` (singleton or disjoint static attrsets)
+	if len(args) == 1 && (fnName == "mkMerge" || fnName == "lib.mkMerge" || fnName == "lib.modules.mkMerge") {
+		a.checkRedundantMkMerge(app, args[0])
+	}
+
+	// PERF085: `lib.recursiveUpdate` with shallow non-attrset RHS -> `//`
+	if len(args) == 2 && (fnName == "recursiveUpdate" || fnName == "lib.recursiveUpdate" || fnName == "lib.attrsets.recursiveUpdate") {
+		a.checkRecursiveUpdateShallowRHS(app, args[0], args[1])
+	}
+
+	// PERF087: unbounded recursive attrset walk on `pkgs`/`nixpkgs`/`final`/`prev`
+	if len(args) == 2 && (shortFnName(fnName) == "mapAttrsRecursive" || shortFnName(fnName) == "filterAttrsRecursive" || shortFnName(fnName) == "collect") {
+		a.checkUnboundedRecursiveAttrsetWalk(app, fnName, args)
+	}
+
+	// PERF088: expensive pure-Nix parsing/allocation inside `builtins.sort` comparator
+	if len(args) == 2 && isBuiltinOrLib(fnName, "sort") {
+		a.checkExpensiveSortComparator(app, args[0])
+	}
+
+	// PERF089: heavy `runCommand` builder for trivial static file or symlink
+	if len(args) == 3 && (shortFnName(fnName) == "runCommand" || shortFnName(fnName) == "runCommandLocal") {
+		a.checkHeavyBuilderForStaticFile(app, fnName, args)
+	}
+
+	// PERF092: `dockerTools.buildImage` instead of `buildLayeredImage`
+	if len(args) == 1 && shortFnName(fnName) == "buildImage" {
+		a.checkDockerMonolithicBuildImage(app, fnName)
+	}
+
+	// PERF093: `fetchFromGitHub`/`fetchFromGitLab`/`fetchgit`/`fetchGit` with `leaveDotGit` or `fetchSubmodules`
+	if len(args) == 1 {
+		a.checkFetchSubmodulesOrDotGit(app, fnName, args[0])
+	}
+
 	// PERF034: `lib.mapAttrs' (k: v: nameValuePair k expr) s` -> `builtins.mapAttrs`
 	if len(args) == 2 && (fnName == "mapAttrs'" || fnName == "lib.mapAttrs'" || fnName == "lib.attrsets.mapAttrs'") {
 		a.checkMapAttrsPrimeSameKey(app, args[0], args[1])
@@ -562,12 +606,13 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkGenAttrsOfAttrNames(app, args[0], args[1])
 	}
 
-	// PERF036, PERF037 & PERF063: `any`/`all` checks
+	// PERF036, PERF037, PERF063 & PERF086: `any`/`all` checks
 	if len(args) == 2 && (isBuiltinOrLib(fnName, "any") || isBuiltinOrLib(fnName, "all")) {
 		a.checkAnyAllPatterns(app, shortFnName(fnName), args[0], args[1])
 		if shortFnName(fnName) == "any" {
 			a.checkAnyElemOverAttrNames(app, args[0], args[1])
 		}
+		a.checkLoopDirectLargeStaticElem(app, fnName, args[0], args[1])
 	}
 
 	// PERF059: `last (reverseList xs)` / `elemAt (drop n xs) m`
@@ -624,11 +669,12 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkConcatStringsIntersperse(app, args[0])
 	}
 
-	// PERF043, PERF060 & PERF075: `filter` checks
+	// PERF043, PERF060, PERF075 & PERF086: `filter` checks
 	if len(args) == 2 && isBuiltinOrLib(fnName, "filter") {
 		a.checkFilterOfFilter(app, args[0], args[1])
 		a.checkFilterOfUnique(app, args[0], args[1])
 		a.checkFilterNonNullOfMapIf(app, args[0], args[1])
+		a.checkLoopDirectLargeStaticElem(app, fnName, args[0], args[1])
 	}
 
 	// PERF044: `listFilesRecursive ./.`
@@ -636,11 +682,12 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkRootListFilesRecursive(app, args[0])
 	}
 
-	// PERF005, PERF009, PERF037 & PERF074: `elem` checks
+	// PERF005, PERF009, PERF037, PERF074 & PERF086: `elem` checks
 	if len(args) == 2 && (fnName == "builtins.elem" || fnName == "lib.elem" || fnName == "lib.lists.elem" || fnName == "elem") {
 		if !a.checkElemSingletonOrEmpty(app, args[0], args[1]) {
 			a.checkElem(app, args[0], args[1])
 			a.checkElemOfMap(app, args[0], args[1])
+			a.checkElemLargeStaticListInLoop(app, args[1])
 		}
 	}
 
@@ -733,7 +780,7 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkLoopInvariantIO(app, fnName, args)
 	}
 
-	// PERF022: `mkDerivation rec { ... }`
+	// PERF022, PERF090 & PERF091: `mkDerivation` checks
 	if len(args) == 1 && isMkDerivationFn(fnName) {
 		if attr, ok := nixparse.UnwrapParen(args[0]).(*nixparse.AttrSetExpr); ok && attr.Rec && !attr.Legacy {
 			if recSetHasSelfRef(attr) {
@@ -743,6 +790,7 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 					nil)
 			}
 		}
+		a.checkMkDerivationBuildPerf(app, fnName, args[0])
 	}
 
 	// PERF023: `lib.flatten (map ...)` or `lib.flatten [ [...] [...] ]`
@@ -1201,9 +1249,12 @@ func (a *analyzer) checkElem(app *nixparse.AppExpr, needle, haystack nixparse.Ex
 		return
 	}
 
-	// PERF005: `elem` inside loop/filter/map on a non-tiny haystack
+	// PERF005: `elem` inside loop/filter/map on a non-tiny haystack (skip large static string lists handled by PERF086)
 	if a.loopDepth > 0 {
 		if listLit, ok := nixparse.UnwrapParen(haystack).(*nixparse.ListExpr); ok && len(listLit.Elems) <= 6 {
+			return
+		}
+		if _, isLargeStatic := extractLargeStaticStringList(haystack, largeStaticElemThreshold); isLargeStatic {
 			return
 		}
 		a.emit("PERF005", app.Span,
@@ -2191,6 +2242,10 @@ func recSetHasSelfRef(as *nixparse.AttrSetExpr) bool {
 }
 
 func (a *analyzer) checkString(s *nixparse.StringExpr) {
+	// PERF080: `"${./.}/subpath"` or `"${./dir}/file"` copies entire parent directory into /nix/store.
+	if a.checkParentDirPathInterpolation(s) {
+		return
+	}
 	// PERF016: `"${./.}"` copies unfiltered repo root into store!
 	for _, p := range s.Parts {
 		if !p.IsExpr {

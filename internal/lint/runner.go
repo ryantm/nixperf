@@ -34,6 +34,7 @@ type FileResult struct {
 	SkippedFixes int
 	Diff         string
 	Bytes        int
+	graphFacts   fileGraphFacts
 }
 
 // RunResult summarizes a parallel lint run across one or more paths.
@@ -181,6 +182,9 @@ func RunPaths(paths []string, opts RunOptions) (*RunResult, error) {
 		out.Diagnostics = append(out.Diagnostics, fr.Diagnostics...)
 	}
 
+	// Cross-file graph pass (PERF079: repeated cross-file nixpkgs/parameterized local imports).
+	out.Diagnostics = append(out.Diagnostics, analyzeCrossFileGraph(results, opts.Lint)...)
+
 	sort.Slice(out.Diagnostics, func(i, j int) bool {
 		a, b := out.Diagnostics[i], out.Diagnostics[j]
 		if a.File != b.File {
@@ -210,12 +214,15 @@ func processFile(path string, opts RunOptions) FileResult {
 	}
 	parsed := nixparse.ParseBytes(path, src)
 	diags := AnalyzeFile(parsed, opts.Lint)
+	supp := parseSuppressions(parsed)
+	gFacts := collectFileGraphFacts(parsed, supp)
 
 	fr := FileResult{
 		Path:        path,
 		ParseErrors: parsed.Errors,
 		Diagnostics: diags,
 		Bytes:       len(src),
+		graphFacts:  gFacts,
 	}
 
 	if (opts.Fix || opts.FixDryRun || opts.ShowDiff) && len(diags) > 0 {

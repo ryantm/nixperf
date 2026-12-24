@@ -1,6 +1,6 @@
 # Static Lint Rules {#rules}
 
-`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) against **77 pathological Nix performance rules** (`PERF001`–`PERF077`), 56 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
+`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **93 pathological Nix performance rules** (`PERF001`–`PERF093`), 61 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
 
 | Rule | Slug | Severity | Category | Auto-Fix | Summary |
 | --- | --- | --- | --- | --- | --- |
@@ -81,3 +81,19 @@
 | [PERF075](#perf075) | `filter-nonnull-of-map-if` | warning | memory | yes | `filter (x: x != null) (map (x: if cond then expr else null) xs)` allocates null sentinels before filtering |
 | [PERF076](#perf076) | `identity-collection-transform` | warning | memory | yes | No-op or redundant collection transform (`map (x: x)`, `mapAttrs (_: v: v)`, `concatLists [ xs ]`, `length (map ...)`, `attrVals (attrNames s) s`) |
 | [PERF077](#perf077) | `unpinned-fetch-tarball` | warning | io | no | `builtins.fetchTarball` without a `sha256`/`hash` re-downloads on TTL expiry during evaluation |
+| [PERF078](#perf078) | `duplicate-nixpkgs-flake-input` | warning | nixpkgs | no | Flake input locks a duplicate `nixpkgs` instance in `flake.lock` |
+| [PERF079](#perf079) | `repeated-cross-file-import-call` | warning | nixpkgs | no | Repeated cross-file `import nixpkgs` or parameterized `import ./file.nix { ... }` calls |
+| [PERF080](#perf080) | `parent-dir-path-interpolation` | warning | io | yes | `"${./.}/subpath"` or `"${./dir}/file"` copies the entire parent directory into `/nix/store` |
+| [PERF081](#perf081) | `impure-eval-cache-buster` | warning | io | no | Impure builtin (`currentTime`, `currentSystem`, `getEnv`) defeats Nix evaluation caching |
+| [PERF082](#perf082) | `module-types-either-or-oneof` | warning | nixpkgs | yes | `types.either` / `types.oneOf` checks a complex composite type before a cheap scalar type |
+| [PERF083](#perf083) | `module-dynamic-imports` | warning | io | no | Dynamic `imports` using `readDir` / `listFilesRecursive` forces eager traversal of all module files |
+| [PERF084](#perf084) | `module-mkmerge-redundant` | warning | nixpkgs | yes | Redundant `lib.mkMerge` on a singleton or disjoint static attrsets |
+| [PERF085](#perf085) | `recursive-update-shallow-rhs` | warning | evaluation | yes | `lib.recursiveUpdate` with a shallow non-attrset RHS runs pure-Nix recursion instead of `//` |
+| [PERF086](#perf086) | `elem-large-static-list-in-loop` | warning | complexity | yes | `builtins.elem` linearly scans a large static string list (>=12 items) inside a loop |
+| [PERF087](#perf087) | `unbounded-recursive-attrset-walk` | warning | complexity | no | `mapAttrsRecursive`/`filterAttrsRecursive`/`collect` on `pkgs`/`nixpkgs` descends into derivations |
+| [PERF088](#perf088) | `expensive-sort-comparator` | warning | complexity | no | `builtins.sort` comparator invokes pure-Nix parsing/allocation on every comparison |
+| [PERF089](#perf089) | `heavy-builder-for-static-file` | info | build | no | `runCommand` spawns a full `stdenv` builder sandbox for a trivial static file or symlink |
+| [PERF090](#perf090) | `mkderivation-missing-skip-phases` | info | build | no | `mkDerivation` with `dontUnpack`/`src = null` and `installPhase` still runs configure/build phases |
+| [PERF091](#perf091) | `single-core-build-phase` | warning | build | no | Custom `buildPhase` invokes `make` without `-j$NIX_BUILD_CORES` |
+| [PERF092](#perf092) | `docker-monolithic-build-image` | info | build | no | `dockerTools.buildImage` packs everything into one monolithic layer instead of `buildLayeredImage` |
+| [PERF093](#perf093) | `fetch-unnecessary-dotgit-or-submodules` | info | build | no | Git fetcher enables `leaveDotGit = true` or `fetchSubmodules = true` |

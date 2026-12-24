@@ -3,6 +3,7 @@ package lint
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -492,6 +493,26 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF076",
 			expr: `let lib = { id = x: x; reverseList = xs: let l = builtins.length xs; in builtins.genList (n: builtins.elemAt xs (l - n - 1)) l; attrVals = nameList: set: builtins.map (x: set.${x}) nameList; }; xs = [ 3 1 2 ]; s = { a = 1; b = 2; }; in [ (builtins.map (x: x) xs) (builtins.map lib.id xs) (builtins.mapAttrs (_: v: v) s) (builtins.concatLists [ xs ]) (builtins.length (builtins.map (x: x + 1) xs)) (builtins.length (builtins.sort (a: b: a < b) xs)) (builtins.length (lib.reverseList xs)) (lib.attrVals (builtins.attrNames s) s) ]`,
 		},
+		{
+			name: "PERF082_types_either_order",
+			rule: "PERF082",
+			expr: `let lib = { types = { str = { check = builtins.isString; }; attrsOf = t: { check = x: builtins.isAttrs x && builtins.all t.check (builtins.attrValues x); }; either = t1: t2: { check = x: t1.check x || t2.check x; }; }; }; t = lib.types.either (lib.types.attrsOf lib.types.str) lib.types.str; in [ (t.check "hi") (t.check { a = "b"; }) (t.check 42) ]`,
+		},
+		{
+			name: "PERF084_mkMerge_singleton_and_disjoint",
+			rule: "PERF084",
+			expr: `let lib = { mkMerge = xs: builtins.foldl' (a: b: a // b) {} xs; }; in [ (lib.mkMerge [ { x = 1; } ]) (lib.mkMerge [ { a = 1; } { b = 2; } { c = 3; } ]) ]`,
+		},
+		{
+			name: "PERF085_recursiveUpdate_shallow_rhs",
+			rule: "PERF085",
+			expr: `let lib = { recursiveUpdate = lhs: rhs: lhs // builtins.mapAttrs (n: v: if builtins.isAttrs v && lhs ? ${n} && builtins.isAttrs lhs.${n} then lib.recursiveUpdate lhs.${n} v else v) rhs; }; base = { a = { nested = 1; }; keep = 10; }; in [ (lib.recursiveUpdate base { }) (lib.recursiveUpdate base { a = 42; b = "hi"; c = [ 1 2 ]; d = true; e = null; }) ]`,
+		},
+		{
+			name: "PERF086_elem_large_static_list_in_filter_any_all",
+			rule: "PERF086",
+			expr: `let xs = [ "k0" "nope" "k11" 42 null "k5" ]; in [ (builtins.filter (x: builtins.elem x [ "k0" "k1" "k2" "k3" "k4" "k5" "k6" "k7" "k8" "k9" "k10" "k11" ]) xs) (builtins.filter (x: !(builtins.elem x [ "k0" "k1" "k2" "k3" "k4" "k5" "k6" "k7" "k8" "k9" "k10" "k11" ])) xs) (builtins.any (x: builtins.elem x [ "k0" "k1" "k2" "k3" "k4" "k5" "k6" "k7" "k8" "k9" "k10" "k11" ]) xs) (builtins.all (x: builtins.elem x [ "k0" "k1" "k2" "k3" "k4" "k5" "k6" "k7" "k8" "k9" "k10" "k11" ]) [ "k0" "k11" ]) ]`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {
@@ -739,6 +760,241 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 	}
 	if diags := lintString(t, `builtins.fetchTarball { url = "https://example.com/a.tar.gz"; inherit sha256; }`); hasRule(diags, "PERF077") {
 		t.Errorf("unexpected PERF077 on fetchTarball with inherit sha256: %+v", diags)
+	}
+
+	// PERF016 upgrade: parent directory src = ../. and builtins.path { path = ../.; }
+	if diags := lintString(t, `{ src = ../.; }`); !hasRule(diags, "PERF016") {
+		t.Errorf("expected PERF016 on src = ../.")
+	}
+	if diags := lintString(t, `builtins.path { path = ../.; }`); !hasRule(diags, "PERF016") {
+		t.Errorf("expected PERF016 on unfiltered builtins.path ../.")
+	}
+
+	// PERF080: parent-dir path interpolation (safe inside readFile, advisory standalone, no duplicate PERF016)
+	if diags := lintString(t, `builtins.readFile "${./.}/config.toml"`); !hasRule(diags, "PERF080") || hasRule(diags, "PERF016") {
+		t.Errorf("expected only PERF080 without duplicate PERF016, got %+v", diags)
+	} else {
+		fixed, applied, _ := ApplyFixes([]byte(`builtins.readFile "${./.}/config.toml"`), diags, false)
+		if applied == 0 || string(fixed) != `builtins.readFile ./config.toml` {
+			t.Errorf("unexpected PERF080 safe fix: applied=%d fixed=%q", applied, string(fixed))
+		}
+	}
+	if diags := lintString(t, `let p = "${./.}/config.toml"; in p`); !hasRule(diags, "PERF080") || hasRule(diags, "PERF016") {
+		t.Errorf("expected standalone PERF080 without PERF016, got %+v", diags)
+	} else if diags[0].Fix != nil && diags[0].Fix.Safe {
+		t.Errorf("expected standalone PERF080 not to be marked Safe autofix")
+	}
+
+	// PERF081: impure eval-cache busters
+	for _, expr := range []string{`builtins.currentTime`, `builtins.currentSystem`, `builtins.getEnv "HOME"`} {
+		if diags := lintString(t, expr); !hasRule(diags, "PERF081") {
+			t.Errorf("expected PERF081 on %s", expr)
+		}
+	}
+
+	// PERF082: oneOf with complex type before scalar
+	if diags := lintString(t, `lib.types.oneOf [ (lib.types.attrsOf lib.types.str) lib.types.str ]`); !hasRule(diags, "PERF082") {
+		t.Errorf("expected PERF082 on types.oneOf complex before scalar")
+	}
+	if diags := lintString(t, `lib.types.either lib.types.str (lib.types.attrsOf lib.types.str)`); hasRule(diags, "PERF082") {
+		t.Errorf("unexpected PERF082 when scalar is already first: %+v", diags)
+	}
+
+	// PERF083: dynamic module imports
+	if diags := lintString(t, `{ imports = lib.filesystem.listFilesRecursive ./modules; }`); !hasRule(diags, "PERF083") {
+		t.Errorf("expected PERF083 on dynamic imports")
+	}
+	if diags := lintString(t, `{ imports = [ ./a.nix ./b.nix ]; }`); hasRule(diags, "PERF083") {
+		t.Errorf("unexpected PERF083 on static imports: %+v", diags)
+	}
+
+	// PERF084: overlapping keys in mkMerge must NOT trigger
+	if diags := lintString(t, `lib.mkMerge [ { a = 1; } { a = 2; } ]`); hasRule(diags, "PERF084") {
+		t.Errorf("unexpected PERF084 on overlapping keys in mkMerge: %+v", diags)
+	}
+	if diags := lintString(t, `lib.mkMerge [ (lib.mkIf c { a = 1; }) { b = 2; } ]`); hasRule(diags, "PERF084") {
+		t.Errorf("unexpected PERF084 on mkIf inside mkMerge: %+v", diags)
+	}
+
+	// PERF085: nested attrset RHS or multi-segment path must NOT trigger
+	if diags := lintString(t, `lib.recursiveUpdate base { a = { x = 1; }; }`); hasRule(diags, "PERF085") {
+		t.Errorf("unexpected PERF085 on nested attrset RHS: %+v", diags)
+	}
+	if diags := lintString(t, `lib.recursiveUpdate base { a.b = 1; }`); hasRule(diags, "PERF085") {
+		t.Errorf("unexpected PERF085 on multi-segment attr path RHS: %+v", diags)
+	}
+
+	// PERF086: buried in map loop triggers PERF086 without duplicate PERF005; <12 items does not trigger PERF086
+	if diags := lintString(t, `builtins.map (x: if builtins.elem x [ "a" "b" "c" "d" "e" "f" "g" "h" "i" "j" "k" "l" ] then 1 else 0) xs`); !hasRule(diags, "PERF086") || hasRule(diags, "PERF005") {
+		t.Errorf("expected PERF086 without duplicate PERF005, got %+v", diags)
+	}
+	if diags := lintString(t, `builtins.filter (x: builtins.elem x [ "a" "b" "c" "d" ]) xs`); hasRule(diags, "PERF086") {
+		t.Errorf("unexpected PERF086 on 4-element static list: %+v", diags)
+	}
+
+	// PERF087: unbounded recursive attrset walk on pkgs
+	if diags := lintString(t, `lib.mapAttrsRecursive (p: v: v) pkgs`); !hasRule(diags, "PERF087") {
+		t.Errorf("expected PERF087 on mapAttrsRecursive pkgs")
+	}
+	if diags := lintString(t, `lib.mapAttrsRecursive (p: v: v) myConfig`); hasRule(diags, "PERF087") {
+		t.Errorf("unexpected PERF087 on non-pkgs set: %+v", diags)
+	}
+
+	// PERF088: expensive sort comparator (splitString triggers; versionOlder does NOT!)
+	if diags := lintString(t, `builtins.sort (a: b: builtins.elemAt (lib.splitString "-" a) 1 < builtins.elemAt (lib.splitString "-" b) 1) xs`); !hasRule(diags, "PERF088") {
+		t.Errorf("expected PERF088 on sort with splitString in comparator")
+	}
+	if diags := lintString(t, `builtins.sort lib.versionOlder xs`); hasRule(diags, "PERF088") {
+		t.Errorf("unexpected PERF088 on C++ versionOlder: %+v", diags)
+	}
+
+	// PERF089: heavy runCommand for static file/symlink
+	if diags := lintString(t, `pkgs.runCommand "f" {} "echo hi > $out"`); !hasRule(diags, "PERF089") {
+		t.Errorf("expected PERF089 on runCommand echo > $out")
+	}
+	if diags := lintString(t, `pkgs.runCommand "f" {} "gcc main.c -o $out"`); hasRule(diags, "PERF089") {
+		t.Errorf("unexpected PERF089 on real build command: %+v", diags)
+	}
+
+	// PERF090: mkDerivation missing dontConfigure/dontBuild
+	if diags := lintString(t, `stdenv.mkDerivation { pname = "w"; version = "1"; dontUnpack = true; installPhase = "mkdir -p $out"; }`); !hasRule(diags, "PERF090") {
+		t.Errorf("expected PERF090 on wrapper mkDerivation missing dontConfigure/dontBuild")
+	}
+	if diags := lintString(t, `stdenvNoCC.mkDerivation { pname = "w"; version = "1"; dontUnpack = true; dontConfigure = true; dontBuild = true; installPhase = "mkdir -p $out"; }`); hasRule(diags, "PERF090") {
+		t.Errorf("unexpected PERF090 when dontConfigure/dontBuild are set: %+v", diags)
+	}
+	if diags := lintString(t, `stdenvNoCC.mkDerivation { pname = "w"; version = "1"; dontUnpack = true; phases = [ "installPhase" ]; installPhase = "mkdir -p $out"; }`); hasRule(diags, "PERF090") {
+		t.Errorf("unexpected PERF090 when explicit phases list is set: %+v", diags)
+	}
+
+	// PERF091: single-core make in custom buildPhase
+	if diags := lintString(t, `stdenv.mkDerivation { pname = "a"; version = "1"; buildPhase = "make all"; }`); !hasRule(diags, "PERF091") {
+		t.Errorf("expected PERF091 on single-core make in buildPhase")
+	}
+	if diags := lintString(t, `stdenv.mkDerivation { pname = "a"; version = "1"; buildPhase = "make -j$NIX_BUILD_CORES all"; }`); hasRule(diags, "PERF091") {
+		t.Errorf("unexpected PERF091 when -j$NIX_BUILD_CORES is passed: %+v", diags)
+	}
+	if diags := lintString(t, `stdenv.mkDerivation { pname = "a"; version = "1"; enableParallelBuilding = true; buildPhase = "make all"; }`); hasRule(diags, "PERF091") {
+		t.Errorf("unexpected PERF091 when enableParallelBuilding = true: %+v", diags)
+	}
+
+	// PERF092: dockerTools.buildImage
+	if diags := lintString(t, `pkgs.dockerTools.buildImage { name = "app"; }`); !hasRule(diags, "PERF092") {
+		t.Errorf("expected PERF092 on dockerTools.buildImage")
+	}
+	if diags := lintString(t, `pkgs.dockerTools.buildLayeredImage { name = "app"; }`); hasRule(diags, "PERF092") {
+		t.Errorf("unexpected PERF092 on buildLayeredImage: %+v", diags)
+	}
+
+	// PERF093: leaveDotGit / fetchSubmodules
+	if diags := lintString(t, `fetchFromGitHub { owner = "o"; repo = "r"; rev = "v1"; leaveDotGit = true; }`); !hasRule(diags, "PERF093") {
+		t.Errorf("expected PERF093 on leaveDotGit = true")
+	}
+	if diags := lintString(t, `fetchFromGitHub { owner = "o"; repo = "r"; rev = "v1"; fetchSubmodules = true; }`); !hasRule(diags, "PERF093") {
+		t.Errorf("expected PERF093 on fetchSubmodules = true")
+	}
+	if diags := lintString(t, `fetchFromGitHub { owner = "o"; repo = "r"; rev = "v1"; fetchSubmodules = false; }`); hasRule(diags, "PERF093") {
+		t.Errorf("unexpected PERF093 on fetchSubmodules = false: %+v", diags)
+	}
+}
+
+func TestFlakeLockDuplicateNixpkgsAndCrossFileGraph(t *testing.T) {
+	// PERF078: flake.lock with duplicate nixpkgs node triggers advisory warning (Fix MUST be nil!)
+	dir := t.TempDir()
+	flakeNix := `{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    home-manager.url = "github:nix-community/home-manager";
+    clean-tool = {
+      url = "github:example/clean-tool";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
+  outputs = { self, nixpkgs, ... }: {};
+}
+`
+	flakeLock := `{
+  "root": "root",
+  "nodes": {
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "home-manager": "home-manager",
+        "clean-tool": "clean-tool"
+      }
+    },
+    "nixpkgs": {
+      "locked": { "type": "github", "owner": "NixOS", "repo": "nixpkgs", "rev": "1111111111111111111111111111111111111111" }
+    },
+    "nixpkgs_2": {
+      "locked": { "type": "github", "owner": "NixOS", "repo": "nixpkgs", "rev": "2222222222222222222222222222222222222222" }
+    },
+    "home-manager": {
+      "inputs": { "nixpkgs": "nixpkgs_2" },
+      "locked": { "type": "github", "owner": "nix-community", "repo": "home-manager", "rev": "3333333" }
+    },
+    "clean-tool": {
+      "inputs": { "nixpkgs": ["nixpkgs"] },
+      "locked": { "type": "github", "owner": "example", "repo": "clean-tool", "rev": "4444444" }
+    }
+  }
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "flake.nix"), []byte(flakeNix), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "flake.lock"), []byte(flakeLock), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := RunPaths([]string{dir}, RunOptions{})
+	if err != nil {
+		t.Fatalf("RunPaths failed: %v", err)
+	}
+	var perf078 []Diagnostic
+	for _, d := range res.Diagnostics {
+		if d.RuleID == "PERF078" {
+			perf078 = append(perf078, d)
+		}
+	}
+	if len(perf078) != 1 {
+		t.Fatalf("expected exactly 1 PERF078 (home-manager only, not clean-tool), got %d: %+v", len(perf078), perf078)
+	}
+	if perf078[0].Fix != nil {
+		t.Errorf("PERF078 must NOT have an auto-fix because .follows can change behavior")
+	}
+	if !strings.Contains(perf078[0].Message, "home-manager") {
+		t.Errorf("expected PERF078 message to name home-manager, got %q", perf078[0].Message)
+	}
+
+	// PERF079: cross-file repeated `import nixpkgs` and parameterized local imports
+	dir2 := t.TempDir()
+	files := map[string]string{
+		"a.nix":   `let pkgs = import <nixpkgs> {}; h = import ./helper.nix { inherit pkgs; }; in h`,
+		"b.nix":   `let pkgs = import <nixpkgs> {}; h1 = import ./helper.nix { inherit pkgs; }; h2 = import ./helper.nix { inherit pkgs; }; in [ h1 h2 ]`,
+		"helper.nix": `{ pkgs }: pkgs.hello`,
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(dir2, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res2, err := RunPaths([]string{dir2}, RunOptions{})
+	if err != nil {
+		t.Fatalf("RunPaths failed on dir2: %v", err)
+	}
+	nixpkgsHits, helperHits := 0, 0
+	for _, d := range res2.Diagnostics {
+		if d.RuleID == "PERF079" {
+			if strings.Contains(d.Message, "<nixpkgs>") {
+				nixpkgsHits++
+			}
+			if strings.Contains(d.Message, "helper.nix") {
+				helperHits++
+			}
+		}
+	}
+	if nixpkgsHits != 2 || helperHits != 2 {
+		t.Errorf("expected 2 cross-file nixpkgs hits and 2 helper.nix hits, got nixpkgs=%d helper=%d (all: %+v)", nixpkgsHits, helperHits, res2.Diagnostics)
 	}
 }
 

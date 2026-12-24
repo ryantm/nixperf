@@ -31,11 +31,12 @@ type CorrelatedFinding struct {
 
 // Report combines dynamic profiling with static pathological pattern detection.
 type Report struct {
-	Profile          *profile.ProfileResult `json:"profile"`
-	ConfirmedHot     []CorrelatedFinding    `json:"confirmed_hot"`
-	StaticFindings   []lint.Diagnostic      `json:"static_findings"`
-	FilesAnalyzed    []string               `json:"files_analyzed"`
-	BaselineSavedTo  string                 `json:"baseline_saved_to,omitempty"`
+	Profile         *profile.ProfileResult `json:"profile"`
+	ConfirmedHot    []CorrelatedFinding    `json:"confirmed_hot"`
+	ProfileGuided   []ProfileGuidedFinding `json:"profile_guided,omitempty"`
+	StaticFindings  []lint.Diagnostic      `json:"static_findings"`
+	FilesAnalyzed   []string               `json:"files_analyzed"`
+	BaselineSavedTo string                 `json:"baseline_saved_to,omitempty"`
 }
 
 // Run executes profiling, discovers all user-code Nix files touched by the evaluation,
@@ -201,6 +202,9 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		return rep.ConfirmedHot[i].Diagnostic.Severity > rep.ConfirmedHot[j].Diagnostic.Severity
 	})
 
+	// Profile-guided dynamic-only diagnostics for remaining hot lines (>= 2% runtime share).
+	rep.ProfileGuided = analyzeProfileGuidedHotspots(profRes, opts.Profile.Expr, rep.ConfirmedHot)
+
 	return rep, nil
 }
 
@@ -240,6 +244,21 @@ func FormatLLM(rep *Report) string {
 				fmt.Fprintf(&b, "   - **Code**: `%s`\n", d.Snippet)
 			}
 			fmt.Fprintf(&b, "   - **Fix**: %s\n\n", d.Suggestion)
+		}
+	}
+
+	// Priority 1b: Profile-Guided Dynamic-Only Hotspots
+	if len(rep.ProfileGuided) > 0 {
+		fmt.Fprintf(&b, "## Priority 1b: Profile-Guided Dynamic Hotspots (%d)\n\n", len(rep.ProfileGuided))
+		b.WriteString("*These patterns are harmless on tiny inputs (so not flagged statically) but are confirmed hot in this evaluation trace.*\n\n")
+		for i, pg := range rep.ProfileGuided {
+			fmt.Fprintf(&b, "%d. **`%s` (%s)** at `%s:%d` — **%.1f%% runtime share** (`%s`)\n",
+				i+1, pg.Code, pg.Title, pg.File, pg.Line, pg.RuntimePct, pg.HotFrame)
+			fmt.Fprintf(&b, "   - **Issue**: %s\n", pg.Message)
+			if pg.Snippet != "" {
+				fmt.Fprintf(&b, "   - **Code**: `%s`\n", pg.Snippet)
+			}
+			fmt.Fprintf(&b, "   - **Suggestion**: %s\n\n", pg.Suggestion)
 		}
 	}
 

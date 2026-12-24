@@ -1,0 +1,418 @@
+package lint
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/ryantm/nixperf/internal/nixparse"
+)
+
+type flakeLockFile struct {
+	Root  string                   `json:"root"`
+	Nodes map[string]flakeLockNode `json:"nodes"`
+}
+
+type flakeLockNode struct {
+	Inputs map[string]json.RawMessage `json:"inputs"`
+	Locked *struct {
+		Type  string `json:"type"`
+		Owner string `json:"owner"`
+		Repo  string `json:"repo"`
+		Rev   string `json:"rev"`
+		URL   string `json:"url"`
+	} `json:"locked"`
+}
+
+// resolveLockInput resolves a flake.lock input reference (either a node name string or a follows path array).
+func resolveLockInput(lock *flakeLockFile, raw json.RawMessage) string {
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil && s != "" {
+		return s
+	}
+	var path []string
+	if err := json.Unmarshal(raw, &path); err == nil && len(path) > 0 {
+		cur := lock.Root
+		if cur == "" {
+			cur = "root"
+		}
+		for _, seg := range path {
+			node, ok := lock.Nodes[cur]
+			if !ok {
+				return ""
+			}
+			nextRaw, ok := node.Inputs[seg]
+			if !ok {
+				return ""
+			}
+			cur = resolveLockInput(lock, nextRaw)
+			if cur == "" {
+				return ""
+			}
+		}
+		return cur
+	}
+	return ""
+}
+
+func isNixpkgsLockNode(name string, node flakeLockNode) bool {
+	if node.Locked != nil {
+		if strings.EqualFold(node.Locked.Repo, "nixpkgs") {
+			return true
+		}
+		if strings.Contains(strings.ToLower(node.Locked.URL), "nixpkgs") {
+			return true
+		}
+	}
+	return name == "nixpkgs" || strings.HasPrefix(name, "nixpkgs_")
+}
+
+// PERF078: inspect sibling flake.lock alongside flake.nix for duplicate locked nixpkgs instances.
+// Explicitly advisory (NO auto-fix) because adding `.follows = "nixpkgs"` changes package versions
+// and can miss upstream binary caches.
+func (a *analyzer) checkFlakeLockDuplicateNixpkgs() {
+	if filepath.Base(a.file.Path) != "flake.nix" {
+		return
+	}
+	lockPath := filepath.Join(filepath.Dir(a.file.Path), "flake.lock")
+	data, err := os.ReadFile(lockPath)
+	if err != nil {
+		return
+	}
+	var lock flakeLockFile
+	if err := json.Unmarshal(data, &lock); err != nil || len(lock.Nodes) == 0 {
+		return
+	}
+	rootKey := lock.Root
+	if rootKey == "" {
+		rootKey = "root"
+	}
+	rootNode, ok := lock.Nodes[rootKey]
+	if !ok {
+		return
+	}
+
+	rootNixpkgsNode := ""
+	if raw, ok := rootNode.Inputs["nixpkgs"]; ok {
+		rootNixpkgsNode = resolveLockInput(&lock, raw)
+	}
+	if rootNixpkgsNode == "" {
+		return
+	}
+	rootNixpkgsRev := ""
+	if rn, ok := lock.Nodes[rootNixpkgsNode]; ok && rn.Locked != nil {
+		rootNixpkgsRev = rn.Locked.Rev
+	}
+
+	// Collect spans of top-level `inputs.<name>` bindings in flake.nix for accurate diagnostic anchors.
+	inputSpans := findFlakeInputSpans(a.file.Root)
+
+	type dupEntry struct {
+		directInput string
+		subInput    string
+		targetNode  string
+		revShort    string
+	}
+	var dups []dupEntry
+	distinctNodes := make(map[string]bool)
+
+	directNames := make([]string, 0, len(rootNode.Inputs))
+	for k := range rootNode.Inputs {
+		directNames = append(directNames, k)
+	}
+	sort.Strings(directNames)
+
+	for _, direct := range directNames {
+		if direct == "nixpkgs" {
+			continue
+		}
+		dNodeKey := resolveLockInput(&lock, rootNode.Inputs[direct])
+		dNode, ok := lock.Nodes[dNodeKey]
+		if !ok || len(dNode.Inputs) == 0 {
+			continue
+		}
+		subNames := make([]string, 0, len(dNode.Inputs))
+		for sk := range dNode.Inputs {
+			subNames = append(subNames, sk)
+		}
+		sort.Strings(subNames)
+		for _, sub := range subNames {
+			if sub != "nixpkgs" {
+				continue
+			}
+			targetKey := resolveLockInput(&lock, dNode.Inputs[sub])
+			if targetKey == "" || targetKey == rootNixpkgsNode {
+				continue
+			}
+			tNode, ok := lock.Nodes[targetKey]
+			if !ok || !isNixpkgsLockNode(targetKey, tNode) {
+				continue
+			}
+			if rootNixpkgsRev != "" && tNode.Locked != nil && tNode.Locked.Rev == rootNixpkgsRev {
+				continue
+			}
+			revShort := targetKey
+			if tNode.Locked != nil && len(tNode.Locked.Rev) >= 7 {
+				revShort = tNode.Locked.Rev[:7]
+			}
+			distinctNodes[targetKey] = true
+			dups = append(dups, dupEntry{
+				directInput: direct,
+				subInput:    sub,
+				targetNode:  targetKey,
+				revShort:    revShort,
+			})
+		}
+	}
+
+	if len(dups) == 0 {
+		return
+	}
+
+	for _, d := range dups {
+		span := a.file.Root.GetSpan()
+		if sp, ok := inputSpans[d.directInput]; ok {
+			span = sp
+		} else if sp, ok := inputSpans["__inputs__"]; ok {
+			span = sp
+		}
+		a.emit("PERF078", span,
+			fmt.Sprintf("Flake input `%s` locks a separate `nixpkgs` instance (`%s`, %d extra `nixpkgs` node(s) in `flake.lock`), multiplying Nixpkgs evaluation memory and time.",
+				d.directInput, d.revShort, len(distinctNodes)),
+			fmt.Sprintf("Consider adding `inputs.%s.inputs.nixpkgs.follows = \"nixpkgs\";` to share one Nixpkgs evaluation. Caution: `.follows` changes the Nixpkgs version seen by `%s` and may alter behavior or miss upstream binary caches — test builds before keeping.",
+				d.directInput, d.directInput),
+			nil)
+	}
+}
+
+func findFlakeInputSpans(root nixparse.Expr) map[string]nixparse.Span {
+	out := make(map[string]nixparse.Span)
+	as, ok := nixparse.UnwrapParen(root).(*nixparse.AttrSetExpr)
+	if !ok {
+		return out
+	}
+	for _, b := range as.Bindings {
+		ab, ok := b.(*nixparse.AttrBinding)
+		if !ok || len(ab.Path) == 0 || ab.Path[0].IsDynamic || ab.Path[0].Static != "inputs" {
+			continue
+		}
+		if _, exists := out["__inputs__"]; !exists {
+			out["__inputs__"] = ab.Span
+		}
+		if len(ab.Path) >= 2 && !ab.Path[1].IsDynamic {
+			name := ab.Path[1].Static
+			if _, exists := out[name]; !exists {
+				out[name] = ab.Span
+			}
+			continue
+		}
+		if len(ab.Path) == 1 {
+			if inner, ok := nixparse.UnwrapParen(ab.Value).(*nixparse.AttrSetExpr); ok {
+				for _, ib := range inner.Bindings {
+					iab, ok := ib.(*nixparse.AttrBinding)
+					if !ok || len(iab.Path) == 0 || iab.Path[0].IsDynamic {
+						continue
+					}
+					name := iab.Path[0].Static
+					if _, exists := out[name]; !exists {
+						out[name] = iab.Span
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// Cross-file import graph facts collected per parsed file in zero extra passes.
+type importCallFact struct {
+	File      string
+	Span      nixparse.Span
+	Line      int
+	Col       int
+	EndLine   int
+	EndCol    int
+	Snippet   string
+	TargetKey string // "nixpkgs" or canonical local file path
+	IsNixpkgs bool
+	Display   string
+}
+
+type fileGraphFacts struct {
+	Imports []importCallFact
+}
+
+func collectFileGraphFacts(f *nixparse.File, supp *suppressions) fileGraphFacts {
+	var facts fileGraphFacts
+	if f == nil || f.Root == nil {
+		return facts
+	}
+	baseDir := filepath.Dir(f.Path)
+	nixparse.Walk(f.Root, func(node nixparse.Expr) bool {
+		app, ok := node.(*nixparse.AppExpr)
+		if !ok {
+			return true
+		}
+		fn, args := nixparse.FlattenApp(app)
+		fnName, ok := nixparse.StaticCallPath(fn)
+		if !ok || (fnName != "import" && fnName != "builtins.import") || len(args) < 2 {
+			return true
+		}
+		startPos := f.Lines.LineCol(app.Span.Start)
+		if supp != nil && supp.isSuppressed("PERF079", startPos.Line) {
+			return true
+		}
+		endOff := app.Span.End
+		if endOff > app.Span.Start {
+			endOff--
+		}
+		endPos := f.Lines.LineCol(endOff)
+		snippet := strings.TrimSpace(f.LineText(startPos.Line))
+		if len(snippet) > 160 {
+			snippet = snippet[:157] + "..."
+		}
+
+		// Case 1: `import <nixpkgs> { ... }` or `import nixpkgs { ... }` or `import inputs.nixpkgs { ... }`
+		u0 := nixparse.UnwrapParen(args[0])
+		if sp, ok := u0.(*nixparse.SearchPath); ok && (sp.Raw == "<nixpkgs>" || strings.HasPrefix(sp.Raw, "<nixpkgs/")) {
+			facts.Imports = append(facts.Imports, importCallFact{
+				File:      f.Path,
+				Span:      app.Span,
+				Line:      startPos.Line,
+				Col:       startPos.Col,
+				EndLine:   endPos.Line,
+				EndCol:    endPos.Col,
+				Snippet:   snippet,
+				TargetKey: "nixpkgs",
+				IsNixpkgs: true,
+				Display:   sp.Raw,
+			})
+			return true
+		}
+		if p, ok := nixparse.StaticCallPath(u0); ok && (p == "nixpkgs" || p == "inputs.nixpkgs" || strings.HasSuffix(p, ".nixpkgs")) {
+			facts.Imports = append(facts.Imports, importCallFact{
+				File:      f.Path,
+				Span:      app.Span,
+				Line:      startPos.Line,
+				Col:       startPos.Col,
+				EndLine:   endPos.Line,
+				EndCol:    endPos.Col,
+				Snippet:   snippet,
+				TargetKey: "nixpkgs",
+				IsNixpkgs: true,
+				Display:   p,
+			})
+			return true
+		}
+		// Case 2: Parameterized local file import `import ./lib.nix { ... }`
+		if pe, ok := u0.(*nixparse.PathExpr); ok {
+			if lit, static := pe.StaticPath(); static && strings.HasSuffix(lit, ".nix") {
+				resolved := filepath.Clean(filepath.Join(baseDir, lit))
+				if abs, err := filepath.Abs(resolved); err == nil {
+					resolved = abs
+				}
+				facts.Imports = append(facts.Imports, importCallFact{
+					File:      f.Path,
+					Span:      app.Span,
+					Line:      startPos.Line,
+					Col:       startPos.Col,
+					EndLine:   endPos.Line,
+					EndCol:    endPos.Col,
+					Snippet:   snippet,
+					TargetKey: resolved,
+					IsNixpkgs: false,
+					Display:   lit,
+				})
+			}
+		}
+		return true
+	})
+	return facts
+}
+
+// analyzeCrossFileGraph emits PERF079 diagnostics from cross-file import facts.
+func analyzeCrossFileGraph(results []FileResult, opts Options) []Diagnostic {
+	meta, ok := LookupRule("PERF079")
+	if !ok || !opts.ruleEnabled(meta.ID, meta.Severity) {
+		return nil
+	}
+
+	byTarget := make(map[string][]importCallFact)
+	for _, fr := range results {
+		for _, imp := range fr.graphFacts.Imports {
+			byTarget[imp.TargetKey] = append(byTarget[imp.TargetKey], imp)
+		}
+	}
+
+	var diags []Diagnostic
+	for target, calls := range byTarget {
+		distinctFiles := make(map[string]bool)
+		for _, c := range calls {
+			distinctFiles[c.File] = true
+		}
+		if target == "nixpkgs" {
+			// Emit when >= 2 distinct files each instantiate nixpkgs directly.
+			if len(distinctFiles) < 2 {
+				continue
+			}
+			// Report once per distinct file (first call in each file) to avoid spam.
+			reported := make(map[string]bool)
+			for _, c := range calls {
+				if reported[c.File] {
+					continue
+				}
+				reported[c.File] = true
+				diags = append(diags, Diagnostic{
+					File:       c.File,
+					RuleID:     meta.ID,
+					RuleName:   meta.Name,
+					Category:   meta.Category,
+					Severity:   meta.Severity,
+					Line:       c.Line,
+					Col:        c.Col,
+					EndLine:    c.EndLine,
+					EndCol:     c.EndCol,
+					Span:       c.Span,
+					Message:    fmt.Sprintf("`import %s` is instantiated across %d distinct files in this repository; each instantiation evaluates a separate Nixpkgs fixpoint.", c.Display, len(distinctFiles)),
+					Impact:     meta.Impact,
+					Suggestion: "Instantiate `pkgs` once at the top-level entry point (or use `nixpkgs.legacyPackages.${system}`) and pass `pkgs` down via arguments or `_module.args`.",
+					DocsURL:    meta.DocsURL,
+					Snippet:    c.Snippet,
+				})
+			}
+		} else {
+			// Parameterized local import `import ./foo.nix { ... }` called >= 3 times across >= 2 files.
+			if len(calls) < 3 || len(distinctFiles) < 2 {
+				continue
+			}
+			reported := make(map[string]bool)
+			for _, c := range calls {
+				if reported[c.File] {
+					continue
+				}
+				reported[c.File] = true
+				diags = append(diags, Diagnostic{
+					File:       c.File,
+					RuleID:     meta.ID,
+					RuleName:   meta.Name,
+					Category:   meta.Category,
+					Severity:   meta.Severity,
+					Line:       c.Line,
+					Col:        c.Col,
+					EndLine:    c.EndLine,
+					EndCol:     c.EndCol,
+					Span:       c.Span,
+					Message:    fmt.Sprintf("Parameterized `import %s { ... }` is called %d times across %d files; Nix memoizes `import` only, not re-applying the returned function.", filepath.Base(target), len(calls), len(distinctFiles)),
+					Impact:     meta.Impact,
+					Suggestion: "Evaluate the parameterized helper once at the top level and pass the result down via `specialArgs`, `_module.args`, or function arguments.",
+					DocsURL:    meta.DocsURL,
+					Snippet:    c.Snippet,
+				})
+			}
+		}
+	}
+	return diags
+}
