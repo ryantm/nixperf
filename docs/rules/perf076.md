@@ -21,6 +21,7 @@ Applying redundant or identity collection transformations allocates unnecessary 
 - `builtins.attrNames (builtins.mapAttrs f s)` → `builtins.attrNames s`
 - `builtins.hasAttr k (builtins.mapAttrs f s)` / `(builtins.mapAttrs f s) ? k` → `builtins.hasAttr k s` / `s ? k`
 - `builtins.toString "literal"` (or interpolated string) → `"literal"`
+- `builtins.replaceStrings [ ] [ ] s` / `builtins.replaceStrings [ "a" ] [ "a" ] s` → `s`
 - `lib.attrVals (builtins.attrNames s) s` → `builtins.attrValues s`
 
 ## Why this is slow

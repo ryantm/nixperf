@@ -11,7 +11,7 @@
 
 ## Overview
 
-Assigning `src = ./.;` or interpolating `"${./.}"` copies the entire directory tree (including `.git`, `target`, `result`, `node_modules`) into the Nix store.
+Assigning `src = ./.;`, calling `builtins.path { path = ./.; ... }` without a `filter`, or interpolating `"${./.}"` copies the entire directory tree (including `.git`, `target`, `result`, `node_modules`) into the Nix store.
 
 ## Why this is slow
 

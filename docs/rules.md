@@ -1,6 +1,6 @@
 # Static Lint Rules {#rules}
 
-`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **133 pathological Nix performance rules** (`PERF001`–`PERF133`), 87 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
+`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **140 pathological Nix performance rules** (`PERF001`–`PERF140`), 94 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
 
 | Rule | Slug | Severity | Category | Auto-Fix | Summary |
 | --- | --- | --- | --- | --- | --- |
@@ -137,3 +137,10 @@
 | [PERF131](#perf131) | `lib-is-derivation-in-loop` | info | evaluation | yes | `lib.isDerivation` inside a traversal loop adds per-element function call overhead |
 | [PERF132](#perf132) | `lib-drop-one-over-tail` | info | memory | no | `lib.drop 1 xs` runs pure-Nix `genList` + `elemAt` instead of C++ `builtins.tail` |
 | [PERF133](#perf133) | `map-attrs-of-gen-attrs` | warning | memory | yes | `mapAttrs` / `mapAttrs'` over `lib.genAttrs` allocates and sorts an intermediate attrset twice |
+| [PERF134](#perf134) | `any-eq-or-all-neq-over-elem` | warning | evaluation | yes | `any (x: x == val) xs` / `all (x: x != val) xs` dispatches a Nix closure per element instead of C++ `builtins.elem` |
+| [PERF135](#perf135) | `elem-of-map-over-any` | warning | memory | yes | `elem val (map f xs)` allocates the entire mapped list before scanning instead of short-circuiting `builtins.any` |
+| [PERF136](#perf136) | `nested-filter-over-and` | warning | memory | yes | Nested `filter (x: p) (filter (x: q) xs)` allocates an intermediate list instead of fusing with `&&` |
+| [PERF137](#perf137) | `nested-remove-attrs` | warning | memory | yes | Nested `builtins.removeAttrs (builtins.removeAttrs s a) b` copies the attrset multiple times |
+| [PERF138](#perf138) | `concat-lines-of-map-string` | info | memory | yes | `lib.concatLines (map (x: "...") xs)` runs two `map` passes instead of single-pass `builtins.concatStringsSep ""` |
+| [PERF139](#perf139) | `static-list-to-attrs-literal` | warning | memory | yes | `builtins.listToAttrs` on a static list of `{ name; value; }` literals instead of an attrset literal |
+| [PERF140](#perf140) | `partition-single-side-over-filter` | warning | memory | yes | `(lib.partition p xs).right` / `.wrong` builds two lists and discards half instead of `builtins.filter` |

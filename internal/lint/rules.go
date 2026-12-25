@@ -325,6 +325,7 @@ func (a *analyzer) visit(e nixparse.Expr) {
 	case *nixparse.SelectExpr:
 		a.checkImpureEvalCacheBusterSelect(n)
 		a.checkInlineAttrSetDispatch(n)
+		a.checkPartitionSingleSide(n)
 		a.parents = append(a.parents, n)
 		a.visit(n.Target)
 		for _, seg := range n.Path {
@@ -615,9 +616,10 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 			a.checkMapAttrsToListUnusedValue(app, args[0], args[1])
 		}
 	}
-	// PERF129: `builtins.listToAttrs (lib.mapAttrsToList ...)`
+	// PERF129 & PERF139: `builtins.listToAttrs` checks
 	if len(args) == 1 && isBuiltinOrLib(fnName, "listToAttrs") {
 		a.checkListToAttrsOfMapAttrsToList(app, args[0])
+		a.checkStaticListToAttrsLiteral(app, args[0])
 	}
 	if len(args) == 1 && isBuiltinOrLib(fnName, "attrValues") {
 		if _, maArgs, ok := matchCall(args[0], "mapAttrs"); ok && len(maArgs) == 2 {
@@ -788,9 +790,25 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkGenAttrsOfAttrNames(app, args[0], args[1])
 	}
 
-	// PERF036, PERF037, PERF063, PERF086, PERF094 & PERF102: `any`/`all` checks
+	// PERF136: nested `filter` fusion; PERF137: nested `removeAttrs`; PERF138: `concatLines (map ...)`
+	if len(args) == 2 && isBuiltinOrLib(fnName, "filter") {
+		a.checkNestedFilter(app, args[0], args[1])
+	}
+	if len(args) == 2 && isBuiltinOrLib(fnName, "removeAttrs") {
+		a.checkNestedRemoveAttrs(app, args[0], args[1])
+	}
+	if len(args) == 1 && (fnName == "lib.concatLines" || fnName == "lib.strings.concatLines" || fnName == "strings.concatLines" || (fnName == "concatLines" && a.withDepth > 0)) {
+		a.checkConcatLinesOfMapString(app, args[0])
+	}
+	// PERF016 upgrade: unfiltered `builtins.path { path = ./.; }` without `filter`
+	if len(args) == 1 && fnName == "builtins.path" {
+		a.checkUnfilteredBuiltinsPath(app, args[0])
+	}
+
+	// PERF036, PERF037, PERF063, PERF086, PERF094, PERF102 & PERF134: `any`/`all` checks
 	if len(args) == 2 && (isBuiltinOrLib(fnName, "any") || isBuiltinOrLib(fnName, "all")) {
 		a.checkAnyAllPatterns(app, shortFnName(fnName), args[0], args[1])
+		a.checkAnyEqOrAllNeqOverElem(app, shortFnName(fnName), args[0], args[1])
 		if shortFnName(fnName) == "any" {
 			a.checkAnyElemOverAttrNames(app, args[0], args[1])
 		}
@@ -998,15 +1016,22 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkLibFlatten(app, args[0])
 	}
 
-	// PERF024: chained `builtins.replaceStrings`
+	// PERF024 & PERF076: `builtins.replaceStrings` checks
 	if len(args) == 3 && isBuiltinOrLib(fnName, "replaceStrings") {
-		if innerFn, innerArgs, ok := matchCall(args[2], "replaceStrings"); ok && len(innerArgs) == 3 {
-			_ = innerFn
-			a.emit("PERF024", app.Span,
-				"Nested `replaceStrings` allocates and scans an intermediate string per layer.",
-				"If replacement patterns do not feed into each other, merge both pairs into one `builtins.replaceStrings` call.",
-				nil)
+		if !a.checkNoopReplaceStrings(app, args[0], args[1], args[2]) {
+			if innerFn, innerArgs, ok := matchCall(args[2], "replaceStrings"); ok && len(innerArgs) == 3 {
+				_ = innerFn
+				a.emit("PERF024", app.Span,
+					"Nested `replaceStrings` allocates and scans an intermediate string per layer.",
+					"If replacement patterns do not feed into each other, merge both pairs into one `builtins.replaceStrings` call.",
+					nil)
+			}
 		}
+	}
+
+	// PERF135: `builtins.elem val (builtins.map f xs)` -> `builtins.any`
+	if len(args) == 2 && isBuiltinOrLib(fnName, "elem") {
+		a.checkElemOfMapOverAny(app, args[0], args[1])
 	}
 }
 

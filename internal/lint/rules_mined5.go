@@ -517,6 +517,42 @@ func (a *analyzer) checkToStringOnStringLiteral(app *nixparse.AppExpr, arg nixpa
 		})
 }
 
+func (a *analyzer) checkNoopReplaceStrings(app *nixparse.AppExpr, fromArg, toArg, strArg nixparse.Expr) bool {
+	l1, ok1 := nixparse.UnwrapParen(fromArg).(*nixparse.ListExpr)
+	l2, ok2 := nixparse.UnwrapParen(toArg).(*nixparse.ListExpr)
+	if !ok1 || !ok2 || len(l1.Elems) != len(l2.Elems) {
+		return false
+	}
+	noop := false
+	if len(l1.Elems) == 0 {
+		noop = true
+	} else {
+		allSame := true
+		for i := range l1.Elems {
+			s1, okA := staticStringOf(l1.Elems[i])
+			s2, okB := staticStringOf(l2.Elems[i])
+			if !okA || !okB || s1 != s2 {
+				allSame = false
+				break
+			}
+		}
+		noop = allSame
+	}
+	if !noop {
+		return false
+	}
+	repl := a.maybeWrapExpr(strings.TrimSpace(a.file.Slice(strArg.GetSpan())))
+	a.emit("PERF076", app.Span,
+		"`builtins.replaceStrings` with empty or identical from/to lists is a no-op.",
+		fmt.Sprintf("Replace with `%s`.", repl),
+		&Fix{
+			Title: "Remove no-op `builtins.replaceStrings`",
+			Safe:  true,
+			Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+		})
+	return true
+}
+
 // PERF077: `builtins.fetchTarball` without `sha256` / `hash`.
 func (a *analyzer) checkUnpinnedFetchTarball(app *nixparse.AppExpr, arg nixparse.Expr) {
 	u := nixparse.UnwrapParen(arg)

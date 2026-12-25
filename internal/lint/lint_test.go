@@ -683,6 +683,46 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF133",
 			expr: `let lib = { genAttrs = names: f: builtins.listToAttrs (builtins.map (n: { name = n; value = f n; }) names); mapAttrs' = f: s: builtins.listToAttrs (builtins.map (k: f k s.${k}) (builtins.attrNames s)); nameValuePair = name: value: { inherit name value; }; }; hosts = [ "alpha" "beta" ]; mkHost = h: "host-${h}"; in [ (builtins.mapAttrs (k: v: "${k}:${v}") (lib.genAttrs hosts mkHost)) (lib.mapAttrs' (n: lib.nameValuePair "nixos-${n}") (lib.genAttrs hosts mkHost)) ]`,
 		},
+		{
+			name: "PERF076_noop_replaceStrings",
+			rule: "PERF076",
+			expr: `[ (builtins.replaceStrings [ ] [ ] "abc") (builtins.replaceStrings [ "x" ] [ "x" ] "xyz") ]`,
+		},
+		{
+			name: "PERF134_any_eq_and_all_neq_over_elem",
+			rule: "PERF134",
+			expr: `let xs = [ "a" "b" "c" ]; in [ (builtins.any (x: x == "b") xs) (builtins.any (x: "z" == x) xs) (builtins.all (x: x != "z") xs) (builtins.all (x: "b" != x) xs) ]`,
+		},
+		{
+			name: "PERF135_elem_of_map_over_any",
+			rule: "PERF135",
+			expr: `let xs = [ { name = "a"; } { name = "b"; } ]; in [ (builtins.elem "b" (builtins.map (x: x.name) xs)) (builtins.elem "z" (builtins.map (x: x.name) xs)) (builtins.elem "2" (builtins.map builtins.toString [ 1 2 3 ])) ]`,
+		},
+		{
+			name: "PERF136_nested_filter_over_and",
+			rule: "PERF136",
+			expr: `let xs = [ 1 2 3 4 5 6 ]; in [ (builtins.filter (x: x < 5) (builtins.filter (x: x > 1) xs)) (builtins.filter (x: x != 3) (builtins.filter (x: x < 6) (builtins.filter (x: x > 1) xs))) ]`,
+		},
+		{
+			name: "PERF137_nested_removeAttrs",
+			rule: "PERF137",
+			expr: `let s = { a = 1; b = 2; c = 3; d = 4; }; dyn = [ "c" ]; in [ (builtins.removeAttrs (builtins.removeAttrs s [ "a" ]) [ "b" ]) (builtins.removeAttrs (builtins.removeAttrs s [ "a" ]) dyn) ]`,
+		},
+		{
+			name: "PERF138_concatLines_of_map_string",
+			rule: "PERF138",
+			expr: `let lib = { concatLines = xs: builtins.concatStringsSep "" (builtins.map (s: "${s}\n") xs); }; hosts = [ "a" "b" ]; in [ (lib.concatLines (builtins.map (h: "kdc = ${h}:88") hosts)) (lib.concatLines (builtins.map (h: "kdc = ${h}:88") [ ])) ]`,
+		},
+		{
+			name: "PERF139_static_listToAttrs_literal",
+			rule: "PERF139",
+			expr: `let lib = { nameValuePair = name: value: { inherit name value; }; }; in [ (builtins.listToAttrs [ { name = "a"; value = 1; } { name = "or"; value = 2; } { name = "x.y"; value = 3; } ]) (builtins.listToAttrs [ (lib.nameValuePair "k1" 10) (lib.nameValuePair "k2" 20) ]) ]`,
+		},
+		{
+			name: "PERF140_partition_single_side_over_filter",
+			rule: "PERF140",
+			expr: `let lib = { partition = p: xs: { right = builtins.filter p xs; wrong = builtins.filter (x: !(p x)) xs; }; }; isPos = x: x > 0; xs = [ (-1) 0 1 2 ]; in [ (lib.partition (x: x > 0) xs).right (lib.partition (x: x > 0) xs).wrong (lib.partition isPos xs).wrong ]`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {
@@ -1314,6 +1354,29 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 	// PERF076 upgrade: multi-segment `? a.b` on mapAttrs must NOT trigger
 	if diags := lintString(t, `(builtins.mapAttrs (_: v: { sub = v; }) s) ? a.sub`); hasRule(diags, "PERF076") {
 		t.Errorf("unexpected PERF076 on multi-segment ? a.sub over mapAttrs: %+v", diags)
+	}
+
+	// PERF016 upgrade: unfiltered builtins.path { path = ./.; } vs with filter
+	if diags := lintString(t, `builtins.path { path = ./.; name = "src"; }`); !hasRule(diags, "PERF016") {
+		t.Errorf("expected PERF016 on unfiltered builtins.path { path = ./.; }")
+	}
+	if diags := lintString(t, `builtins.path { path = ./.; filter = p: t: true; }`); hasRule(diags, "PERF016") {
+		t.Errorf("unexpected PERF016 when filter is set: %+v", diags)
+	}
+
+	// PERF134: lambda comparing x to f(x) must NOT trigger
+	if diags := lintString(t, `builtins.any (x: x == x.y) xs`); hasRule(diags, "PERF134") {
+		t.Errorf("unexpected PERF134 when RHS references param x: %+v", diags)
+	}
+
+	// PERF136: function idents filter p (filter q xs) must NOT trigger (adds wrapper overhead)
+	if diags := lintString(t, `builtins.filter isEven (builtins.filter isPos xs)`); hasRule(diags, "PERF136") {
+		t.Errorf("unexpected PERF136 on function ident filters: %+v", diags)
+	}
+
+	// PERF139: duplicate keys in static listToAttrs must NOT trigger
+	if diags := lintString(t, `builtins.listToAttrs [ { name = "a"; value = 1; } { name = "a"; value = 2; } ]`); hasRule(diags, "PERF139") {
+		t.Errorf("unexpected PERF139 on duplicate keys in listToAttrs: %+v", diags)
 	}
 }
 
