@@ -1,6 +1,6 @@
 # Runtime Anomalies {#anomalies}
 
-`nixperf profile` and `nixperf optimize` automatically analyze OS `getrusage` metrics, Nix evaluator counters (`NIX_SHOW_STATS`, `NIX_COUNT_CALLS`), flamegraph samples, and IFD events to surface **25 runtime performance anomalies** (`RT001`–`RT025`).
+`nixperf profile` and `nixperf optimize` automatically analyze OS `getrusage` metrics, Nix evaluator counters (`NIX_SHOW_STATS`, `NIX_COUNT_CALLS`), flamegraph samples, and IFD events to surface **28 runtime performance anomalies** (`RT001`–`RT028`).
 
 | Code | Anomaly | Related Static Rules |
 | --- | --- | --- |
@@ -29,3 +29,6 @@
 | [RT023](#rt023) | High string-serialization / joining primop volume (`toJSON`/`concatStringsSep`/`toString`) | [PERF076](#perf076), [PERF099](#perf099), [PERF209](#perf209) |
 | [RT024](#rt024) | High store-copying or cryptographic hashing volume during evaluation | [PERF016](#perf016), [PERF122](#perf122), [PERF123](#perf123) |
 | [RT025](#rt025) | Uncached `scopedImport` or impure `getFlake`/`exec` primop executed at eval time | [PERF108](#perf108), [PERF210](#perf210) |
+| [RT026](#rt026) | Heavy NixOS module-system option merging / `mkIf` push-down amplification | [PERF070](#perf070), [PERF084](#perf084), [PERF116](#perf116) |
+| [RT027](#rt027) | High indexed or head/tail list-traversal primop volume (`elemAt`/`head`/`tail`) | [PERF013](#perf013), [PERF040](#perf040), [PERF062](#perf062) |
+| [RT028](#rt028) | High `removeAttrs`/`functionArgs`/`intersectAttrs` introspection & pruning volume | [PERF137](#perf137), [PERF166](#perf166) |

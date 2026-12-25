@@ -134,4 +134,28 @@ in [ a b ]`
 			t.Errorf("expected %s in profile-guided findings, got %+v", want, pg3)
 		}
 	}
+
+	// Test PG013-PG014 detectors
+	expr4 := `let
+  a = lib.mkIf cfg.enable { x = 1; };
+  b = builtins.removeAttrs s [ "unused" ];
+in [ a b ]`
+	prof4 := &profile.ProfileResult{
+		Flamegraph: &profile.FlamegraphSummary{
+			UserHotspots: []profile.HotspotEntry{
+				{File: "<expr>", Line: 2, Scope: "expr", InclPct: 16.0, Display: "<expr>:2"},
+				{File: "<expr>", Line: 3, Scope: "expr", InclPct: 12.0, Display: "<expr>:3"},
+			},
+		},
+	}
+	pg4 := analyzeProfileGuidedHotspots(prof4, expr4, nil)
+	got4 := make(map[string]bool)
+	for _, f := range pg4 {
+		got4[f.Code] = true
+	}
+	for _, want := range []string{"PG013", "PG014"} {
+		if !got4[want] {
+			t.Errorf("expected %s in profile-guided findings, got %+v", want, pg4)
+		}
+	}
 }

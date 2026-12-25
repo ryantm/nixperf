@@ -212,6 +212,16 @@ func analyzeProfileGuidedHotspots(profRes *profile.ProfileResult, inlineExpr str
 					title = "Hot pure-Nix config generator serialization"
 					msg = fmt.Sprintf("Confirmed hot `%s` at %.1f%% runtime share serializes structured data in pure Nix.", fnPath, site.pct)
 					sugg = "Use `builtins.toJSON` where JSON/YAML is accepted, hoist constant rendered configs, or offload large serialization to a build-time `pkgs.formats.*` generator."
+				case "mkIf", "mkDefault", "mkForce", "mkOverride", "mkOption", "mkOrder", "mkBefore", "mkAfter", "submodule", "submoduleWith":
+					code = "PG013"
+					title = "Hot NixOS module option or priority wrapper site"
+					msg = fmt.Sprintf("Confirmed hot `%s` at %.1f%% runtime share drives module-system push-down or priority resolution.", fnPath, site.pct)
+					sugg = "Hoist `lib.mkIf` above large option blocks instead of wrapping leaf attributes, avoid redundant nested `mkIf`/`mkMerge`, and use `lib.types.lazyAttrsOf` for submodule maps."
+				case "elemAt", "tail", "head", "sublist", "take", "drop", "removeAttrs", "functionArgs", "intersectAttrs", "zipAttrsWith":
+					code = "PG014"
+					title = "Hot list indexing/slicing or attrset pruning site"
+					msg = fmt.Sprintf("Confirmed hot `%s` at %.1f%% runtime share performs repeated list indexing/slicing or attrset introspection/pruning.", fnPath, site.pct)
+					sugg = "Replace index-based `elemAt`/`take`/`drop` loops with single-pass `builtins.map`/`foldl'`, collapse chained `removeAttrs`, and hoist invariant `functionArgs`/`intersectAttrs` out of loops."
 				default:
 					return true
 				}

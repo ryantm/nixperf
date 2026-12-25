@@ -545,6 +545,74 @@ func DetectAnomalies(r *ProfileResult) []Anomaly {
 		}
 	}
 
+	// RT026: NixOS module-system merge / `mkIf` push-down amplification
+	if s != nil {
+		zipOps := s.PrimOps["zipAttrsWith"]
+		errCtxOps := s.PrimOps["addErrorContext"]
+		var modPushCalls int64
+		for _, fn := range d.TopFunctions {
+			if fn.Name == "mkIf" || fn.Name == "pushDownContent" || fn.Name == "mergeDefinitions" {
+				if fn.Count > modPushCalls {
+					modPushCalls = fn.Count
+				}
+			}
+		}
+		if zipOps >= 2_000 || errCtxOps >= 5_000 || modPushCalls >= 15_000 {
+			sev := "medium"
+			if zipOps >= 10_000 || errCtxOps >= 25_000 || modPushCalls >= 50_000 {
+				sev = "high"
+			}
+			out = append(out, Anomaly{
+				Code:       "RT026",
+				Severity:   sev,
+				Title:      "Heavy NixOS module-system option merging / `mkIf` push-down amplification",
+				Evidence:   fmt.Sprintf("zipAttrsWith=%d, addErrorContext=%d, peakModuleMergeFnCalls=%d", zipOps, errCtxOps, modPushCalls),
+				Suggestion: "Hoist `lib.mkIf` above large option blocks instead of wrapping leaf attributes, switch strict `types.attrsOf` to `lib.types.lazyAttrsOf` (`PERF070`), flatten nested `mkMerge` (`PERF084`), and reduce unnecessary submodule layers.",
+			})
+		}
+	}
+
+	// RT027: High indexed/head-tail list traversal volume (`elemAt`/`head`/`tail`)
+	if s != nil {
+		elemAtOps := s.PrimOps["elemAt"]
+		tailOps := s.PrimOps["tail"]
+		headOps := s.PrimOps["head"]
+		lenOps := s.PrimOps["length"]
+		if elemAtOps >= 20_000 || tailOps >= 10_000 || (headOps >= 15_000 && lenOps >= 15_000) {
+			sev := "medium"
+			if elemAtOps >= 100_000 || tailOps >= 50_000 || (headOps >= 75_000 && lenOps >= 75_000) {
+				sev = "high"
+			}
+			out = append(out, Anomaly{
+				Code:       "RT027",
+				Severity:   sev,
+				Title:      "High indexed or head/tail list-traversal primop volume (`elemAt`/`head`/`tail`)",
+				Evidence:   fmt.Sprintf("elemAt=%d, head=%d, tail=%d, length=%d", elemAtOps, headOps, tailOps, lenOps),
+				Suggestion: "Replace `genList`/`elemAt`/`lib.range` index loops (`PERF040`, `PERF062`) and recursive `head`/`tail` pure-Nix scans (`lib.foldr`, `lib.reverseList`, `lib.sublist`) with native `builtins.map`, `builtins.filter`, `builtins.foldl'`, or `builtins.concatMap`.",
+			})
+		}
+	}
+
+	// RT028: High `removeAttrs` / `functionArgs` / `intersectAttrs` introspection & pruning churn
+	if s != nil {
+		remOps := s.PrimOps["removeAttrs"]
+		fnArgsOps := s.PrimOps["functionArgs"]
+		interOps := s.PrimOps["intersectAttrs"]
+		if remOps >= 5_000 || fnArgsOps >= 5_000 || interOps >= 5_000 {
+			sev := "medium"
+			if remOps >= 25_000 || fnArgsOps >= 25_000 || interOps >= 25_000 {
+				sev = "high"
+			}
+			out = append(out, Anomaly{
+				Code:       "RT028",
+				Severity:   sev,
+				Title:      "High `removeAttrs`/`functionArgs`/`intersectAttrs` introspection & attrset pruning volume",
+				Evidence:   fmt.Sprintf("removeAttrs=%d, functionArgs=%d, intersectAttrs=%d", remOps, fnArgsOps, interOps),
+				Suggestion: "Collapse chained `builtins.removeAttrs` calls (`PERF137`), avoid repeated `callPackage`/module-arg introspection inside loops, and pass explicit attrsets rather than filtering `functionArgs` repeatedly.",
+			})
+		}
+	}
+
 	for i := range out {
 		if out[i].DocsURL == "" && out[i].Code != "" {
 			out[i].DocsURL = AnomalyDocURL(out[i].Code)

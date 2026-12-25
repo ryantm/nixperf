@@ -236,3 +236,34 @@ func TestDetectAnomaliesRT023ToRT025(t *testing.T) {
 		}
 	}
 }
+
+func TestDetectAnomaliesRT026ToRT028(t *testing.T) {
+	res := &ProfileResult{
+		NixStats: &NixStats{
+			PrimOps: map[string]int64{
+				"zipAttrsWith":    2500,
+				"addErrorContext": 5500,
+				"elemAt":          25000,
+				"removeAttrs":     6000,
+			},
+		},
+		Derived: DerivedStats{
+			TopFunctions: []HotFunctionCall{
+				{Name: "mkIf", Count: 19000},
+			},
+		},
+	}
+	anomalies := DetectAnomalies(res)
+	got := make(map[string]Anomaly)
+	for _, a := range anomalies {
+		got[a.Code] = a
+		if a.DocsURL != AnomalyDocURL(a.Code) {
+			t.Errorf("anomaly %s missing expected DocsURL, got %q", a.Code, a.DocsURL)
+		}
+	}
+	for _, code := range []string{"RT026", "RT027", "RT028"} {
+		if _, ok := got[code]; !ok {
+			t.Errorf("expected %s to trigger, got %+v", code, anomalies)
+		}
+	}
+}
