@@ -234,3 +234,5 @@
 | [PERF228](#perf228) | `loop-invariant-expensive-computation` | info | evaluation | no | Loop-invariant expensive computation inside a traversal callback is recomputed on every element |
 | [PERF229](#perf229) | `repeated-pure-parse-call-in-file` | warning | io | no | Repeated `fromJSON`/`fromTOML`/`importJSON`/`importTOML` on the same input in one file |
 | [PERF230](#perf230) | `cross-file-repeated-data-read` | info | io | no | Same local data file or directory read/parsed across multiple files in repository |
+| [PERF231](#perf231) | `index-of-map-allocates-full-list` | warning | memory | yes | `head`/`last`/`elemAt` over `map` allocates an entire mapped list only to extract one element |
+| [PERF232](#perf232) | `empty-combinatorial-and-attr-helpers` | info | memory | yes | Empty-input `cartesianProduct`, `attrsToList { }`, or empty-dimension `crossLists` runs pure-Nix scaffolding needlessly |

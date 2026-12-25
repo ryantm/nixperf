@@ -1214,6 +1214,16 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF227",
 			expr: `[ (builtins.splitVersion "1.2.3") (builtins.splitVersion "1.2.3-rc1") (builtins.splitVersion "2.10.0pre2") (builtins.splitVersion "") ]`,
 		},
+		{
+			name: "PERF231_index_of_map",
+			rule: "PERF231",
+			expr: `let lib = { last = xs: builtins.elemAt xs (builtins.length xs - 1); }; xs = [ { n = "a"; } { n = "b"; } ]; in [ (builtins.head (builtins.map (x: x.n) xs)) (builtins.elemAt (builtins.map (x: x.n) xs) 1) (lib.last (builtins.map (x: x.n) xs)) (builtins.head (builtins.map builtins.toString [ 10 20 ])) ]`,
+		},
+		{
+			name: "PERF232_empty_combinatorial_and_attrsToList",
+			rule: "PERF232",
+			expr: `let lib = { cartesianProduct = s: if s == { } then [ { } ] else [ ]; attrsToList = s: [ ]; crossLists = f: xss: [ ]; }; in [ (lib.cartesianProduct { }) (lib.cartesianProduct { a = [ ]; b = [ 1 2 ]; }) (lib.attrsToList { }) (lib.crossLists (a: b: a + b) [ [ ] [ 1 2 ] ]) ]`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {

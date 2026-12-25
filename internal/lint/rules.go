@@ -927,6 +927,14 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 	if len(args) == 1 {
 		a.checkRepeatedParseCallInFile(app, fnName, args[0])
 	}
+	// PERF232: empty `cartesianProduct`, `attrsToList`, `crossLists`
+	if len(args) == 1 && (fnName == "lib.cartesianProduct" || fnName == "lib.attrsets.cartesianProduct" || fnName == "attrsets.cartesianProduct" || fnName == "cartesianProduct" ||
+		fnName == "lib.attrsToList" || fnName == "lib.attrsets.attrsToList" || fnName == "attrsets.attrsToList" || fnName == "attrsToList") {
+		a.checkEmptyCombinatorialOrAttrsHelper(app, fnName, shortFnName(fnName), args)
+	}
+	if len(args) == 2 && (fnName == "lib.crossLists" || fnName == "lib.lists.crossLists" || fnName == "lists.crossLists" || fnName == "crossLists") {
+		a.checkEmptyCombinatorialOrAttrsHelper(app, fnName, "crossLists", args)
+	}
 	// PERF057 upgrade: `lib.nameValuePair k v` inside any traversal loop
 	if len(args) == 2 && (fnName == "lib.nameValuePair" || fnName == "lib.attrsets.nameValuePair" || fnName == "attrsets.nameValuePair" || fnName == "nameValuePair") {
 		a.checkNameValuePairInLoop(app, fnName, args[0], args[1])
@@ -1069,9 +1077,10 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkLibSingleton(app, fnName, args[0])
 	}
 
-	// PERF121: `head`/`last`/`elemAt 0` over `lib.splitString`
+	// PERF121 & PERF231: `head`/`last`/`elemAt` over `lib.splitString` or `builtins.map`
 	if isBuiltinOrLib(fnName, "head") || isBuiltinOrLib(fnName, "last") || isBuiltinOrLib(fnName, "elemAt") {
 		a.checkHeadOrLastOfSplitString(app, shortFnName(fnName), args)
+		a.checkIndexOfMap(app, fn, shortFnName(fnName), args)
 	}
 
 	// PERF122: Legacy regex/glob source filters and stacked `filterSource`/`cleanSourceWith`

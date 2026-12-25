@@ -3094,6 +3094,32 @@ var catalog = []RuleMeta{
 		BadExample:  `# a.nix and b.nix both run: builtins.fromJSON (builtins.readFile ./versions.json)`,
 		GoodExample: `# versions.nix: builtins.fromJSON (builtins.readFile ./versions.json); a.nix & b.nix: import ./versions.nix`,
 	},
+	{
+		ID:          "PERF231",
+		Name:        "index-of-map-allocates-full-list",
+		Title:       "`head`/`last`/`elemAt` over `map` allocates an entire mapped list only to extract one element",
+		Severity:    SeverityWarning,
+		Category:    "memory",
+		AutoFixable: true,
+		Summary:     "Calling `builtins.head (builtins.map f xs)`, `lib.last (builtins.map f xs)`, or `builtins.elemAt (builtins.map f xs) i` allocates an N-element list of thunks only to pick one element and discard the rest.",
+		Impact:      "88%–94% fewer GC allocations, up to 98% fewer thunks, and 32%–49% fewer function calls.",
+		FixGuide:    "Index the source list first and apply `f` only to that element (e.g. `(builtins.head xs).attr`).",
+		BadExample:  `builtins.head (builtins.map (x: x.name) items)`,
+		GoodExample: `(builtins.head items).name`,
+	},
+	{
+		ID:          "PERF232",
+		Name:        "empty-combinatorial-and-attr-helpers",
+		Title:       "Empty-input `cartesianProduct`, `attrsToList { }`, or empty-dimension `crossLists` runs pure-Nix scaffolding needlessly",
+		Severity:    SeverityInfo,
+		Category:    "memory",
+		AutoFixable: true,
+		Summary:     "Calling `lib.cartesianProduct { }`, `lib.cartesianProduct` with an empty list dimension, `lib.attrsToList { }`, or `lib.crossLists` with an empty inner list executes pure-Nix helpers only to return `[ { } ]` or `[ ]`.",
+		Impact:      "60%–76% extra GC allocations, 86%–99.9% more thunks, and 50%–83% more function calls.",
+		FixGuide:    "Replace directly with `[ { } ]` or `[ ]`.",
+		BadExample:  `lib.cartesianProduct { }`,
+		GoodExample: `[ { } ]`,
+	},
 }
 
 var catalogByID map[string]RuleMeta
