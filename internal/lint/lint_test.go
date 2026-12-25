@@ -2609,7 +2609,7 @@ func TestFoldlWHNFThunkLeakDataflow(t *testing.T) {
 			if _, err := exec.LookPath("nix-instantiate"); err == nil {
 				expr := fmt.Sprintf("let xs = builtins.genList (i: i) 5000; in (%s).sum", string(fixed))
 				cmd := exec.Command("nix-instantiate", "--eval", "--strict", "-E", expr)
-				out, err := cmd.CombinedOutput()
+				out, err := cmd.Output()
 				if err != nil || strings.TrimSpace(string(out)) != "12497500" {
 					t.Errorf("expected fixed foldl' to evaluate to 12497500, err=%v out=%s", err, string(out))
 				}
