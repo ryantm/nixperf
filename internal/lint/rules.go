@@ -64,6 +64,7 @@ type analyzer struct {
 	repeatedParseCalls map[string]int
 	loopFrames         []*loopFrame
 	loopInvSpans       []nixparse.Span
+	absScopes          []map[string]absBinding
 }
 
 func (a *analyzer) parent() nixparse.Expr {
@@ -246,13 +247,17 @@ func (a *analyzer) visit(e nixparse.Expr) {
 	case *nixparse.LetExpr:
 		a.checkEmptyLetIn(n)
 		a.checkRecursiveTailBindings(n.Bindings)
+		a.checkLetDeforestation(n)
+		a.checkClosureEnvSpaceLeak(n)
 		a.parents = append(a.parents, n)
 		sc := make(map[string]bool)
 		addBindingNames(n.Bindings, sc)
 		a.pushScope(sc)
 		a.pushLoopLocals(sc)
+		a.buildAbsScope(n.Bindings)
 		a.visitBindings(n.Bindings)
 		a.visit(n.Body)
+		a.absScopes = a.absScopes[:len(a.absScopes)-1]
 		a.popScope()
 		a.parents = a.parents[:len(a.parents)-1]
 		return
@@ -392,6 +397,8 @@ func (a *analyzer) visitBindings(bindings []nixparse.Binding) {
 					}
 				}
 			}
+			// Check PERF236: indirect unfiltered repo-root taint flowing into `src = <var>;`
+			a.checkTaintedSrcBinding(nb)
 			// Check PERF083: dynamic `imports = ... readDir/listFilesRecursive ...`
 			a.checkModuleDynamicImports(nb)
 			for _, seg := range nb.Path {
@@ -590,20 +597,22 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkEmptyGenListZero(app, fnName, args[1])
 	}
 
-	// PERF001, PERF002, PERF003, PERF004, PERF013, PERF026, PERF028, PERF053, PERF055, PERF115, PERF176 & PERF233: Fold rules
+	// PERF001, PERF002, PERF003, PERF004, PERF013, PERF026, PERF028, PERF053, PERF055, PERF115, PERF176, PERF233 & PERF237: Fold rules
 	if len(args) == 3 && isFoldFn(fnName) {
 		a.checkFold(app, fnName, args[0], args[1], args[2])
 		a.checkFoldCountLength(app, fnName, args[0], args[1], args[2])
 		a.checkFoldlWHNFThunkLeak(app, fnName, args[0], args[1], false)
+		a.checkInterproceduralQuadraticFold(app, fnName, args[0])
 	}
 	if (len(args) == 2 || len(args) == 3) && isFoldFn(fnName) {
 		a.checkFoldlLambdaArith(app, fnName, args[0], args[1])
 	}
-	// PERF001-PERF004, PERF046, PERF055, PERF097 & PERF233: foldlAttrs rules
+	// PERF001-PERF004, PERF046, PERF055, PERF097, PERF233 & PERF237: foldlAttrs rules
 	if len(args) == 3 && (fnName == "foldlAttrs" || fnName == "lib.foldlAttrs" || fnName == "lib.attrsets.foldlAttrs") {
 		a.checkFoldlAttrs(app, fnName, args[0], args[1], args[2])
 		a.checkFoldlAttrsUnusedValue(app, args[0], args[1], args[2])
 		a.checkFoldlWHNFThunkLeak(app, fnName, args[0], args[1], true)
+		a.checkInterproceduralQuadraticFold(app, fnName, args[0])
 	}
 
 	// PERF045 & PERF185: static/dynamic literal path passed to attrByPath/hasAttrByPath/getAttrFromPath/setAttrByPath
@@ -925,9 +934,10 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 	}
 	// PERF228: loop-invariant expensive pure computation inside traversal callback
 	a.checkLoopInvariantExpensiveCall(app, fnName, args)
-	// PERF229: repeated identical pure parse call in same file
+	// PERF229: repeated identical pure parse call in same file; PERF236: indirect static IFD taint
 	if len(args) == 1 {
 		a.checkRepeatedParseCallInFile(app, fnName, args[0])
+		a.checkTaintedIFDCall(app, fnName, args[0])
 	}
 	// PERF232: empty `cartesianProduct`, `attrsToList`, `crossLists`
 	if len(args) == 1 && (fnName == "lib.cartesianProduct" || fnName == "lib.attrsets.cartesianProduct" || fnName == "attrsets.cartesianProduct" || fnName == "cartesianProduct" ||
@@ -1200,10 +1210,11 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkLibConcatLinesSmallLiteral(app, fnName, args[0])
 	}
 
-	// PERF036, PERF037, PERF063, PERF076, PERF086, PERF094, PERF102, PERF134, PERF190 & PERF223: `any`/`all` checks
+	// PERF036, PERF037, PERF063, PERF076, PERF086, PERF094, PERF102, PERF134, PERF190, PERF223 & PERF238: `any`/`all` checks
 	if len(args) == 2 && (isBuiltinOrLib(fnName, "any") || isBuiltinOrLib(fnName, "all")) {
 		if !a.checkConstantPredicateListQuantifier(app, fnName, shortFnName(fnName), args[0], args[1]) &&
-			!a.checkAnyAllOfFilter(app, shortFnName(fnName), args[0], args[1]) {
+			!a.checkAnyAllOfFilter(app, shortFnName(fnName), args[0], args[1]) &&
+			!a.checkQuantifierOverConcat(app, shortFnName(fnName), args[0], args[1]) {
 			a.checkAnyAllPatterns(app, shortFnName(fnName), args[0], args[1])
 			if !a.hasOverlappingFix(app.Span) {
 				a.checkAnyEqOrAllNeqOverElem(app, shortFnName(fnName), args[0], args[1])
@@ -1313,14 +1324,16 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkRootListFilesRecursive(app, args[0])
 	}
 
-	// PERF005, PERF009, PERF074, PERF076, PERF086, PERF102, PERF135 & PERF180: `elem` checks
+	// PERF005, PERF009, PERF074, PERF076, PERF086, PERF102, PERF135, PERF180 & PERF238: `elem` checks
 	if len(args) == 2 && (fnName == "builtins.elem" || fnName == "lib.elem" || fnName == "lib.lists.elem" || fnName == "elem") {
-		a.checkElemOfReverseList(app, args[0], args[1])
-		a.checkOrderInvariantConsumer(app, "elem", args[0], args[1])
-		a.checkListConcatInConsumer(app, "elem", args)
-		if !a.checkElemSingletonOrEmpty(app, args[0], args[1]) && !a.checkElemTinyLiteralInLoop(app, args[0], args[1]) {
-			a.checkElem(app, args[0], args[1])
-			a.checkElemLargeStaticListInLoop(app, args[1])
+		if !a.checkQuantifierOverConcat(app, "elem", args[0], args[1]) {
+			a.checkElemOfReverseList(app, args[0], args[1])
+			a.checkOrderInvariantConsumer(app, "elem", args[0], args[1])
+			a.checkListConcatInConsumer(app, "elem", args)
+			if !a.checkElemSingletonOrEmpty(app, args[0], args[1]) && !a.checkElemTinyLiteralInLoop(app, args[0], args[1]) {
+				a.checkElem(app, args[0], args[1])
+				a.checkElemLargeStaticListInLoop(app, args[1])
+			}
 		}
 	}
 

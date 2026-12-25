@@ -1,6 +1,6 @@
 # Static Lint Rules {#rules}
 
-`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import/data-read and `flake.lock` analysis against **233 pathological Nix performance rules** (`PERF001`–`PERF233`), 180 of which support semantics-preserving multi-pass converged deterministic auto-fixes via `nixperf lint -fix`.
+`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import/data-read and `flake.lock` analysis against **238 pathological Nix performance rules** (`PERF001`–`PERF238`), 182 of which support semantics-preserving multi-pass converged deterministic auto-fixes via `nixperf lint -fix`.
 
 | Rule | Slug | Severity | Category | Auto-Fix | Summary |
 | --- | --- | --- | --- | --- | --- |
@@ -237,3 +237,8 @@
 | [PERF231](#perf231) | `index-of-map-allocates-full-list` | warning | memory | yes | `head`/`last`/`elemAt` over `map` allocates an entire mapped list only to extract one element |
 | [PERF232](#perf232) | `empty-combinatorial-and-attr-helpers` | info | memory | yes | Empty-input `cartesianProduct`, `attrsToList { }`, or empty-dimension `crossLists` runs pure-Nix scaffolding needlessly |
 | [PERF233](#perf233) | `foldl-strict-whnf-thunk-leak` | warning | memory | no | `foldl'`/`foldlAttrs` container accumulator builds an O(n) unforced thunk tower (WHNF leak) |
+| [PERF234](#perf234) | `let-deforestation-fusion` | info | memory | yes | Single-use `let` binding allocates an intermediate collection before a fusable consumer (cross-`let` deforestation) |
+| [PERF235](#perf235) | `closure-env-space-leak` | info | memory | no | Escaping closure in `let` pins an unreferenced heavy sibling binding in its lexical `Env` frame |
+| [PERF236](#perf236) | `taint-repo-root-or-ifd` | warning | io | no | Abstract taint propagation detected indirect unfiltered repo-root `src` or hidden Import From Derivation (IFD) |
+| [PERF237](#perf237) | `interprocedural-quadratic-fold` | error | complexity | no | Inter-procedural quadratic fold via `let`-bound step helper (`++`, `//`, `+`, or `recursiveUpdate`) |
+| [PERF238](#perf238) | `catamorphism-quantifier-concat-fusion` | warning | evaluation | yes | `elem`/`any`/`all` over `concatLists`/`concatMap` flattens the entire list instead of short-circuiting per sublist |

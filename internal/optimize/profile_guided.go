@@ -216,7 +216,7 @@ func analyzeProfileGuidedHotspots(profRes *profile.ProfileResult, inlineExpr str
 					code = "PG013"
 					title = "Hot NixOS module option or priority wrapper site"
 					msg = fmt.Sprintf("Confirmed hot `%s` at %.1f%% runtime share drives module-system push-down or priority resolution.", fnPath, site.pct)
-					sugg = "Hoist `lib.mkIf` above large option blocks instead of wrapping leaf attributes, avoid redundant nested `mkIf`/`mkMerge`, and use `lib.types.lazyAttrsOf` for submodule maps."
+					sugg = "Avoid wrapping deeply nested multi-level `config` attrset trees in an outer `lib.mkIf` (which amplifies `pushDownContent` traversal), collapse nested `mkIf`/`mkMerge` (`PERF084`/`PERF116`), and use `lib.types.lazyAttrsOf` for submodule maps (`PERF070`)."
 				case "elemAt", "tail", "head", "sublist", "take", "drop", "removeAttrs", "functionArgs", "intersectAttrs", "zipAttrsWith":
 					code = "PG014"
 					title = "Hot list indexing/slicing or attrset pruning site"

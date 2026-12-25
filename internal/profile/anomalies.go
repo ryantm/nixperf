@@ -567,7 +567,7 @@ func DetectAnomalies(r *ProfileResult) []Anomaly {
 				Severity:   sev,
 				Title:      "Heavy NixOS module-system option merging / `mkIf` push-down amplification",
 				Evidence:   fmt.Sprintf("zipAttrsWith=%d, addErrorContext=%d, peakModuleMergeFnCalls=%d", zipOps, errCtxOps, modPushCalls),
-				Suggestion: "Hoist `lib.mkIf` above large option blocks instead of wrapping leaf attributes, switch strict `types.attrsOf` to `lib.types.lazyAttrsOf` (`PERF070`), flatten nested `mkMerge` (`PERF084`), and reduce unnecessary submodule layers.",
+				Suggestion: "Switch strict `types.attrsOf` to `lib.types.lazyAttrsOf` (`PERF070`), flatten nested `mkMerge` (`PERF084`), collapse nested `mkIf` (`PERF116`), and avoid wrapping deeply nested multi-level `config` attrset trees in a single outer `lib.mkIf` (which forces `pushDownContent` to walk every intermediate level).",
 			})
 		}
 	}

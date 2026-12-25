@@ -1224,6 +1224,16 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF232",
 			expr: `let lib = { cartesianProduct = s: if s == { } then [ { } ] else [ ]; attrsToList = s: [ ]; crossLists = f: xss: [ ]; }; in [ (lib.cartesianProduct { }) (lib.cartesianProduct { a = [ ]; b = [ 1 2 ]; }) (lib.attrsToList { }) (lib.crossLists (a: b: a + b) [ [ ] [ 1 2 ] ]) ]`,
 		},
+		{
+			name: "PERF234_let_deforestation_fusion",
+			rule: "PERF234",
+			expr: `let xs = [ 1 2 3 ]; s = { a = 1; b = 2; }; f = x: [ x (x + 1) ]; in [ (let ys = builtins.map f xs; in builtins.concatLists ys) (let ks = builtins.attrNames s; in builtins.elem "a" ks) (let fs = builtins.filter (x: x > 2) xs; in fs == [ ]) (let fs = builtins.filter (x: x > 10) xs; in fs != [ ]) (let ms = builtins.map (x: x + 1) xs; in builtins.length ms) ]`,
+		},
+		{
+			name: "PERF238_catamorphism_quantifier_concat_fusion",
+			rule: "PERF238",
+			expr: `let xss = [ [ 1 2 ] [ 3 4 ] ]; xs = [ 1 2 3 ]; in [ (builtins.elem 3 (builtins.concatLists xss)) (builtins.elem 9 (builtins.concatLists xss)) (builtins.any (x: x > 3) (builtins.concatLists xss)) (builtins.all (x: x > 0) (builtins.concatLists xss)) (builtins.elem 4 (builtins.concatMap (x: [ x (x * 2) ]) xs)) (builtins.any (y: y == 6) (builtins.concatMap (x: [ x (x * 2) ]) xs)) (builtins.all (y: y > 0) (builtins.concatMap (x: [ x (x * 2) ]) xs)) ]`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {
@@ -2454,8 +2464,8 @@ func TestParallelLintSpeedRealCorpus(t *testing.T) {
 
 func TestCatalogIntegrityAndCrossRuleDedup(t *testing.T) {
 	rules := Catalog()
-	if len(rules) < 233 {
-		t.Fatalf("expected at least 233 rules, got %d", len(rules))
+	if len(rules) < 238 {
+		t.Fatalf("expected at least 238 rules, got %d", len(rules))
 	}
 	seenID := make(map[string]bool, len(rules))
 	seenName := make(map[string]bool, len(rules))
@@ -2666,5 +2676,45 @@ func TestFoldlWHNFThunkLeakDataflow(t *testing.T) {
 	// N5. Scalar accumulator must NOT trigger
 	if diags := lintString(t, `builtins.foldl' (acc: x: acc + x) 0 xs`); hasRule(diags, "PERF233") {
 		t.Errorf("unexpected PERF233 on scalar accumulator: %+v", diags)
+	}
+}
+
+func TestPLTProgramAnalyses(t *testing.T) {
+	// PERF234: demand cardinality must NOT deforest multi-use (ω) or lambda-captured bindings
+	if diags := lintString(t, `let ys = builtins.map f xs; in [ (builtins.concatLists ys) (builtins.length ys) ]`); hasRule(diags, "PERF234") {
+		t.Errorf("unexpected PERF234 on multi-use (ω) binding: %+v", diags)
+	}
+	if diags := lintString(t, `let ys = builtins.map f xs; in (_: builtins.concatLists ys)`); hasRule(diags, "PERF234") {
+		t.Errorf("unexpected PERF234 on lambda-captured (ω) binding: %+v", diags)
+	}
+
+	// PERF235: Safe-for-Space closure Env leak
+	if diags := lintString(t, `let huge = builtins.fromJSON (builtins.readFile ./big.json); fn = x: x + 1; in fn`); !hasRule(diags, "PERF235") {
+		t.Errorf("expected PERF235 on unreferenced heavy sibling in escaping closure let: %+v", diags)
+	}
+	if diags := lintString(t, `let huge = builtins.fromJSON (builtins.readFile ./big.json); fn = k: huge.${k}; in fn`); hasRule(diags, "PERF235") {
+		t.Errorf("unexpected PERF235 when escaping closure legitimately uses heavy binding: %+v", diags)
+	}
+
+	// PERF236: Abstract taint propagation (indirect repo-root src & hidden IFD)
+	if diags := lintString(t, `let root = ./.; in pkgs.stdenv.mkDerivation { name = "app"; src = root; }`); !hasRule(diags, "PERF236") {
+		t.Errorf("expected PERF236 on indirect repo-root src taint: %+v", diags)
+	}
+	if diags := lintString(t, `let root = lib.fileset.toSource { root = ./.; fileset = ./src; }; in pkgs.stdenv.mkDerivation { name = "app"; src = root; }`); hasRule(diags, "PERF236") {
+		t.Errorf("unexpected PERF236 after lib.fileset.toSource sanitizer: %+v", diags)
+	}
+	if diags := lintString(t, `let drv = pkgs.runCommand "gen" { } "echo 1 > $out"; outPath = "${drv}"; in builtins.readFile outPath`); !hasRule(diags, "PERF236") {
+		t.Errorf("expected PERF236 on hidden multi-hop IFD taint: %+v", diags)
+	}
+
+	// PERF237: Inter-procedural quadratic fold helper summary
+	if diags := lintString(t, `let merge = acc: x: acc // x; in builtins.foldl' merge { } sets`); !hasRule(diags, "PERF237") {
+		t.Errorf("expected PERF237 on inter-procedural quadratic // fold helper: %+v", diags)
+	}
+	if diags := lintString(t, `let append = acc: x: acc ++ [ x ]; in builtins.foldl' append [ ] xs`); !hasRule(diags, "PERF237") {
+		t.Errorf("expected PERF237 on inter-procedural quadratic ++ fold helper: %+v", diags)
+	}
+	if diags := lintString(t, `let add = acc: x: acc + x; in builtins.foldl' add 0 xs`); hasRule(diags, "PERF237") {
+		t.Errorf("unexpected PERF237 on numeric addition helper: %+v", diags)
 	}
 }
