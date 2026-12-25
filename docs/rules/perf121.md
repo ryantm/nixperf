@@ -1,4 +1,4 @@
-# PERF121: `head`/`last`/`elemAt 0` over `lib.splitString` runs double-pass regex splitting to extract one segment {#perf121}
+# PERF121: `head`/`last`/`elemAt N` over `lib.splitString` runs double-pass regex splitting to extract one segment {#perf121}
 
 | Field | Value |
 | --- | --- |
@@ -11,7 +11,7 @@
 
 ## Overview
 
-`lib.splitString sep s` escapes `sep` into a regex, runs C++ `builtins.split` (which executes `std::regex_search` **twice** across the entire string: once via `std::distance` to pre-size the list, then again to populate it), filters out match lists, and runs `addContextFrom s` on every token — only for `head`, `last`, or `elemAt ... 0` to throw away all other segments.
+`lib.splitString sep s` escapes `sep` into a regex, runs C++ `builtins.split` (which executes `std::regex_search` **twice** across the entire string: once via `std::distance` to pre-size the list, then again to populate it), filters out match lists, and runs `addContextFrom s` on every token — only for `head`, `last`, or `elemAt ... N` to throw away all other segments.
 
 ## Why this is slow
 

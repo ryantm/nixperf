@@ -1,6 +1,6 @@
 # Static Lint Rules {#rules}
 
-`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **140 pathological Nix performance rules** (`PERF001`–`PERF140`), 94 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
+`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **145 pathological Nix performance rules** (`PERF001`–`PERF145`), 99 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
 
 | Rule | Slug | Severity | Category | Auto-Fix | Summary |
 | --- | --- | --- | --- | --- | --- |
@@ -124,7 +124,7 @@
 | [PERF118](#perf118) | `lib-fold-attrs-lazy-foldr` | warning | complexity | yes | `lib.foldAttrs` uses lazy pure-Nix `lib.foldr` per key instead of `builtins.zipAttrsWith` |
 | [PERF119](#perf119) | `lib-replace-string-over-builtins` | info | evaluation | yes | `lib.replaceString` wraps `builtins.replaceStrings` in a pure-Nix curried closure |
 | [PERF120](#perf120) | `lib-singleton-over-list-literal` | info | evaluation | yes | `lib.singleton x` invokes a pure-Nix function call instead of `[ x ]` |
-| [PERF121](#perf121) | `head-or-last-of-split-string` | warning | memory | no | `head`/`last`/`elemAt 0` over `lib.splitString` runs double-pass regex splitting to extract one segment |
+| [PERF121](#perf121) | `head-or-last-of-split-string` | warning | memory | no | `head`/`last`/`elemAt N` over `lib.splitString` runs double-pass regex splitting to extract one segment |
 | [PERF122](#perf122) | `legacy-regex-source-filter` | warning | io | no | Legacy `sourceByRegex`/`sourceByGlobs`/`sourceFilesBySuffices` or stacked `filterSource` |
 | [PERF123](#perf123) | `wrap-program-repeated-prefix` | warning | build | no | `wrapProgram`/`makeWrapper` repeats `--prefix`/`--suffix` on the same env var |
 | [PERF124](#perf124) | `string-as-chars-char-subst` | warning | memory | no | `lib.stringAsChars` allocates N single-character substrings and thunks |
@@ -144,3 +144,8 @@
 | [PERF138](#perf138) | `concat-lines-of-map-string` | info | memory | yes | `lib.concatLines (map (x: "...") xs)` runs two `map` passes instead of single-pass `builtins.concatStringsSep ""` |
 | [PERF139](#perf139) | `static-list-to-attrs-literal` | warning | memory | yes | `builtins.listToAttrs` on a static list of `{ name; value; }` literals instead of an attrset literal |
 | [PERF140](#perf140) | `partition-single-side-over-filter` | warning | memory | yes | `(lib.partition p xs).right` / `.wrong` builds two lists and discards half instead of `builtins.filter` |
+| [PERF141](#perf141) | `redundant-has-prefix-suffix-before-remove` | warning | evaluation | yes | `if lib.hasPrefix p s then lib.removePrefix p s else s` checks the prefix/suffix twice |
+| [PERF142](#perf142) | `if-has-attr-get-attr-over-or` | info | evaluation | yes | `if builtins.hasAttr k s then builtins.getAttr k s else default` performs two lookups instead of `s.${k} or default` |
+| [PERF143](#perf143) | `static-split-string-literal` | warning | memory | yes | `lib.splitString` on static string literals runs double-pass regex splitting at evaluation time |
+| [PERF144](#perf144) | `lib-to-list-known-type` | info | evaluation | yes | `lib.toList` on a literal list or provably non-list literal adds unnecessary pure-Nix branching |
+| [PERF145](#perf145) | `optional-const-bool` | info | evaluation | yes | `lib.optional`/`optionals`/`optionalAttrs`/`optionalString` with constant `true`/`false` |

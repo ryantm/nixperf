@@ -723,6 +723,36 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF140",
 			expr: `let lib = { partition = p: xs: { right = builtins.filter p xs; wrong = builtins.filter (x: !(p x)) xs; }; }; isPos = x: x > 0; xs = [ (-1) 0 1 2 ]; in [ (lib.partition (x: x > 0) xs).right (lib.partition (x: x > 0) xs).wrong (lib.partition isPos xs).wrong ]`,
 		},
+		{
+			name: "PERF030_curried_unused_key_mapAttrsToList",
+			rule: "PERF030",
+			expr: `let lib = { mapAttrsToList = f: s: builtins.attrValues (builtins.mapAttrs f s); }; s = { a = { x = 1; }; b = { x = 2; }; }; in lib.mapAttrsToList (_: builtins.getAttr "x") s`,
+		},
+		{
+			name: "PERF141_redundant_hasPrefix_hasSuffix_before_remove",
+			rule: "PERF141",
+			expr: `let lib = { hasPrefix = p: s: builtins.substring 0 (builtins.stringLength p) s == p; removePrefix = p: s: if lib.hasPrefix p s then builtins.substring (builtins.stringLength p) (builtins.stringLength s) s else s; hasSuffix = suf: s: let ls = builtins.stringLength s; lu = builtins.stringLength suf; in ls >= lu && builtins.substring (ls - lu) lu s == suf; removeSuffix = suf: s: if lib.hasSuffix suf s then builtins.substring 0 (builtins.stringLength s - builtins.stringLength suf) s else s; }; p = { name = "pub-foo"; }; q = "bar.nix"; in [ (if lib.hasPrefix "pub-" p.name then lib.removePrefix "pub-" p.name else p.name) (if lib.hasSuffix ".nix" q then lib.removeSuffix ".nix" q else q) ]`,
+		},
+		{
+			name: "PERF142_if_hasAttr_getAttr_over_or",
+			rule: "PERF142",
+			expr: `let tbl = { a = 1; "x.y" = 2; }; k = "a"; missing = "z"; in [ (if builtins.hasAttr k tbl then builtins.getAttr k tbl else 99) (if builtins.hasAttr missing tbl then builtins.getAttr missing tbl else 1 + 2) (if builtins.hasAttr "x.y" tbl then builtins.getAttr "x.y" tbl else 0) ]`,
+		},
+		{
+			name: "PERF143_static_splitString_literal",
+			rule: "PERF143",
+			expr: `let lib = { splitString = sep: s: builtins.filter builtins.isString (builtins.split (builtins.replaceStrings ["."] ["\\."] sep) s); }; in [ (lib.splitString "." "a.b.c") (lib.splitString "." "a..b") (lib.splitString "." "") (builtins.map (lib.splitString ".") [ "ui.border" "ui.title" ]) ]`,
+		},
+		{
+			name: "PERF144_lib_toList_known_type",
+			rule: "PERF144",
+			expr: `let lib = { toList = x: if builtins.isList x then x else [ x ]; }; in [ (lib.toList [ 1 2 ]) (lib.toList { a = 1; }) (lib.toList "hi") (lib.toList 42) ]`,
+		},
+		{
+			name: "PERF145_optional_const_bool",
+			rule: "PERF145",
+			expr: `let lib = { optional = c: x: if c then [ x ] else [ ]; optionals = c: x: if c then x else [ ]; optionalAttrs = c: x: if c then x else { }; optionalString = c: x: if c then x else ""; }; in [ (lib.optional true 1) (lib.optional false 1) (lib.optionals true [ 1 2 ]) (lib.optionals false [ 1 2 ]) (lib.optionalAttrs true { a = 1; }) (lib.optionalAttrs false { a = 1; }) (lib.optionalString true "ok") (lib.optionalString false "no") ]`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {
@@ -1280,12 +1310,12 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 		t.Errorf("unexpected PERF120 on bare local singleton: %+v", diags)
 	}
 
-	// PERF121: head/last/elemAt 0 of splitString
+	// PERF121: head/last/elemAt N of splitString
 	if diags := lintString(t, `builtins.head (lib.splitString ":" s)`); !hasRule(diags, "PERF121") {
 		t.Errorf("expected PERF121 on head (splitString ...)")
 	}
-	if diags := lintString(t, `builtins.elemAt (lib.splitString ":" s) 1`); hasRule(diags, "PERF121") {
-		t.Errorf("unexpected PERF121 on elemAt ... 1: %+v", diags)
+	if diags := lintString(t, `builtins.elemAt (lib.splitString ":" s) 1`); !hasRule(diags, "PERF121") {
+		t.Errorf("expected PERF121 on elemAt (splitString ...) 1")
 	}
 
 	// PERF122: legacy regex/glob source filter & stacked filterSource
@@ -1377,6 +1407,26 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 	// PERF139: duplicate keys in static listToAttrs must NOT trigger
 	if diags := lintString(t, `builtins.listToAttrs [ { name = "a"; value = 1; } { name = "a"; value = 2; } ]`); hasRule(diags, "PERF139") {
 		t.Errorf("unexpected PERF139 on duplicate keys in listToAttrs: %+v", diags)
+	}
+
+	// PERF141: mismatched else branch must NOT trigger
+	if diags := lintString(t, `if lib.hasPrefix "a" s then lib.removePrefix "a" s else "fallback"`); hasRule(diags, "PERF141") {
+		t.Errorf("unexpected PERF141 when else branch differs from s: %+v", diags)
+	}
+
+	// PERF143: empty separator must NOT trigger
+	if diags := lintString(t, `lib.splitString "" "abc"`); hasRule(diags, "PERF143") {
+		t.Errorf("unexpected PERF143 on empty separator: %+v", diags)
+	}
+
+	// PERF144: unknown identifier passed to lib.toList must NOT trigger
+	if diags := lintString(t, `lib.toList maybeList`); hasRule(diags, "PERF144") {
+		t.Errorf("unexpected PERF144 on unknown ident: %+v", diags)
+	}
+
+	// PERF145: non-constant condition must NOT trigger
+	if diags := lintString(t, `lib.optionalAttrs cfg.enable { a = 1; }`); hasRule(diags, "PERF145") {
+		t.Errorf("unexpected PERF145 on dynamic condition: %+v", diags)
 	}
 }
 

@@ -308,6 +308,8 @@ func (a *analyzer) visit(e nixparse.Expr) {
 		return
 
 	case *nixparse.IfExpr:
+		a.checkIfHasPrefixSuffixRemove(n)
+		a.checkIfHasAttrGetAttrElse(n)
 		a.parents = append(a.parents, n)
 		a.visit(n.Cond)
 		a.visit(n.Then)
@@ -540,12 +542,13 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkRedundantUnique(app, args[0])
 	}
 
-	// PERF029, PERF058, PERF076 & PERF094: `map` checks
+	// PERF029, PERF058, PERF076, PERF094 & PERF143: `map` checks
 	if len(args) == 2 && (fnName == "map" || fnName == "builtins.map" || fnName == "lib.map") {
 		a.checkMapAttrNamesGetAttr(app, args[0], args[1])
 		a.checkMapAttrOfFilterHasAttr(app, args[0], args[1])
 		a.checkIdentityMap(app, args[0], args[1])
 		a.checkEtaReducibleLoopCallback(app, fnName, args[0], args[1])
+		a.checkMapStaticSplitString(app, args[0], args[1])
 	}
 
 	// PERF076 & PERF133: `mapAttrs` checks
@@ -647,13 +650,29 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		}
 	}
 
-	// PERF068 & PERF114: `lib.optional`/`optionals`/`optionalAttrs`/`optionalString` checks
+	// PERF068, PERF114 & PERF145: `lib.optional`/`optionals`/`optionalAttrs`/`optionalString` checks
 	redundantOpt := false
-	if len(args) == 2 && (shortFnName(fnName) == "optionals" || shortFnName(fnName) == "optionalString" || shortFnName(fnName) == "optionalAttrs") {
-		redundantOpt = a.checkRedundantNonEmptyOptional(app, shortFnName(fnName), args[0], args[1])
+	if len(args) == 2 {
+		sh := shortFnName(fnName)
+		if sh == "optional" || sh == "optionals" || sh == "optionalString" || sh == "optionalAttrs" {
+			redundantOpt = a.checkOptionalConstBool(app, fnName, sh, args[0], args[1])
+		}
+		if !redundantOpt && (sh == "optionals" || sh == "optionalString" || sh == "optionalAttrs") {
+			redundantOpt = a.checkRedundantNonEmptyOptional(app, sh, args[0], args[1])
+		}
 	}
 	if !redundantOpt {
 		a.checkOptionalHelperInLoop(app, fnName, args)
+	}
+
+	// PERF143: `lib.splitString "sep" "static"`
+	if len(args) == 2 && (fnName == "lib.splitString" || fnName == "lib.strings.splitString" || fnName == "strings.splitString" || (fnName == "splitString" && a.withDepth > 0)) {
+		a.checkStaticSplitString(app, args[0], args[1])
+	}
+
+	// PERF144: `lib.toList` on known list or non-list literal
+	if len(args) == 1 && (fnName == "lib.toList" || fnName == "lib.lists.toList" || fnName == "lists.toList" || fnName == "toList") {
+		a.checkLibToListKnownType(app, fnName, args[0])
 	}
 
 	// PERF071: `lib.allUnique xs` runs O(n^2) `length (unique xs) == length xs`
@@ -1658,6 +1677,21 @@ func (a *analyzer) checkMapAttrsToListUnusedKey(app *nixparse.AppExpr, fnArg, se
 	}
 	keyParam, valParam, body, ok := extractTwoArgLambda(fnArg)
 	if !ok {
+		// Also handle 1-arg curried lambda discarding key: `mapAttrsToList (_: f) s` -> `builtins.map f (builtins.attrValues s)`.
+		if lam1, ok1 := nixparse.UnwrapParen(fnArg).(*nixparse.LambdaExpr); ok1 && !lam1.HasFormals && lam1.Param != "" {
+			if _, isLam2 := nixparse.UnwrapParen(lam1.Body).(*nixparse.LambdaExpr); !isLam2 && !usesIdent(lam1.Body, lam1.Param) {
+				repl := a.maybeWrapExpr(fmt.Sprintf("builtins.map %s (builtins.attrValues %s)",
+					formatAsArg(a.file, lam1.Body), formatAsArg(a.file, setArg)))
+				a.emit("PERF030", app.Span,
+					"`mapAttrsToList (_: f) s` ignores the attribute key and allocates a throwaway intermediate attrset.",
+					fmt.Sprintf("Replace with `%s`.", repl),
+					&Fix{
+						Title: "Replace curried unused-key `mapAttrsToList` with `builtins.map` over `builtins.attrValues`",
+						Safe:  true,
+						Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+					})
+			}
+		}
 		return
 	}
 	// Identity key projection: `mapAttrsToList (k: _: k) s` or `attrValues (mapAttrs (k: _: k) s)` -> `builtins.attrNames s`

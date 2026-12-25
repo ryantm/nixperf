@@ -430,7 +430,10 @@ func (a *analyzer) checkHeadOrLastOfSplitString(app *nixparse.AppExpr, kind stri
 		}
 		splitArg = args[0]
 	case "elemAt":
-		if len(args) != 2 || !isIntLitZero(args[1]) {
+		if len(args) != 2 {
+			return
+		}
+		if _, isInt := nixparse.UnwrapParen(args[1]).(*nixparse.IntLit); !isInt {
 			return
 		}
 		splitArg = args[0]
