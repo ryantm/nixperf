@@ -148,6 +148,24 @@ func FormatLLM(r *ProfileResult) string {
 			b.WriteString("\n")
 		}
 
+		if len(fg.Dominators) > 0 {
+			b.WriteString("### Call-Graph Dominator Choke-Points (Highest-Leverage Optimization Targets)\n")
+			b.WriteString("*Every sample in a node's `Retained %` subtree must pass through that frame; optimizing or caching it eliminates that entire downstream subtree.*\n\n")
+			b.WriteString("| Frame | Scope | Retained % | Incl % | Dominated Frames | Immediate Dominator |\n")
+			b.WriteString("| --- | --- | ---: | ---: | ---: | --- |\n")
+			for _, dom := range fg.Dominators[:min(8, len(fg.Dominators))] {
+				imm := dom.ImmediateDom
+				if imm == "" {
+					imm = "`<root>`"
+				} else {
+					imm = "`" + imm + "`"
+				}
+				fmt.Fprintf(&b, "| `%s` | %s | **%.1f%%** | %.1f%% | %d | %s |\n",
+					dom.Display, dom.Scope, dom.RetainedPct, dom.InclPct, dom.DominatedSubs, imm)
+			}
+			b.WriteString("\n")
+		}
+
 		if len(fg.TopFiles) > 0 {
 			b.WriteString("### Hottest Files\n\n")
 			b.WriteString("| File | Scope | Incl % | Self % |\n")
@@ -174,6 +192,19 @@ func FormatLLM(r *ProfileResult) string {
 			for _, fn := range r.Derived.TopFunctions[:min(10, len(r.Derived.TopFunctions))] {
 				fmt.Fprintf(&b, "  - `%s` (%s): **%s** calls\n", fn.Display, fn.Scope, fmtInt(fn.Count))
 			}
+		}
+		b.WriteString("\n")
+	}
+
+	if len(r.MemoCandidates) > 0 {
+		b.WriteString("## 5b. High-ROI Memoization & Hoisting Candidates\n\n")
+		for i, mc := range r.MemoCandidates[:min(6, len(r.MemoCandidates))] {
+			fmt.Fprintf(&b, "%d. **`%s`** (%s) — **%s calls**, **%.1f%% incl share** (ROI %.1f)\n",
+				i+1, mc.Display, mc.Scope, fmtInt(mc.Calls), mc.InclPct, mc.ROIScore)
+			if mc.Snippet != "" {
+				fmt.Fprintf(&b, "   - Code: `%s`\n", mc.Snippet)
+			}
+			fmt.Fprintf(&b, "   - Action: %s\n", mc.Suggestion)
 		}
 		b.WriteString("\n")
 	}

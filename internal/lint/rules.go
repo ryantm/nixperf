@@ -41,6 +41,8 @@ func AnalyzeFile(f *nixparse.File, opts Options) []Diagnostic {
 	}
 	a.visit(f.Root)
 	a.checkFlakeLockDuplicateNixpkgs()
+	a.checkNixOSModuleEagerIO()
+	a.checkEGraphMultiStepFusion()
 	return a.diags
 }
 

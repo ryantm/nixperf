@@ -267,3 +267,48 @@ func TestDetectAnomaliesRT026ToRT028(t *testing.T) {
 		}
 	}
 }
+
+func TestCallGraphDominatorsAndMemoCandidates(t *testing.T) {
+	// Diamond graph: root -> choke -> {branchA, branchB} -> sharedLeaf (80 samples)
+	//                root -> other (20 samples)
+	// `choke` strictly dominates branchA, branchB, AND sharedLeaf, so its RetainedPct must be 80%!
+	folded := `/work/main.nix:1:1:choke;/work/a.nix:10:1:branchA;/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-source/lib/foo.nix:5:1:sharedLeaf 50
+/work/main.nix:1:1:choke;/work/b.nix:20:1:branchB;/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-source/lib/foo.nix:5:1:sharedLeaf 30
+/work/other.nix:1:1:other 20
+`
+	fg := ParseFlamegraph([]byte(folded), "/work", 99, 10)
+	if len(fg.Dominators) == 0 {
+		t.Fatalf("expected dominators to be computed")
+	}
+	foundChoke := false
+	for _, dom := range fg.Dominators {
+		if dom.Display == "main.nix:1:1:choke" {
+			foundChoke = true
+			if dom.RetainedPct < 79.9 || dom.RetainedPct > 80.1 {
+				t.Errorf("expected choke RetainedPct=80.0%%, got %.1f%%", dom.RetainedPct)
+			}
+			if dom.DominatedSubs != 3 {
+				t.Errorf("expected choke to dominate 3 subframes (branchA, branchB, sharedLeaf), got %d", dom.DominatedSubs)
+			}
+		}
+	}
+	if !foundChoke {
+		t.Errorf("expected main.nix:1:1:choke in dominators, got %+v", fg.Dominators)
+	}
+
+	// Memoization ROI ranking
+	res := &ProfileResult{
+		WorkDir:    "/work",
+		Flamegraph: fg,
+		NixStats:   &NixStats{},
+		Derived: DerivedStats{
+			TopFunctions: []HotFunctionCall{
+				{Display: "main.nix:1:1 (choke)", Scope: "user", File: "/work/main.nix", Line: 1, Name: "choke", Count: 5000},
+			},
+		},
+	}
+	memos := ComputeMemoizationCandidates(res, 5)
+	if len(memos) != 1 || memos[0].Calls != 5000 {
+		t.Fatalf("expected 1 memoization candidate with 5000 calls, got %+v", memos)
+	}
+}

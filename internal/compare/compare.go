@@ -29,6 +29,15 @@ type HotspotDelta struct {
 	DeltaPctPts float64 `json:"delta_pct_pts"`
 }
 
+// CountDelta captures exact deterministic call-count changes for a function or primop.
+type CountDelta struct {
+	Name     string  `json:"name"`
+	Before   int64   `json:"before"`
+	After    int64   `json:"after"`
+	Delta    int64   `json:"delta"`
+	DeltaPct float64 `json:"delta_pct"`
+}
+
 // Thresholds defines optional CI regression gates. Zero or negative disables that gate.
 type Thresholds struct {
 	MaxTimeRegressionPct  float64
@@ -43,6 +52,9 @@ type Result struct {
 	GateFailures      []string       `json:"gate_failures,omitempty"`
 	Metrics           []MetricDelta  `json:"metrics"`
 	HotspotChanges    []HotspotDelta `json:"hotspot_changes,omitempty"`
+	DominatorChanges  []HotspotDelta `json:"dominator_changes,omitempty"`
+	FunctionDeltas    []CountDelta   `json:"function_deltas,omitempty"`
+	PrimOpDeltas      []CountDelta   `json:"primop_deltas,omitempty"`
 	ResolvedAnomalies []string       `json:"resolved_anomalies,omitempty"`
 	NewAnomalies      []string       `json:"new_anomalies,omitempty"`
 }
@@ -178,9 +190,105 @@ func Compare(base, cand *profile.ProfileResult, th Thresholds) *Result {
 			changes = changes[:10]
 		}
 		res.HotspotChanges = changes
+
+		// Compare call-graph dominator choke-points (Retained %)
+		bdMap := make(map[string]float64)
+		cdMap := make(map[string]float64)
+		for _, d := range base.Flamegraph.Dominators {
+			bdMap[d.Display] = d.RetainedPct
+		}
+		for _, d := range cand.Flamegraph.Dominators {
+			cdMap[d.Display] = d.RetainedPct
+		}
+		seenDom := make(map[string]bool)
+		var domChanges []HotspotDelta
+		for k, bv := range bdMap {
+			seenDom[k] = true
+			cv := cdMap[k]
+			if math.Abs(cv-bv) >= 2.0 {
+				domChanges = append(domChanges, HotspotDelta{Display: k, BeforePct: bv, AfterPct: cv, DeltaPctPts: cv - bv})
+			}
+		}
+		for k, cv := range cdMap {
+			if !seenDom[k] && cv >= 2.0 {
+				domChanges = append(domChanges, HotspotDelta{Display: k, BeforePct: 0, AfterPct: cv, DeltaPctPts: cv})
+			}
+		}
+		sort.Slice(domChanges, func(i, j int) bool {
+			return math.Abs(domChanges[i].DeltaPctPts) > math.Abs(domChanges[j].DeltaPctPts)
+		})
+		if len(domChanges) > 8 {
+			domChanges = domChanges[:8]
+		}
+		res.DominatorChanges = domChanges
+	}
+
+	// Exact deterministic per-function & per-primop call-count deltas
+	if base.NixStats != nil && cand.NixStats != nil {
+		res.PrimOpDeltas = diffCounts(base.NixStats.PrimOps, cand.NixStats.PrimOps, 10)
+
+		bFn := make(map[string]int64, len(base.Derived.TopFunctions))
+		for _, fn := range base.Derived.TopFunctions {
+			bFn[fn.Display] = fn.Count
+		}
+		cFn := make(map[string]int64, len(cand.Derived.TopFunctions))
+		for _, fn := range cand.Derived.TopFunctions {
+			cFn[fn.Display] = fn.Count
+		}
+		res.FunctionDeltas = diffCounts(bFn, cFn, 10)
 	}
 
 	return res
+}
+
+func diffCounts(beforeMap, afterMap map[string]int64, topN int) []CountDelta {
+	seen := make(map[string]bool, len(beforeMap)+len(afterMap))
+	var out []CountDelta
+	emit := func(name string, bv, av int64) {
+		delta := av - bv
+		if delta == 0 {
+			return
+		}
+		pct := 0.0
+		if bv > 0 {
+			pct = 100.0 * float64(delta) / float64(bv)
+		} else if av > 0 {
+			pct = 100.0
+		}
+		out = append(out, CountDelta{
+			Name:     name,
+			Before:   bv,
+			After:    av,
+			Delta:    delta,
+			DeltaPct: pct,
+		})
+	}
+	for k, bv := range beforeMap {
+		seen[k] = true
+		emit(k, bv, afterMap[k])
+	}
+	for k, av := range afterMap {
+		if !seen[k] {
+			emit(k, 0, av)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		ai, aj := out[i].Delta, out[j].Delta
+		if ai < 0 {
+			ai = -ai
+		}
+		if aj < 0 {
+			aj = -aj
+		}
+		if ai != aj {
+			return ai > aj
+		}
+		return out[i].Name < out[j].Name
+	})
+	if len(out) > topN {
+		out = out[:topN]
+	}
+	return out
 }
 
 // FormatLLM renders a compact Markdown comparison report.
@@ -239,6 +347,39 @@ func FormatLLM(res *Result) string {
 		for _, h := range res.HotspotChanges {
 			fmt.Fprintf(&b, "| `%s` | %.1f%% | %.1f%% | %+.1f pp |\n",
 				h.Display, h.BeforePct, h.AfterPct, h.DeltaPctPts)
+		}
+		b.WriteString("\n")
+	}
+
+	if len(res.DominatorChanges) > 0 {
+		b.WriteString("## Call-Graph Dominator Shifts (Retained Subtree Share)\n\n")
+		b.WriteString("| Choke-Point Frame | Before | After | Shift |\n")
+		b.WriteString("| --- | ---: | ---: | ---: |\n")
+		for _, h := range res.DominatorChanges {
+			fmt.Fprintf(&b, "| `%s` | %.1f%% | %.1f%% | %+.1f pp |\n",
+				h.Display, h.BeforePct, h.AfterPct, h.DeltaPctPts)
+		}
+		b.WriteString("\n")
+	}
+
+	if len(res.FunctionDeltas) > 0 {
+		b.WriteString("## Exact Function Call-Count Deltas\n\n")
+		b.WriteString("| Function | Before | After | Delta | Change |\n")
+		b.WriteString("| --- | ---: | ---: | ---: | ---: |\n")
+		for _, d := range res.FunctionDeltas {
+			fmt.Fprintf(&b, "| `%s` | %d | %d | %+d | %+.1f%% |\n",
+				d.Name, d.Before, d.After, d.Delta, d.DeltaPct)
+		}
+		b.WriteString("\n")
+	}
+
+	if len(res.PrimOpDeltas) > 0 {
+		b.WriteString("## Exact PrimOp Call-Count Deltas\n\n")
+		b.WriteString("| PrimOp | Before | After | Delta | Change |\n")
+		b.WriteString("| --- | ---: | ---: | ---: | ---: |\n")
+		for _, d := range res.PrimOpDeltas {
+			fmt.Fprintf(&b, "| `builtins.%s` | %d | %d | %+d | %+.1f%% |\n",
+				d.Name, d.Before, d.After, d.Delta, d.DeltaPct)
 		}
 		b.WriteString("\n")
 	}

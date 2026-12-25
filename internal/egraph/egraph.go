@@ -1,0 +1,728 @@
+package egraph
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+)
+
+// EClassID identifies an equivalence class in the E-Graph.
+type EClassID int
+
+const InvalidClass EClassID = -1
+
+// OpKind identifies the operator of an E-Node.
+type OpKind uint8
+
+const (
+	OpIdent OpKind = iota
+	OpBuiltin
+	OpInt
+	OpFloat
+	OpString
+	OpBool
+	OpNull
+	OpPath
+	OpApp
+	OpLam
+	OpLet
+	OpBin
+	OpUnary
+	OpIf
+	OpSelect
+	OpSelectOr
+	OpSelectDyn
+	OpSelectDynOr
+	OpHasAttr
+	OpHasAttrDyn
+	OpList
+	OpAttr
+	OpOpaque
+)
+
+// ENode is a single expression node whose children are canonical E-Class IDs.
+type ENode struct {
+	Op       OpKind
+	Label    string
+	Children []EClassID
+}
+
+// Key returns a unique canonical hashcons key for an ENode (assuming canonical children).
+func (n ENode) Key() string {
+	var b strings.Builder
+	b.Grow(16 + len(n.Label) + len(n.Children)*5)
+	b.WriteByte(byte(n.Op) + 33)
+	b.WriteByte(':')
+	b.WriteString(fmt.Sprintf("%d:", len(n.Label)))
+	b.WriteString(n.Label)
+	for _, c := range n.Children {
+		b.WriteByte(',')
+		b.WriteString(fmt.Sprintf("%d", c))
+	}
+	return b.String()
+}
+
+// ClassData stores lattice / analysis metadata for an E-Class.
+type ClassData struct {
+	// FreeVars is the conservative set of free variable names referenced by nodes in this class.
+	// Maintained as intersection on merge (or union for safety when substituting).
+	// We use the minimal-node / union tracking carefully: FreeVarsUnion tracks all free vars of any
+	// member, while each node computes its own exact free vars when needed.
+	HasStringLit bool
+	StringLit    string
+	HasIntLit    bool
+	IntLit       int64
+	HasBoolLit   bool
+	BoolLit      bool
+	IsEmptyList  bool
+	IsEmptyAttr  bool
+	IsListExpr   bool
+	IsAttrExpr   bool
+	IsStringExpr bool
+}
+
+// EClass holds all equivalent E-Nodes in an equivalence class.
+type EClass struct {
+	ID      EClassID
+	Nodes   []ENode
+	Parents []parentRef
+	Data    ClassData
+}
+
+type parentRef struct {
+	node  ENode
+	class EClassID
+}
+
+// AppliedRule records a rewrite rule firing for explanation & auditability.
+type AppliedRule struct {
+	Rule        string
+	Iteration   int
+	Description string
+}
+
+// EGraph is a pure-Go Equality Saturation engine tailored for Nix expressions.
+type EGraph struct {
+	parent   []EClassID
+	classes  map[EClassID]*EClass
+	hashcons map[string]EClassID
+	worklist []EClassID
+	nextID   EClassID
+
+	// Scope / environment facts captured during lowering.
+	HasLibScope bool
+	OuterScope  map[string]bool // variables shadowed or bound in enclosing scopes
+
+	// Limits to guarantee bounded runtime and memory.
+	MaxNodes int
+	NodeCount int
+
+	// Fresh variable counter for capture-avoiding alpha-renaming.
+	freshCounter int
+
+	// Provenance tracking: rule names that actually merged two distinct e-classes.
+	FiredRules []AppliedRule
+	firedSet   map[string]bool
+
+	// Opaque free-variable cache (keyed by opaque source text).
+	opaqueFreeVars map[string]map[string]bool
+}
+
+// New creates a fresh EGraph with safe default limits.
+func New() *EGraph {
+	return &EGraph{
+		classes:        make(map[EClassID]*EClass),
+		hashcons:       make(map[string]EClassID),
+		MaxNodes:       4000,
+		OuterScope:     make(map[string]bool),
+		firedSet:       make(map[string]bool),
+		opaqueFreeVars: make(map[string]map[string]bool),
+	}
+}
+
+// Find returns the canonical representative EClassID with path compression.
+func (g *EGraph) Find(id EClassID) EClassID {
+	if id < 0 || int(id) >= len(g.parent) {
+		return InvalidClass
+	}
+	root := id
+	for g.parent[root] != root {
+		root = g.parent[root]
+	}
+	for g.parent[id] != root {
+		next := g.parent[id]
+		g.parent[id] = root
+		id = next
+	}
+	return root
+}
+
+func (g *EGraph) canonicalize(n ENode) ENode {
+	if len(n.Children) == 0 {
+		return n
+	}
+	out := ENode{
+		Op:       n.Op,
+		Label:    n.Label,
+		Children: make([]EClassID, len(n.Children)),
+	}
+	for i, c := range n.Children {
+		out.Children[i] = g.Find(c)
+	}
+	return out
+}
+
+// Add inserts an ENode into the EGraph and returns its canonical EClassID.
+func (g *EGraph) Add(n ENode) EClassID {
+	cn := g.canonicalize(n)
+	key := cn.Key()
+	if existing, ok := g.hashcons[key]; ok {
+		return g.Find(existing)
+	}
+
+	id := g.nextID
+	g.nextID++
+	g.parent = append(g.parent, id)
+
+	ec := &EClass{
+		ID:    id,
+		Nodes: []ENode{cn},
+		Data:  g.computeNodeData(cn),
+	}
+	g.classes[id] = ec
+	g.hashcons[key] = id
+	g.NodeCount++
+
+	for _, child := range cn.Children {
+		if cc := g.classes[child]; cc != nil {
+			cc.Parents = append(cc.Parents, parentRef{node: cn, class: id})
+		}
+	}
+	return id
+}
+
+// Union merges two equivalence classes, returning the surviving canonical ID and whether a merge happened.
+func (g *EGraph) Union(a, b EClassID) (EClassID, bool) {
+	ra, rb := g.Find(a), g.Find(b)
+	if ra == rb || ra == InvalidClass || rb == InvalidClass {
+		return ra, false
+	}
+	ca, cb := g.classes[ra], g.classes[rb]
+	if ca == nil || cb == nil {
+		return ra, false
+	}
+	// Union by size (keep larger class as root).
+	if len(ca.Nodes) < len(cb.Nodes) {
+		ra, rb = rb, ra
+		ca, cb = cb, ca
+	}
+	g.parent[rb] = ra
+	ca.Nodes = append(ca.Nodes, cb.Nodes...)
+	ca.Parents = append(ca.Parents, cb.Parents...)
+	ca.Data = mergeClassData(ca.Data, cb.Data)
+	delete(g.classes, rb)
+	g.worklist = append(g.worklist, ra)
+	return ra, true
+}
+
+// UnionWithRule merges a and b and records rule provenance if they were distinct.
+func (g *EGraph) UnionWithRule(a, b EClassID, ruleName string, iter int, desc string) bool {
+	_, merged := g.Union(a, b)
+	if merged && ruleName != "" {
+		if !g.firedSet[ruleName] {
+			g.firedSet[ruleName] = true
+			g.FiredRules = append(g.FiredRules, AppliedRule{
+				Rule:        ruleName,
+				Iteration:   iter,
+				Description: desc,
+			})
+		}
+	}
+	return merged
+}
+
+// Rebuild restores the E-Graph congruence invariant after a batch of unions.
+func (g *EGraph) Rebuild() {
+	for len(g.worklist) > 0 {
+		todo := make(map[EClassID]bool, len(g.worklist))
+		for _, id := range g.worklist {
+			todo[g.Find(id)] = true
+		}
+		g.worklist = g.worklist[:0]
+
+		ids := make([]EClassID, 0, len(todo))
+		for id := range todo {
+			ids = append(ids, id)
+		}
+		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+
+		for _, id := range ids {
+			g.repair(id)
+		}
+	}
+}
+
+func (g *EGraph) repair(id EClassID) {
+	id = g.Find(id)
+	ec := g.classes[id]
+	if ec == nil {
+		return
+	}
+
+	// Re-canonicalize hashcons entries for parent nodes and collect congruence merges.
+	newParents := make(map[string]parentRef, len(ec.Parents))
+	for _, pr := range ec.Parents {
+		oldKey := pr.node.Key()
+		delete(g.hashcons, oldKey)
+
+		cn := g.canonicalize(pr.node)
+		pClass := g.Find(pr.class)
+		newKey := cn.Key()
+
+		if existing, ok := g.hashcons[newKey]; ok {
+			g.Union(pClass, existing)
+		}
+		g.hashcons[newKey] = g.Find(pClass)
+
+		if prev, ok := newParents[newKey]; ok {
+			g.Union(pClass, prev.class)
+		}
+		newParents[newKey] = parentRef{node: cn, class: g.Find(pClass)}
+	}
+
+	// Re-fetch canonical class in case unions happened above.
+	id = g.Find(id)
+	ec = g.classes[id]
+	if ec == nil {
+		return
+	}
+
+	// Deduplicate nodes inside ec.
+	seen := make(map[string]bool, len(ec.Nodes))
+	dedup := make([]ENode, 0, len(ec.Nodes))
+	for _, n := range ec.Nodes {
+		cn := g.canonicalize(n)
+		k := cn.Key()
+		if !seen[k] {
+			seen[k] = true
+			dedup = append(dedup, cn)
+			g.hashcons[k] = id
+		}
+	}
+	ec.Nodes = dedup
+
+	ec.Parents = ec.Parents[:0]
+	for _, pr := range newParents {
+		pr.class = g.Find(pr.class)
+		ec.Parents = append(ec.Parents, pr)
+	}
+}
+
+// Class returns the canonical EClass for id.
+func (g *EGraph) Class(id EClassID) *EClass {
+	return g.classes[g.Find(id)]
+}
+
+// ClassIDs returns all canonical EClassIDs in deterministic sorted order.
+func (g *EGraph) ClassIDs() []EClassID {
+	ids := make([]EClassID, 0, len(g.classes))
+	for id := range g.classes {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids
+}
+
+// FreshVar allocates a fresh variable name not colliding with any known identifiers.
+func (g *EGraph) FreshVar(hint string) string {
+	base := hint
+	if base == "" {
+		base = "x"
+	}
+	// Strip trailing digits to keep names clean.
+	base = strings.TrimRight(base, "0123456789")
+	if base == "" {
+		base = "x"
+	}
+	for {
+		g.freshCounter++
+		cand := fmt.Sprintf("%s%d", base, g.freshCounter)
+		if !g.OuterScope[cand] {
+			return cand
+		}
+	}
+}
+
+func (g *EGraph) computeNodeData(n ENode) ClassData {
+	var d ClassData
+	switch n.Op {
+	case OpString:
+		d.HasStringLit = true
+		d.StringLit = n.Label
+		d.IsStringExpr = true
+	case OpInt:
+		var v int64
+		if _, err := fmt.Sscanf(n.Label, "%d", &v); err == nil {
+			d.HasIntLit = true
+			d.IntLit = v
+		}
+	case OpBool:
+		d.HasBoolLit = true
+		d.BoolLit = (n.Label == "true")
+	case OpList:
+		d.IsListExpr = true
+		if len(n.Children) == 0 {
+			d.IsEmptyList = true
+		}
+	case OpAttr:
+		d.IsAttrExpr = true
+		if len(n.Children) == 0 {
+			d.IsEmptyAttr = true
+		}
+	case OpBin:
+		if n.Label == "++" {
+			d.IsListExpr = true
+		} else if n.Label == "//" {
+			d.IsAttrExpr = true
+		}
+	case OpApp:
+		// Check builtin return types for safe guarded rewrites (e.g. string-typed args).
+		if fnName, args := g.decomposeAppSimple(n); fnName != "" {
+			switch fnName {
+			case "map", "filter", "concatLists", "concatMap", "genList", "attrNames", "attrValues", "catAttrs", "sort", "reverseList", "unique", "flatten", "tail", "optional", "optionals":
+				if len(args) >= 1 {
+					d.IsListExpr = true
+				}
+			case "listToAttrs", "mapAttrs", "filterAttrs", "intersectAttrs", "removeAttrs", "mergeAttrsList", "groupBy":
+				if len(args) >= 1 {
+					d.IsAttrExpr = true
+				}
+			case "concatStringsSep", "concatMapStrings", "concatMapStringsSep", "toString":
+				if len(args) >= 1 {
+					d.IsStringExpr = true
+				}
+			}
+		}
+	}
+	return d
+}
+
+func (g *EGraph) decomposeAppSimple(n ENode) (string, []EClassID) {
+	if n.Op != OpApp || len(n.Children) != 2 {
+		return "", nil
+	}
+	var args []EClassID
+	args = append(args, n.Children[1])
+	cur := g.Find(n.Children[0])
+	for depth := 0; depth < 6; depth++ {
+		ec := g.classes[cur]
+		if ec == nil {
+			return "", nil
+		}
+		for _, cn := range ec.Nodes {
+			if cn.Op == OpBuiltin {
+				// reverse args
+				for i, j := 0, len(args)-1; i < j; i, j = i+1, j-1 {
+					args[i], args[j] = args[j], args[i]
+				}
+				return cn.Label, args
+			}
+		}
+		foundApp := false
+		for _, cn := range ec.Nodes {
+			if cn.Op == OpApp && len(cn.Children) == 2 {
+				args = append(args, cn.Children[1])
+				cur = g.Find(cn.Children[0])
+				foundApp = true
+				break
+			}
+		}
+		if !foundApp {
+			return "", nil
+		}
+	}
+	return "", nil
+}
+
+func mergeClassData(a, b ClassData) ClassData {
+	out := a
+	if !out.HasStringLit && b.HasStringLit {
+		out.HasStringLit = true
+		out.StringLit = b.StringLit
+	}
+	if !out.HasIntLit && b.HasIntLit {
+		out.HasIntLit = true
+		out.IntLit = b.IntLit
+	}
+	if !out.HasBoolLit && b.HasBoolLit {
+		out.HasBoolLit = true
+		out.BoolLit = b.BoolLit
+	}
+	out.IsEmptyList = a.IsEmptyList || b.IsEmptyList
+	out.IsEmptyAttr = a.IsEmptyAttr || b.IsEmptyAttr
+	out.IsListExpr = a.IsListExpr || b.IsListExpr
+	out.IsAttrExpr = a.IsAttrExpr || b.IsAttrExpr
+	out.IsStringExpr = a.IsStringExpr || b.IsStringExpr
+	return out
+}
+
+// NodeFreeVars computes the exact free variables of an ENode (using best-effort traversal up to bounded depth).
+func (g *EGraph) ClassFreeVars(id EClassID) map[string]bool {
+	visited := make(map[EClassID]bool)
+	return g.classFreeVarsRec(g.Find(id), visited)
+}
+
+func (g *EGraph) classFreeVarsRec(id EClassID, visited map[EClassID]bool) map[string]bool {
+	id = g.Find(id)
+	out := make(map[string]bool)
+	if id == InvalidClass || visited[id] {
+		return out
+	}
+	visited[id] = true
+	ec := g.classes[id]
+	if ec == nil || len(ec.Nodes) == 0 {
+		return out
+	}
+	// Use the first (original/simplest) node in the e-class to compute free variables.
+	// Since all rewrites preserve semantics, free variables of any member are a sound approximation;
+	// taking the union over all non-cyclic nodes guarantees we never accidentally capture a variable.
+	for _, n := range ec.Nodes {
+		switch n.Op {
+		case OpIdent:
+			out[n.Label] = true
+		case OpOpaque:
+			if fvs, ok := g.opaqueFreeVars[n.Label]; ok {
+				for v := range fvs {
+					out[v] = true
+				}
+			}
+		case OpLam:
+			if len(n.Children) == 1 {
+				sub := g.classFreeVarsRec(n.Children[0], visited)
+				for v := range sub {
+					if v != n.Label {
+						out[v] = true
+					}
+				}
+			}
+		case OpLet:
+			if len(n.Children) == 2 {
+				valFV := g.classFreeVarsRec(n.Children[0], visited)
+				bodyFV := g.classFreeVarsRec(n.Children[1], visited)
+				for v := range valFV {
+					if v != n.Label {
+						out[v] = true
+					}
+				}
+				for v := range bodyFV {
+					if v != n.Label {
+						out[v] = true
+					}
+				}
+			}
+		default:
+			for _, c := range n.Children {
+				for v := range g.classFreeVarsRec(c, visited) {
+					out[v] = true
+				}
+			}
+		}
+	}
+	return out
+}
+
+// Subst performs capture-avoiding substitution of `varName -> replClass` inside a single representative tree of `bodyClass`.
+// Returns InvalidClass if substitution cannot be completed safely (e.g. opaque node containing varName or cycle).
+func (g *EGraph) Subst(bodyClass EClassID, varName string, replClass EClassID) EClassID {
+	replFV := g.ClassFreeVars(replClass)
+	visited := make(map[EClassID]bool)
+	return g.substRec(g.Find(bodyClass), varName, g.Find(replClass), replFV, visited, 0)
+}
+
+func (g *EGraph) substRec(id EClassID, varName string, replClass EClassID, replFV map[string]bool, visited map[EClassID]bool, depth int) EClassID {
+	if depth > 40 || g.NodeCount >= g.MaxNodes {
+		return InvalidClass
+	}
+	id = g.Find(id)
+	ec := g.classes[id]
+	if ec == nil || len(ec.Nodes) == 0 {
+		return InvalidClass
+	}
+	// Fast path: if varName does not occur free in id at all, return id unchanged!
+	if !g.ClassFreeVars(id)[varName] {
+		return id
+	}
+	if visited[id] {
+		return InvalidClass
+	}
+	visited[id] = true
+	defer delete(visited, id)
+
+	// Pick the smallest non-cyclic node in ec (prefer non-opaque).
+	var chosen *ENode
+	for i := range ec.Nodes {
+		n := &ec.Nodes[i]
+		if n.Op == OpOpaque {
+			if chosen == nil {
+				chosen = n
+			}
+			continue
+		}
+		if chosen == nil || chosen.Op == OpOpaque || len(n.Children) < len(chosen.Children) {
+			chosen = n
+		}
+	}
+	if chosen == nil {
+		return InvalidClass
+	}
+	n := *chosen
+
+	switch n.Op {
+	case OpIdent:
+		if n.Label == varName {
+			return replClass
+		}
+		return id
+	case OpOpaque:
+		// Cannot safely substitute inside an opaque textual chunk if varName is free inside it.
+		if fvs, ok := g.opaqueFreeVars[n.Label]; ok && fvs[varName] {
+			return InvalidClass
+		}
+		return id
+	case OpLam:
+		if len(n.Children) != 1 {
+			return InvalidClass
+		}
+		param := n.Label
+		if param == varName {
+			return id // shadowed
+		}
+		body := n.Children[0]
+		if replFV[param] {
+			// Alpha-rename param to avoid capture!
+			fresh := g.FreshVar(param)
+			freshID := g.Add(ENode{Op: OpIdent, Label: fresh})
+			renamedBody := g.substRec(body, param, freshID, map[string]bool{fresh: true}, visited, depth+1)
+			if renamedBody == InvalidClass {
+				return InvalidClass
+			}
+			param = fresh
+			body = renamedBody
+		}
+		newBody := g.substRec(body, varName, replClass, replFV, visited, depth+1)
+		if newBody == InvalidClass {
+			return InvalidClass
+		}
+		return g.Add(ENode{Op: OpLam, Label: param, Children: []EClassID{newBody}})
+	case OpLet:
+		if len(n.Children) != 2 {
+			return InvalidClass
+		}
+		bound := n.Label
+		if bound == varName {
+			return id // shadowed in recursive Nix let
+		}
+		val, body := n.Children[0], n.Children[1]
+		if replFV[bound] {
+			fresh := g.FreshVar(bound)
+			freshID := g.Add(ENode{Op: OpIdent, Label: fresh})
+			rVal := g.substRec(val, bound, freshID, map[string]bool{fresh: true}, visited, depth+1)
+			rBody := g.substRec(body, bound, freshID, map[string]bool{fresh: true}, visited, depth+1)
+			if rVal == InvalidClass || rBody == InvalidClass {
+				return InvalidClass
+			}
+			bound = fresh
+			val = rVal
+			body = rBody
+		}
+		newVal := g.substRec(val, varName, replClass, replFV, visited, depth+1)
+		newBody := g.substRec(body, varName, replClass, replFV, visited, depth+1)
+		if newVal == InvalidClass || newBody == InvalidClass {
+			return InvalidClass
+		}
+		return g.Add(ENode{Op: OpLet, Label: bound, Children: []EClassID{newVal, newBody}})
+	default:
+		if len(n.Children) == 0 {
+			return id
+		}
+		newChildren := make([]EClassID, len(n.Children))
+		for i, c := range n.Children {
+			sc := g.substRec(c, varName, replClass, replFV, visited, depth+1)
+			if sc == InvalidClass {
+				return InvalidClass
+			}
+			newChildren[i] = sc
+		}
+		return g.Add(ENode{Op: n.Op, Label: n.Label, Children: newChildren})
+	}
+}
+
+// CountVarOccurrences counts lexical occurrences of varName in the simplest representative of id.
+// Returns -1 if variable might appear inside an opaque node or under a cycle.
+func (g *EGraph) CountVarOccurrences(id EClassID, varName string) int {
+	visited := make(map[EClassID]bool)
+	return g.countVarRec(g.Find(id), varName, visited, 0)
+}
+
+func (g *EGraph) countVarRec(id EClassID, varName string, visited map[EClassID]bool, depth int) int {
+	if depth > 40 {
+		return -1
+	}
+	id = g.Find(id)
+	ec := g.classes[id]
+	if ec == nil || len(ec.Nodes) == 0 {
+		return -1
+	}
+	if visited[id] {
+		return -1
+	}
+	visited[id] = true
+	defer delete(visited, id)
+
+	n := ec.Nodes[0]
+	switch n.Op {
+	case OpIdent:
+		if n.Label == varName {
+			return 1
+		}
+		return 0
+	case OpOpaque:
+		if fvs, ok := g.opaqueFreeVars[n.Label]; ok && fvs[varName] {
+			return -1
+		}
+		return 0
+	case OpLam:
+		if n.Label == varName {
+			return 0
+		}
+		// Inside a lambda, a use may execute 0..many times! Mark as >= 2 if present.
+		sub := g.countVarRec(n.Children[0], varName, visited, depth+1)
+		if sub < 0 {
+			return -1
+		}
+		if sub > 0 {
+			return 2
+		}
+		return 0
+	case OpLet:
+		if n.Label == varName {
+			return 0
+		}
+		c1 := g.countVarRec(n.Children[0], varName, visited, depth+1)
+		c2 := g.countVarRec(n.Children[1], varName, visited, depth+1)
+		if c1 < 0 || c2 < 0 {
+			return -1
+		}
+		return c1 + c2
+	default:
+		total := 0
+		for _, c := range n.Children {
+			sub := g.countVarRec(c, varName, visited, depth+1)
+			if sub < 0 {
+				return -1
+			}
+			total += sub
+		}
+		return total
+	}
+}

@@ -283,6 +283,7 @@ type dataReadFact struct {
 type fileGraphFacts struct {
 	Imports   []importCallFact
 	DataReads []dataReadFact
+	Interproc interprocGraphFacts
 }
 
 func collectFileGraphFacts(f *nixparse.File, supp *suppressions) fileGraphFacts {
@@ -430,6 +431,7 @@ func collectFileGraphFacts(f *nixparse.File, supp *suppressions) fileGraphFacts 
 		}
 		return true
 	})
+	facts.Interproc = collectInterprocGraphFacts(f, supp)
 	return facts
 }
 
@@ -554,5 +556,7 @@ func analyzeCrossFileGraph(results []FileResult, opts Options) []Diagnostic {
 			}
 		}
 	}
+	// PERF240 & PERF241: Whole-program cross-file inter-procedural summary & heavy-module analysis.
+	diags = append(diags, analyzeCrossFileInterproc(results, opts)...)
 	return diags
 }

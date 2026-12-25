@@ -63,3 +63,52 @@ func TestCompareImprovementAndRegressionGates(t *testing.T) {
 		t.Fatalf("expected REGRESSED with 2 gate failures, got %+v", reg)
 	}
 }
+
+func TestCompareFunctionPrimOpAndDominatorDeltas(t *testing.T) {
+	base := &profile.ProfileResult{
+		WallMs: 500,
+		Derived: profile.DerivedStats{
+			TopFunctions: []profile.HotFunctionCall{
+				{Display: "util.nix:10:1 (slowMerge)", Count: 5000},
+			},
+		},
+		NixStats: &profile.NixStats{
+			PrimOps: map[string]int64{"foldl'": 100, "concatLists": 20},
+		},
+		Flamegraph: &profile.FlamegraphSummary{
+			Dominators: []profile.DominatorChokePoint{
+				{Display: "util.nix:10:1:slowMerge", RetainedPct: 65.0},
+			},
+		},
+	}
+	cand := &profile.ProfileResult{
+		WallMs: 120,
+		Derived: profile.DerivedStats{
+			TopFunctions: []profile.HotFunctionCall{
+				{Display: "util.nix:10:1 (slowMerge)", Count: 50},
+			},
+		},
+		NixStats: &profile.NixStats{
+			PrimOps: map[string]int64{"foldl'": 0, "listToAttrs": 100},
+		},
+		Flamegraph: &profile.FlamegraphSummary{
+			Dominators: []profile.DominatorChokePoint{
+				{Display: "util.nix:10:1:slowMerge", RetainedPct: 5.0},
+			},
+		},
+	}
+	res := Compare(base, cand, Thresholds{})
+	if len(res.FunctionDeltas) == 0 || res.FunctionDeltas[0].Delta != -4950 {
+		t.Fatalf("expected function delta -4950, got %+v", res.FunctionDeltas)
+	}
+	if len(res.PrimOpDeltas) < 2 {
+		t.Fatalf("expected primop deltas, got %+v", res.PrimOpDeltas)
+	}
+	if len(res.DominatorChanges) != 1 || res.DominatorChanges[0].DeltaPctPts != -60.0 {
+		t.Fatalf("expected dominator shift -60.0pp, got %+v", res.DominatorChanges)
+	}
+	md := FormatLLM(res)
+	if !strings.Contains(md, "Call-Graph Dominator Shifts") || !strings.Contains(md, "Exact Function Call-Count Deltas") || !strings.Contains(md, "Exact PrimOp Call-Count Deltas") {
+		t.Fatalf("expected new comparison sections in markdown:\n%s", md)
+	}
+}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 )
@@ -37,5 +38,20 @@ func TestCLILintAndRulesExitCodes(t *testing.T) {
 	}
 	if code := run([]string{"lint", badFile}); code != 0 {
 		t.Fatalf("expected clean lint exit 0 after -fix, got %d", code)
+	}
+
+	// Superopt CLI smoke test
+	if code := run([]string{"superopt", "-format", "json", "-expr", `builtins.map (x: x.foo) (builtins.filter (x: x ? foo) objs)`}); code != 0 {
+		t.Fatalf("superopt -expr exited %d", code)
+	}
+
+	// Complexity CLI smoke test (requires nix-instantiate; skipped inside pure Nix build sandbox)
+	if _, err := exec.LookPath("nix-instantiate"); err == nil {
+		if code := run([]string{"complexity", "-format", "json", "-sizes", "20,40,80", "-fail-superlinear", "-expr", `n: let xs = builtins.genList (i: i) n; in builtins.foldl' (acc: x: acc ++ [ x ]) [ ] xs`}); code != 1 {
+			t.Fatalf("expected complexity -fail-superlinear exit 1 on O(N^2) expr, got %d", code)
+		}
+		if code := run([]string{"complexity", "-format", "json", "-sizes", "20,40,80", "-fail-superlinear", "-expr", `n: let xs = builtins.genList (i: i) n; in builtins.map (x: x) xs`}); code != 0 {
+			t.Fatalf("expected complexity -fail-superlinear exit 0 on O(N) expr, got %d", code)
+		}
 	}
 }

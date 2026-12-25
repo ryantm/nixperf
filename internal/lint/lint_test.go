@@ -1234,6 +1234,11 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF238",
 			expr: `let xss = [ [ 1 2 ] [ 3 4 ] ]; xs = [ 1 2 3 ]; in [ (builtins.elem 3 (builtins.concatLists xss)) (builtins.elem 9 (builtins.concatLists xss)) (builtins.any (x: x > 3) (builtins.concatLists xss)) (builtins.all (x: x > 0) (builtins.concatLists xss)) (builtins.elem 4 (builtins.concatMap (x: [ x (x * 2) ]) xs)) (builtins.any (y: y == 6) (builtins.concatMap (x: [ x (x * 2) ]) xs)) (builtins.all (y: y > 0) (builtins.concatMap (x: [ x (x * 2) ]) xs)) ]`,
 		},
+		{
+			name: "PERF239_egraph_multi_step_fusion",
+			rule: "PERF239",
+			expr: `({ lib }: let objs = [ { foo = 1; } { bar = 2; } { foo = 3; } ]; xs = [ 1 2 3 4 5 ]; in [ (builtins.concatMap (x: lib.optional (x ? foo) x.foo) objs) (builtins.length (builtins.filter (x: x > 5) (lib.reverseList (builtins.map (y: y * 2) xs))) > 0) (lib.pipe xs [ (builtins.map (y: y + 1)) lib.reverseList (builtins.filter (x: x > 4)) builtins.length ] > 0) ]) { lib = { reverseList = l: let n = builtins.length l; in builtins.genList (i: builtins.elemAt l (n - 1 - i)) n; optional = c: v: if c then [ v ] else [ ]; pipe = v: fns: builtins.foldl' (x: f: f x) v fns; }; }`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {
@@ -2464,8 +2469,8 @@ func TestParallelLintSpeedRealCorpus(t *testing.T) {
 
 func TestCatalogIntegrityAndCrossRuleDedup(t *testing.T) {
 	rules := Catalog()
-	if len(rules) < 238 {
-		t.Fatalf("expected at least 238 rules, got %d", len(rules))
+	if len(rules) < 242 {
+		t.Fatalf("expected at least 242 rules, got %d", len(rules))
 	}
 	seenID := make(map[string]bool, len(rules))
 	seenName := make(map[string]bool, len(rules))
@@ -2716,5 +2721,73 @@ func TestPLTProgramAnalyses(t *testing.T) {
 	}
 	if diags := lintString(t, `let add = acc: x: acc + x; in builtins.foldl' add 0 xs`); hasRule(diags, "PERF237") {
 		t.Errorf("unexpected PERF237 on numeric addition helper: %+v", diags)
+	}
+
+	// PERF239: E-Graph multi-step fusion (must trigger on map-filter-concatMap fusion & multi-step pipe deforestation, NOT plain pipe!)
+	if diags := lintString(t, `builtins.map (x: x * 2) (builtins.filter (x: x > 0) xs)`); !hasRule(diags, "PERF239") {
+		t.Errorf("expected PERF239 on map-filter-concatMap fusion: %+v", diags)
+	}
+	if diags := lintString(t, `lib.pipe xs [ (builtins.map (y: y * 2)) lib.reverseList (builtins.filter (x: x > 5)) builtins.length ] > 0`); !hasRule(diags, "PERF239") {
+		t.Errorf("expected PERF239 on multi-step lib.pipe deforestation: %+v", diags)
+	}
+	if diags := lintString(t, `lib.pipe x [ f g h ]`); hasRule(diags, "PERF239") {
+		t.Errorf("unexpected PERF239 on plain stylistic lib.pipe without fusion: %+v", diags)
+	}
+
+	// PERF240: Cross-file inter-procedural quadratic fold summary propagation
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "util.nix"), []byte(`{ mergeStep = acc: x: acc // x; }`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.nix"), []byte(`let util = import ./util.nix; in builtins.foldl' util.mergeStep { } items`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res240, err := RunPaths([]string{dir}, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasRule(res240.Diagnostics, "PERF240") {
+		t.Errorf("expected PERF240 for cross-file quadratic fold helper, got %+v", res240.Diagnostics)
+	}
+
+	// PERF241: Cross-file unshared parameterized import of heavy I/O module
+	dir2 := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir2, "heavy.nix"), []byte(`{ lib }: lib.importJSON ./data.json`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir2, "a.nix"), []byte(`{ lib }: import ./heavy.nix { inherit lib; }`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir2, "b.nix"), []byte(`{ lib }: import ./heavy.nix { inherit lib; }`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res241, err := RunPaths([]string{dir2}, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasRule(res241.Diagnostics, "PERF241") {
+		t.Errorf("expected PERF241 for repeated parameterized import of heavy I/O module, got %+v", res241.Diagnostics)
+	}
+
+	// PERF242: NixOS module eager top-level I/O referenced in imports
+	modBad := `{ config, lib, ... }:
+let files = builtins.readDir ./mods;
+in {
+  imports = map (f: ./mods + "/${f}") (builtins.attrNames files);
+  options.my.enable = lib.mkEnableOption "my";
+  config = lib.mkIf config.my.enable { };
+}`
+	if diags := lintString(t, modBad); !hasRule(diags, "PERF242") {
+		t.Errorf("expected PERF242 on NixOS module eager readDir in imports: %+v", diags)
+	}
+	modGood := `{ config, lib, ... }:
+let files = builtins.readDir ./mods;
+in {
+  imports = [ ./mods/a.nix ];
+  options.my.enable = lib.mkEnableOption "my";
+  config = lib.mkIf config.my.enable { env = files; };
+}`
+	if diags := lintString(t, modGood); hasRule(diags, "PERF242") {
+		t.Errorf("unexpected PERF242 when readDir is only used lazily inside mkIf config: %+v", diags)
 	}
 }

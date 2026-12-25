@@ -242,3 +242,7 @@
 | [PERF236](#perf236) | `taint-repo-root-or-ifd` | warning | io | no | Abstract taint propagation detected indirect unfiltered repo-root `src` or hidden Import From Derivation (IFD) |
 | [PERF237](#perf237) | `interprocedural-quadratic-fold` | error | complexity | no | Inter-procedural quadratic fold via `let`-bound step helper (`++`, `//`, `+`, or `recursiveUpdate`) |
 | [PERF238](#perf238) | `catamorphism-quantifier-concat-fusion` | warning | evaluation | yes | `elem`/`any`/`all` over `concatLists`/`concatMap` flattens the entire list instead of short-circuiting per sublist |
+| [PERF239](#perf239) | `egraph-multi-step-fusion` | warning | evaluation | yes | Equality saturation (E-Graph) discovered a multi-step algebraic fusion or deforestation rewrite |
+| [PERF240](#perf240) | `cross-file-interprocedural-quadratic-fold` | error | complexity | no | Cross-file inter-procedural quadratic fold via imported step helper (`++`, `//`, `recursiveUpdate`) |
+| [PERF241](#perf241) | `cross-file-unshared-heavy-module-call` | warning | io | no | Repeated parameterized `import` of a heavy I/O or JSON/TOML-parsing `.nix` module |
+| [PERF242](#perf242) | `nixos-module-eager-top-level-io` | warning | io | no | NixOS module forces eager filesystem/JSON/TOML I/O unconditionally inside top-level `imports` |

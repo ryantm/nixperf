@@ -11,10 +11,12 @@ import (
 	"time"
 
 	"github.com/ryantm/nixperf/internal/compare"
+	"github.com/ryantm/nixperf/internal/complexity"
 	"github.com/ryantm/nixperf/internal/lint"
 	"github.com/ryantm/nixperf/internal/nixparse"
 	"github.com/ryantm/nixperf/internal/optimize"
 	"github.com/ryantm/nixperf/internal/profile"
+	"github.com/ryantm/nixperf/internal/superopt"
 )
 
 const version = "0.1.0"
@@ -37,6 +39,10 @@ func run(args []string) int {
 		return cmdCompare(args[1:])
 	case "optimize":
 		return cmdOptimize(args[1:])
+	case "superopt":
+		return cmdSuperopt(args[1:])
+	case "complexity":
+		return cmdComplexity(args[1:])
 	case "rules":
 		return cmdRules(args[1:])
 	case "version", "-v", "--version":
@@ -60,9 +66,11 @@ Usage:
 
 Commands:
   lint       Ultra-fast static linter & deterministic auto-fixer for pathological Nix patterns (CI-ready)
-  profile    Profile Nix evaluation (time, CPU, peak RSS, GC, flamegraph, call trace) with LLM-digestible output
+  profile    Profile Nix evaluation (time, CPU, peak RSS, GC, flamegraph, dominators, call trace) with LLM-digestible output
   optimize   Combined profile + static lint with runtime-to-code hotspot correlation for LLMs
-  compare    Diff two profile JSON snapshots with optional CI regression gates
+  superopt   E-Graph equality-saturation superoptimizer with calibrated Nix cost model & live verification
+  complexity Deterministic empirical Big-O scaling profiler pinpointing O(N^2)/O(b^N) functions & primops
+  compare    Diff two profile JSON snapshots (metrics, function/primop deltas, dominators) with CI regression gates
   rules      List and document all pathological Nix lint rules
   version    Print nixperf version
 
@@ -554,6 +562,154 @@ func cmdRules(args []string) int {
 	default:
 		fmt.Fprintf(os.Stderr, "nixperf rules: unknown format %q\n", *format)
 		return 2
+	}
+	return 0
+}
+
+func cmdSuperopt(args []string) int {
+	fs := flag.NewFlagSet("superopt", flag.ContinueOnError)
+	expr := fs.String("expr", "", "Single Nix expression to superoptimize")
+	prelude := fs.String("prelude", "", "Optional Nix prelude (e.g. `let xs = ...; in`) used with -verify")
+	format := fs.String("format", "llm", "Output format: text, llm, json")
+	verify := fs.Bool("verify", false, "Run live nix-instantiate semantic equivalence check & NIX_SHOW_STATS benchmark (with -expr)")
+	explain := fs.Bool("explain", true, "Show algebraic E-Graph derivation chain")
+	fix := fs.Bool("fix", false, "Apply discovered superoptimizations in place (with round-trip parse verification)")
+	fixDryRun := fs.Bool("fix-dry-run", false, "Preview unified diffs without modifying files")
+	showDiff := fs.Bool("diff", false, "Print unified diffs for optimizations")
+	minDrop := fs.Float64("min-drop", 50.0, "Minimum calibrated evaluator cost drop to report")
+	maxIters := fs.Int("max-iters", 12, "Maximum E-Graph saturation iterations")
+	maxNodes := fs.Int("max-nodes", 2500, "Maximum E-Graph nodes per site")
+	var excludes multiFlag
+	fs.Var(&excludes, "exclude", "Directory or glob pattern to exclude (repeatable)")
+
+	fs.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Usage: nixperf superopt [flags] [paths...]\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+
+	rep, err := superopt.Run(context.Background(), superopt.Options{
+		Expr:          *expr,
+		Prelude:       *prelude,
+		Paths:         fs.Args(),
+		Excludes:      excludes,
+		MaxIterations: *maxIters,
+		MaxNodes:      *maxNodes,
+		MinCostDrop:   *minDrop,
+		Verify:        *verify,
+		Explain:       *explain,
+		Fix:           *fix,
+		FixDryRun:     *fixDryRun,
+		ShowDiff:      *showDiff,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "nixperf superopt: %v\n", err)
+		return 2
+	}
+
+	switch strings.ToLower(*format) {
+	case "text":
+		fmt.Print(superopt.FormatText(rep, *explain))
+	case "llm", "md", "markdown":
+		fmt.Print(superopt.FormatLLM(rep, *explain))
+	case "json":
+		out, err := superopt.FormatJSON(rep)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "nixperf superopt: %v\n", err)
+			return 2
+		}
+		fmt.Print(out)
+	default:
+		fmt.Fprintf(os.Stderr, "nixperf superopt: unknown format %q\n", *format)
+		return 2
+	}
+	return 0
+}
+
+func cmdComplexity(args []string) int {
+	fs := flag.NewFlagSet("complexity", flag.ContinueOnError)
+	expr := fs.String("expr", "", "Nix function of N to sweep, e.g. `n: ...`")
+	file := fs.String("file", "", "Nix file evaluating to a function of N")
+	attr := fs.String("attr", "", "Optional attribute inside -file")
+	sizesStr := fs.String("sizes", "20,40,80,160", "Comma-separated input sizes N to sweep (at least 3)")
+	strict := fs.Bool("strict", true, "Pass --strict to nix-instantiate")
+	impure := fs.Bool("impure", false, "Pass --impure to nix eval")
+	topN := fs.Int("top", 15, "Maximum number of superlinear functions to display")
+	format := fs.String("format", "llm", "Output format: llm, json")
+	failSuper := fs.Bool("fail-superlinear", false, "Exit 1 if any superlinear (O(N^2)+ / exponential) scaling is detected")
+	timeoutSec := fs.Int("timeout", 0, "Timeout in seconds (0 = none)")
+
+	fs.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Usage: nixperf complexity [flags] [installable]\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+
+	var sizes []int
+	for _, tok := range strings.Split(*sizesStr, ",") {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			continue
+		}
+		var v int
+		if _, err := fmt.Sscanf(tok, "%d", &v); err != nil || v <= 0 {
+			fmt.Fprintf(os.Stderr, "nixperf complexity: invalid size %q\n", tok)
+			return 2
+		}
+		sizes = append(sizes, v)
+	}
+
+	installable := ""
+	if fs.NArg() > 0 {
+		installable = fs.Arg(0)
+	}
+	if *expr == "" && *file == "" && installable == "" {
+		fmt.Fprintf(os.Stderr, "nixperf complexity: provide -expr, -file, or an installable\n")
+		return 2
+	}
+
+	rep, err := complexity.Run(context.Background(), complexity.Options{
+		Expr:        *expr,
+		File:        *file,
+		Attr:        *attr,
+		Installable: installable,
+		Sizes:       sizes,
+		Strict:      *strict,
+		Impure:      *impure,
+		TopN:        *topN,
+		Timeout:     time.Duration(*timeoutSec) * time.Second,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "nixperf complexity: %v\n", err)
+		return 2
+	}
+
+	switch strings.ToLower(*format) {
+	case "llm", "md", "markdown":
+		fmt.Print(complexity.FormatLLM(rep))
+	case "json":
+		out, err := complexity.FormatJSON(rep)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "nixperf complexity: %v\n", err)
+			return 2
+		}
+		fmt.Print(out)
+	default:
+		fmt.Fprintf(os.Stderr, "nixperf complexity: unknown format %q\n", *format)
+		return 2
+	}
+	if *failSuper && rep.HasSuperlinear {
+		return 1
 	}
 	return 0
 }

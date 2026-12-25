@@ -72,8 +72,9 @@ type ProfileResult struct {
 	Derived       DerivedStats       `json:"derived"`
 	Flamegraph    *FlamegraphSummary `json:"flamegraph,omitempty"`
 	CallTrace     *CallTraceSummary  `json:"call_trace,omitempty"`
-	Anomalies     []Anomaly          `json:"anomalies"`
-	MultiRun      *MultiRunStats     `json:"multi_run,omitempty"`
+	Anomalies      []Anomaly          `json:"anomalies"`
+	MemoCandidates []MemoCandidate    `json:"memo_candidates,omitempty"`
+	MultiRun       *MultiRunStats     `json:"multi_run,omitempty"`
 	StdoutPreview string             `json:"stdout_preview,omitempty"`
 	StderrPreview string             `json:"stderr_preview,omitempty"`
 }
@@ -177,6 +178,7 @@ func Run(ctx context.Context, opts Options) (*ProfileResult, error) {
 	}
 
 	chosen.Anomalies = DetectAnomalies(chosen)
+	chosen.MemoCandidates = ComputeMemoizationCandidates(chosen, opts.TopN)
 	return chosen, nil
 }
 

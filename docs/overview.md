@@ -6,10 +6,12 @@
 
 ## Features
 
-- **Ultra-Fast Static Linter & Auto-Fixer (`nixperf lint`)**: Hand-written Nix lexer/parser + parallel single-pass AST analyzer + cross-file/`flake.lock` pass scanning **>140 MiB/s**. Detects **238 pathological Nix patterns** ([Static Lint Rules](#rules)) across PLT program analysis (demand/deforestation, space-leak escape analysis, abstract taint, inter-procedural summaries, catamorphism fusion), evaluation, NixOS module system, flake/import/data graphs, store I/O, and derivation builds, with **182 multi-pass converged deterministic auto-fixes** (`-fix`, `-fix-dry-run`, `-diff`) and CI outputs (`text`, `llm`, `json`, `sarif`, `github`).
-- **LLM-Digestible Evaluation Traces (`nixperf profile`)**: Combines OS `getrusage` (wall time, user/sys CPU, peak RSS), Nix evaluator stats (`NIX_SHOW_STATS`, `NIX_COUNT_CALLS`), folded flamegraphs with user-code boundary attribution and recursion collapsing, optional nanosecond `--trace-function-calls`, and automatic runtime anomaly detection ([Runtime Anomalies](#anomalies)).
+- **Ultra-Fast Static Linter & Auto-Fixer (`nixperf lint`)**: Hand-written Nix lexer/parser + parallel single-pass AST analyzer + whole-program cross-file/`flake.lock` pass scanning **>140 MiB/s**. Detects **242 pathological Nix patterns** ([Static Lint Rules](#rules)) across PLT program analysis (E-Graph equality saturation, demand/deforestation, space-leak escape analysis, abstract taint, intra- & cross-file inter-procedural summaries, catamorphism fusion, NixOS module lazy-spine analysis), evaluation, NixOS module system, flake/import/data graphs, store I/O, and derivation builds, with **183 multi-pass converged deterministic auto-fixes** (`-fix`, `-fix-dry-run`, `-diff`) and CI outputs (`text`, `llm`, `json`, `sarif`, `github`).
+- **E-Graph Equality-Saturation Superoptimizer (`nixperf superopt`)**: Explores multi-step algebraic equivalences (deforestation, catamorphism fusion, `catAttrs`/`intersectAttrs`/`removeAttrs` synthesis, `lib.pipe` fusion, `mapAttrs` composition) under an empirically calibrated Nix C++ evaluator cost model, with optional live `nix-instantiate` semantic equivalence verification and `NIX_SHOW_STATS` benchmarking (`-verify`).
+- **Deterministic Empirical Complexity Profiler (`nixperf complexity`)**: Sweeps parameterized Nix expressions across input sizes $N$ using exact noiseless Nix evaluator counters (`NIX_SHOW_STATS`, `NIX_COUNT_CALLS`) to classify $O(1)$ / $O(\log N)$ / $O(N)$ / $O(N \log N)$ / $O(N^2)$ / $O(N^3)$ / $O(b^N)$ per function, primop, and global allocation bucket — pinpointing superlinear bottlenecks even on sub-50ms evaluations.
+- **LLM-Digestible Evaluation Traces (`nixperf profile`)**: Combines OS `getrusage` (wall time, user/sys CPU, peak RSS), Nix evaluator stats (`NIX_SHOW_STATS`, `NIX_COUNT_CALLS`), folded flamegraphs with user-code boundary attribution, **Call-Graph Dominator Choke-Points** (Cooper-Harvey-Kennedy iterative dominators), **Memoization ROI Candidates**, recursion collapsing, optional nanosecond `--trace-function-calls`, and automatic runtime anomaly detection ([Runtime Anomalies](#anomalies)).
 - **Combined Optimization Dossier (`nixperf optimize`)**: Profiles an evaluation, discovers touched user-code `.nix` files, lints them, correlates static anti-patterns directly with measured runtime hotspots, and runs profile-guided dynamic hotspot diagnostics (`PG001`–`PG014`) for patterns only costly at scale.
-- **Before/After Comparison & CI Gating (`nixperf compare`)**: Diffs two profile JSON snapshots with optional regression thresholds (`-max-time-regression`, `-max-rss-regression`, `-max-alloc-regression`).
+- **Before/After Comparison & CI Gating (`nixperf compare`)**: Diffs two profile JSON snapshots across global metrics, **exact per-function and per-primop call-count deltas**, **call-graph dominator shifts**, anomalies, and flamegraph hotspots with optional regression thresholds (`-max-time-regression`, `-max-rss-regression`, `-max-alloc-regression`).
 
 ## Quick Start
 
@@ -51,6 +53,6 @@ in x
 ## Documentation Index
 
 - [LLM Nix Optimization Workflow](#llm-workflow) — 4-step evidence-driven optimization loop for LLMs and humans.
-- [Static Lint Rules](#rules) — Complete reference for `PERF001`–`PERF218`, why each pattern is slow in Nix evaluation or builds, and how to fix it.
-- [Runtime Anomalies](#anomalies) — Complete reference for `RT001`–`RT025` detected during `nixperf profile`.
+- [Static Lint Rules](#rules) — Complete reference for `PERF001`–`PERF242`, why each pattern is slow in Nix evaluation or builds, and how to fix it.
+- [Runtime Anomalies](#anomalies) — Complete reference for `RT001`–`RT028` detected during `nixperf profile`.
 - Agent-friendly Markdown index: [`llms.txt`](llms.txt) and [`llms-full.txt`](llms-full.txt).

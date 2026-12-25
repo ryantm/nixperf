@@ -69,8 +69,10 @@ type FlamegraphSummary struct {
 	TopSelf         []HotspotEntry  `json:"top_self"`
 	TopInclusive    []HotspotEntry  `json:"top_inclusive"`
 	UserHotspots    []HotspotEntry  `json:"user_hotspots"`
-	TopFiles        []FileHotspot   `json:"top_files"`
-	TopCallPaths    []CallPathEntry `json:"top_call_paths"`
+	TopFiles        []FileHotspot         `json:"top_files"`
+	TopCallPaths    []CallPathEntry       `json:"top_call_paths"`
+	Dominators      []DominatorChokePoint `json:"dominators,omitempty"`
+	TopCallEdges    []CallEdgeEntry       `json:"top_call_edges,omitempty"`
 }
 
 // ParseFlamegraph aggregates Nix's folded stack output into an LLM-digestible summary.
@@ -102,6 +104,7 @@ func ParseFlamegraph(raw []byte, workDir string, freq int, topN int) *Flamegraph
 	files := make(map[string]*fileAgg)
 	paths := make(map[string]int64)
 	frameCache := make(map[string]FrameInfo)
+	cg := newCGBuilder()
 
 	getFrame := func(rawFrame string) FrameInfo {
 		if fi, ok := frameCache[rawFrame]; ok {
@@ -214,6 +217,7 @@ func ParseFlamegraph(raw []byte, workDir string, freq int, topN int) *Flamegraph
 		// Collapse recursive runs for clean LLM call path display.
 		collapsedPath := collapseStackForLLM(parsed)
 		paths[collapsedPath] += count
+		cg.addStack(parsed, count)
 	}
 
 	if summary.TotalSamples == 0 {
@@ -352,6 +356,7 @@ func ParseFlamegraph(raw []byte, workDir string, freq int, topN int) *Flamegraph
 		pathList = pathList[:min(10, topN)]
 	}
 	summary.TopCallPaths = pathList
+	summary.Dominators, summary.TopCallEdges = cg.computeDominators(min(12, topN))
 
 	return summary
 }
@@ -477,25 +482,30 @@ func attachSnippets(entries []HotspotEntry) {
 	fileCache := make(map[string][]string)
 	for i := range entries {
 		e := &entries[i]
-		if e.File == "" || e.Line <= 0 || strings.HasPrefix(e.File, "«") {
-			continue
-		}
-		lines, ok := fileCache[e.File]
-		if !ok {
-			raw, err := os.ReadFile(e.File)
-			if err != nil {
-				fileCache[e.File] = nil
-				continue
-			}
-			lines = strings.Split(string(raw), "\n")
-			fileCache[e.File] = lines
-		}
-		if len(lines) == 0 || e.Line > len(lines) {
-			continue
-		}
-		e.Snippet = strings.TrimSpace(lines[e.Line-1])
-		if len(e.Snippet) > 140 {
-			e.Snippet = e.Snippet[:137] + "..."
-		}
+		e.Snippet = lookupLineSnippet(e.File, e.Line, fileCache)
 	}
+}
+
+func lookupLineSnippet(file string, line int, fileCache map[string][]string) string {
+	if file == "" || line <= 0 || strings.HasPrefix(file, "«") {
+		return ""
+	}
+	lines, ok := fileCache[file]
+	if !ok {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			fileCache[file] = nil
+			return ""
+		}
+		lines = strings.Split(string(raw), "\n")
+		fileCache[file] = lines
+	}
+	if len(lines) == 0 || line > len(lines) {
+		return ""
+	}
+	s := strings.TrimSpace(lines[line-1])
+	if len(s) > 140 {
+		s = s[:137] + "..."
+	}
+	return s
 }
