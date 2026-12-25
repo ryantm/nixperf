@@ -206,3 +206,7 @@
 | [PERF200](#perf200) | `empty-collection-combinator` | info | memory | yes | Collection combinator on literal empty `[ ]` or `{ }` allocates scaffolding for a constant result |
 | [PERF201](#perf201) | `singleton-string-concat-strings-sep` | info | memory | yes | `concatStringsSep`/`concatStrings` on a single-element string list allocates a list unnecessarily |
 | [PERF202](#perf202) | `deprecated-override-derivation` | warning | nixpkgs | no | Deprecated `lib.overrideDerivation` or no-op `.override { }` / `.overrideAttrs { }` duplicates derivation evaluation |
+| [PERF203](#perf203) | `generators-to-json-wrapper` | info | evaluation | yes | `lib.generators.toJSON { } x` wraps `builtins.toJSON` in pure Nix |
+| [PERF204](#perf204) | `static-escape-regex-xml` | info | memory | yes | Static `lib.escapeRegex` or `lib.escapeXML` runs pure-Nix escaping at eval time |
+| [PERF205](#perf205) | `static-version-compare` | info | evaluation | yes | Static `lib.versionOlder` / `lib.versionAtLeast` on constant numeric versions |
+| [PERF206](#perf206) | `empty-builtin-partition-sort-groupby` | info | memory | yes | Trivial `builtins.partition`/`groupBy` on `[ ]` or `builtins.sort` on 0–1 element literals |

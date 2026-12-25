@@ -1088,6 +1088,26 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF201",
 			expr: `let lib = { concatStrings = builtins.concatStringsSep ""; }; name = "world"; in [ (builtins.concatStringsSep "," [ "hello-${name}" ]) (lib.concatStrings [ "plain" ]) ]`,
 		},
+		{
+			name: "PERF203_generators_toJSON_wrapper",
+			rule: "PERF203",
+			expr: `let lib = { generators = { toJSON = _: builtins.toJSON; }; }; in lib.generators.toJSON { } { a = 1; b = [ "x" ]; }`,
+		},
+		{
+			name: "PERF204_static_escapeRegex_escapeXML",
+			rule: "PERF204",
+			expr: `let lib = { escapeRegex = s: "a\\.b\\[0]"; escapeXML = s: "a &lt; b &amp; &quot;c&quot;"; }; in [ (lib.escapeRegex "a.b[0]") (lib.escapeXML "a < b & \"c\"") ]`,
+		},
+		{
+			name: "PERF205_static_versionOlder_versionAtLeast",
+			rule: "PERF205",
+			expr: `let lib = { versionOlder = a: b: builtins.compareVersions a b < 0; versionAtLeast = a: b: builtins.compareVersions a b >= 0; }; in [ (lib.versionOlder "1.2.3" "1.10.0") (lib.versionOlder "2.0" "1.9") (lib.versionOlder "1.0" "1.0.0") (lib.versionAtLeast "2.10.0" "2.2.0") (lib.versionAtLeast "1.2" "1.2") ]`,
+		},
+		{
+			name: "PERF206_empty_builtin_partition_sort_groupby",
+			rule: "PERF206",
+			expr: `let x = 42; in [ (builtins.partition (v: v > 0) [ ]) (builtins.groupBy (v: v) [ ]) (builtins.sort builtins.lessThan [ ]) (builtins.sort builtins.lessThan [ x ]) ]`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {
@@ -2084,6 +2104,26 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 	}
 	if diags := lintString(t, `pkg.overrideAttrs (old: { doCheck = false; })`); hasRule(diags, "PERF202") {
 		t.Errorf("unexpected PERF202 on non-empty overrideAttrs: %+v", diags)
+	}
+
+	// PERF203: non-empty config set must NOT trigger PERF203
+	if diags := lintString(t, `lib.generators.toJSON { x = 1; } val`); hasRule(diags, "PERF203") {
+		t.Errorf("unexpected PERF203 on non-empty config: %+v", diags)
+	}
+
+	// PERF204: dynamic string must NOT trigger PERF204
+	if diags := lintString(t, `lib.escapeXML s`); hasRule(diags, "PERF204") {
+		t.Errorf("unexpected PERF204 on dynamic string: %+v", diags)
+	}
+
+	// PERF205: pre-release / non-numeric version must NOT trigger PERF205
+	if diags := lintString(t, `lib.versionOlder "1.0-rc1" "1.0"`); hasRule(diags, "PERF205") {
+		t.Errorf("unexpected PERF205 on pre-release version: %+v", diags)
+	}
+
+	// PERF206: multi-element sort must NOT trigger PERF206
+	if diags := lintString(t, `builtins.sort builtins.lessThan [ 2 1 ]`); hasRule(diags, "PERF206") {
+		t.Errorf("unexpected PERF206 on 2-element sort: %+v", diags)
 	}
 }
 

@@ -488,9 +488,29 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 	if a.checkEmptyCollectionCombinator(app, fnName, shortFnName(fnName), args) {
 		return
 	}
-	// PERF199: identity `concatMap` / `concatMapStrings` / `concatMapStringsSep`
+	// PERF199: identity `concatMap`
 	if a.checkIdentityConcatMap(app, fnName, shortFnName(fnName), args) {
 		return
+	}
+	// PERF203: `lib.generators.toJSON { } x` -> `builtins.toJSON x`
+	if len(args) == 2 && (fnName == "lib.generators.toJSON" || fnName == "generators.toJSON") {
+		a.checkGeneratorsToJSONWrapper(app, fnName, args[0], args[1])
+	}
+	// PERF204: static `lib.escapeRegex` / `lib.escapeXML`
+	if len(args) == 1 && (fnName == "lib.escapeRegex" || fnName == "lib.strings.escapeRegex" || fnName == "strings.escapeRegex" || fnName == "escapeRegex" ||
+		fnName == "lib.escapeXML" || fnName == "lib.strings.escapeXML" || fnName == "strings.escapeXML" || fnName == "escapeXML") {
+		a.checkStaticEscapeRegexOrXML(app, fnName, shortFnName(fnName), args[0])
+	}
+	// PERF205: static `lib.versionOlder` / `lib.versionAtLeast`
+	if len(args) == 2 && (fnName == "lib.versionOlder" || fnName == "lib.strings.versionOlder" || fnName == "strings.versionOlder" || fnName == "versionOlder" ||
+		fnName == "lib.versionAtLeast" || fnName == "lib.strings.versionAtLeast" || fnName == "strings.versionAtLeast" || fnName == "versionAtLeast") {
+		a.checkStaticVersionCompare(app, fnName, shortFnName(fnName), args[0], args[1])
+	}
+	// PERF206: trivial `builtins.partition p [ ]`, `builtins.groupBy f [ ]`, `builtins.sort cmp [ ]` / `[ x ]`
+	if len(args) == 2 && (isBuiltinOrLib(fnName, "partition") || isBuiltinOrLib(fnName, "groupBy") || isBuiltinOrLib(fnName, "sort")) {
+		if a.checkEmptyBuiltinPartitionSortGroupBy(app, fnName, shortFnName(fnName), args[1]) {
+			return
+		}
 	}
 
 	// PERF001, PERF002, PERF003, PERF004, PERF013, PERF026, PERF028, PERF053, PERF055, PERF115 & PERF176: Fold rules
