@@ -1123,6 +1123,26 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF209",
 			expr: `[ (builtins.toJSON { }) (builtins.toJSON [ ]) (builtins.toJSON true) (builtins.toJSON null) (builtins.toJSON 42) (builtins.typeOf { a = 1; }) (builtins.typeOf [ 1 2 ]) ]`,
 		},
+		{
+			name: "PERF211_static_literal_list_slice",
+			rule: "PERF211",
+			expr: `let lib = { take = n: xs: builtins.genList (i: builtins.elemAt xs i) (if n < builtins.length xs then n else builtins.length xs); drop = n: xs: builtins.genList (i: builtins.elemAt xs (i + n)) (if n < builtins.length xs then builtins.length xs - n else 0); init = xs: builtins.genList (i: builtins.elemAt xs i) (builtins.length xs - 1); }; x = 10; in [ (lib.take 2 [ x 1 2 3 ]) (lib.take 9 [ x 1 ]) (lib.drop 2 [ x 1 2 3 ]) (lib.drop 9 [ x 1 ]) (lib.init [ x 1 2 ]) ]`,
+		},
+		{
+			name: "PERF212_trivial_naturalSort_sortOn",
+			rule: "PERF212",
+			expr: `let lib = { naturalSort = xs: xs; sortOn = f: xs: xs; }; x = "a"; in [ (lib.naturalSort [ ]) (lib.naturalSort [ x ]) (lib.sortOn (v: v) [ ]) (lib.sortOn (v: v) [ x ]) ]`,
+		},
+		{
+			name: "PERF213_empty_zipAttrs_toShellVars",
+			rule: "PERF213",
+			expr: `let lib = { zipAttrs = xs: { }; zipAttrsWith = f: xs: { }; toShellVars = s: ""; }; in [ (lib.zipAttrs [ ]) (lib.zipAttrsWith (n: vs: vs) [ ]) (lib.toShellVars { }) ]`,
+		},
+		{
+			name: "PERF214_static_charToInt",
+			rule: "PERF214",
+			expr: `let lib = { strings = { charToInt = c: if c == "A" then 65 else 97; }; }; in [ (lib.strings.charToInt "A") (lib.strings.charToInt "a") ]`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {
@@ -2168,6 +2188,29 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 	}
 	if diags := lintString(t, `builtins.trace "hi" 1`); hasRule(diags, "PERF210") {
 		t.Errorf("unexpected PERF210 on top-level trace: %+v", diags)
+	}
+
+	// PERF211: take 0 belongs to PERF076, empty init throws -> must NOT trigger PERF211
+	if diags := lintString(t, `lib.take 0 [ 1 2 ]`); hasRule(diags, "PERF211") {
+		t.Errorf("unexpected PERF211 on take 0: %+v", diags)
+	}
+	if diags := lintString(t, `lib.init [ ]`); hasRule(diags, "PERF211") {
+		t.Errorf("unexpected PERF211 on empty init: %+v", diags)
+	}
+
+	// PERF212: multi-element naturalSort must NOT trigger PERF212
+	if diags := lintString(t, `lib.naturalSort [ "b" "a" ]`); hasRule(diags, "PERF212") {
+		t.Errorf("unexpected PERF212 on 2-element naturalSort: %+v", diags)
+	}
+
+	// PERF213: non-empty toShellVars must NOT trigger PERF213
+	if diags := lintString(t, `lib.toShellVars { A = "1"; }`); hasRule(diags, "PERF213") {
+		t.Errorf("unexpected PERF213 on non-empty toShellVars: %+v", diags)
+	}
+
+	// PERF214: multi-char string must NOT trigger PERF214
+	if diags := lintString(t, `lib.strings.charToInt "AB"`); hasRule(diags, "PERF214") {
+		t.Errorf("unexpected PERF214 on 2-char string: %+v", diags)
 	}
 }
 

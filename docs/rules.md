@@ -214,3 +214,7 @@
 | [PERF208](#perf208) | `static-base-name-and-dir-of` | info | memory | yes | `builtins.baseNameOf` / `builtins.dirOf` on a constant path string |
 | [PERF209](#perf209) | `static-to-json-and-typeof-literal` | info | memory | yes | Trivial `builtins.toJSON` on constants or `builtins.typeOf` on container literals |
 | [PERF210](#perf210) | `unpinned-get-flake-and-trace-in-loop` | warning | evaluation | no | Unlocked remote `builtins.getFlake` or `builtins.trace` inside a traversal loop |
+| [PERF211](#perf211) | `static-literal-list-slice` | info | memory | yes | Static `lib.take`/`lib.drop`/`lib.init` on a literal list runs `genList`/`elemAt` at eval time |
+| [PERF212](#perf212) | `trivial-natural-sort-and-sort-on` | info | memory | yes | `lib.naturalSort` / `lib.sortOn` on a 0–1 element literal list |
+| [PERF213](#perf213) | `empty-zip-attrs-and-shell-vars` | info | memory | yes | `lib.zipAttrs [ ]` / `lib.zipAttrsWith f [ ]` / `lib.toShellVars { }` on empty literals |
+| [PERF214](#perf214) | `static-char-to-int` | info | memory | yes | `lib.strings.charToInt` on a constant ASCII character literal |

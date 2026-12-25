@@ -532,6 +532,24 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		(len(args) >= 1 && (fnName == "lib.traceVal" || fnName == "lib.traceValSeq" || fnName == "lib.traceValSeqN" || fnName == "lib.debug.traceVal")) {
 		a.checkTraceInLoop(app, fnName)
 	}
+	// PERF212: trivial `lib.naturalSort` / `lib.sortOn`
+	if len(args) == 1 && (fnName == "lib.naturalSort" || fnName == "lib.lists.naturalSort" || fnName == "lists.naturalSort" || fnName == "naturalSort") {
+		a.checkTrivialNaturalSortOrSortOn(app, fnName, "naturalSort", args[0])
+	}
+	if len(args) == 2 && (fnName == "lib.sortOn" || fnName == "lib.lists.sortOn" || fnName == "lists.sortOn" || fnName == "sortOn") {
+		a.checkTrivialNaturalSortOrSortOn(app, fnName, "sortOn", args[1])
+	}
+	// PERF213: empty `lib.zipAttrs [ ]` / `lib.zipAttrsWith f [ ]` / `lib.toShellVars { }`
+	switch shortFnName(fnName) {
+	case "zipAttrs", "zipAttrsWith", "toShellVars":
+		if fnName == shortFnName(fnName) || strings.HasPrefix(fnName, "lib.") || strings.HasPrefix(fnName, "attrsets.") || strings.HasPrefix(fnName, "strings.") {
+			a.checkEmptyZipAttrsOrShellVars(app, fnName, shortFnName(fnName), args)
+		}
+	}
+	// PERF214: static `lib.strings.charToInt "A"`
+	if len(args) == 1 && (fnName == "lib.strings.charToInt" || fnName == "strings.charToInt" || fnName == "lib.charToInt" || fnName == "charToInt") {
+		a.checkStaticCharToInt(app, fnName, args[0])
+	}
 
 	// PERF001, PERF002, PERF003, PERF004, PERF013, PERF026, PERF028, PERF053, PERF055, PERF115 & PERF176: Fold rules
 	if len(args) == 3 && isFoldFn(fnName) {
@@ -605,12 +623,15 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkLibAndOr(app, fnName, shortFnName(fnName), args[0], args[1])
 	}
 
-	// PERF076 & PERF132: `lib.take 0 xs` / `lib.drop 0 xs` / `lib.drop 1 xs` / `lib.sublist start 0 xs` / `lib.removePrefix "" s`
+	// PERF076, PERF132 & PERF211: `lib.take` / `lib.drop` / `lib.init`
 	if len(args) == 2 && (isBuiltinOrLib(fnName, "take") || isBuiltinOrLib(fnName, "drop")) {
 		a.checkZeroTakeOrDrop(app, shortFnName(fnName), args[0], args[1])
-		if shortFnName(fnName) == "drop" {
+		if !a.checkStaticLiteralListSlice(app, fnName, shortFnName(fnName), args) && shortFnName(fnName) == "drop" {
 			a.checkLibDropOne(app, fnName, args[0], args[1])
 		}
+	}
+	if len(args) == 1 && (fnName == "lib.init" || fnName == "lib.lists.init" || fnName == "lists.init" || fnName == "init") {
+		a.checkStaticLiteralListSlice(app, fnName, "init", args)
 	}
 	if len(args) == 2 && (fnName == "lib.removePrefix" || fnName == "lib.strings.removePrefix" || fnName == "strings.removePrefix" || (fnName == "removePrefix" && a.withDepth > 0) ||
 		fnName == "lib.removeSuffix" || fnName == "lib.strings.removeSuffix" || fnName == "strings.removeSuffix" || (fnName == "removeSuffix" && a.withDepth > 0)) {
