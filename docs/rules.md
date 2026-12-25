@@ -1,6 +1,6 @@
 # Static Lint Rules {#rules}
 
-`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **168 pathological Nix performance rules** (`PERF001`–`PERF168`), 122 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
+`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **171 pathological Nix performance rules** (`PERF001`–`PERF171`), 124 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
 
 | Rule | Slug | Severity | Category | Auto-Fix | Summary |
 | --- | --- | --- | --- | --- | --- |
@@ -172,3 +172,6 @@
 | [PERF166](#perf166) | `filter-attrs-has-attr-over-intersect` | warning | complexity | yes | `lib.filterAttrs` testing `other ? ${k}` / `hasAttr k other` instead of C++ `intersectAttrs`/`removeAttrs` |
 | [PERF167](#perf167) | `gen-attrs-small-static-list` | warning | memory | yes | `lib.genAttrs` on a small static string list allocates `{ name; value; }` pairs and runs `listToAttrs` |
 | [PERF168](#perf168) | `compose-many-extensions-trivial` | info | nixpkgs | yes | `lib.composeManyExtensions` on 0 or 1 overlay adds pure-Nix `foldr` wrapper overhead |
+| [PERF169](#perf169) | `chained-package-override` | warning | nixpkgs | no | Chained `.overrideAttrs` or `.override` calls re-evaluate `mkDerivation` and hooks multiple times |
+| [PERF170](#perf170) | `nested-inline-map` | warning | memory | yes | Nested inline-lambda `map (y: ...) (map (x: ...) xs)` allocates an intermediate list |
+| [PERF171](#perf171) | `nested-inline-map-attrs` | warning | memory | yes | Nested inline-lambda `mapAttrs (k: v: ...) (mapAttrs (k: v: ...) s)` allocates an intermediate attrset |

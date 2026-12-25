@@ -923,6 +923,16 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF168",
 			expr: `let lib = { composeManyExtensions = exts: final: prev: builtins.foldl' (acc: ext: acc // ext final (prev // acc)) {} exts; }; ov = final: prev: { x = prev.x + 1; }; in [ ((lib.composeManyExtensions [ ]) {} { x = 1; }) ((lib.composeManyExtensions [ ov ]) {} { x = 1; }) ]`,
 		},
+		{
+			name: "PERF170_nested_inline_map",
+			rule: "PERF170",
+			expr: `let xs = [ 1 2 3 ]; in [ (builtins.map (y: y + 1) (builtins.map (x: x * 2) xs)) (builtins.map (path: "-rpath " + path) (builtins.map (x: "/lib/${toString x}") xs)) ]`,
+		},
+		{
+			name: "PERF171_nested_inline_mapAttrs",
+			rule: "PERF171",
+			expr: `let s = { a = 1; b = 2; }; in builtins.mapAttrs (k: v: "${k}=${toString (v + 1)}") (builtins.mapAttrs (k: v: v * 10) s)`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {
@@ -1738,6 +1748,30 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 	// PERF168: 2+ overlays must NOT trigger PERF168
 	if diags := lintString(t, `lib.composeManyExtensions [ a b ]`); hasRule(diags, "PERF168") {
 		t.Errorf("unexpected PERF168 on 2 overlays: %+v", diags)
+	}
+
+	// PERF169: chained overrideAttrs / override triggers; single overrideAttrs does NOT
+	if diags := lintString(t, `(pkgs.hello.overrideAttrs f).overrideAttrs g`); !hasRule(diags, "PERF169") {
+		t.Errorf("expected PERF169 on chained overrideAttrs")
+	}
+	if diags := lintString(t, `(pkgs.hello.override { a = 1; }).override { b = 2; }`); !hasRule(diags, "PERF169") {
+		t.Errorf("expected PERF169 on chained override")
+	}
+	if diags := lintString(t, `pkgs.hello.overrideAttrs f`); hasRule(diags, "PERF169") {
+		t.Errorf("unexpected PERF169 on single overrideAttrs: %+v", diags)
+	}
+
+	// PERF170: multi-use outer param or function ident must NOT trigger PERF170
+	if diags := lintString(t, `builtins.map (y: y + y) (builtins.map (x: x * 2) xs)`); hasRule(diags, "PERF170") {
+		t.Errorf("unexpected PERF170 when outer param is used twice: %+v", diags)
+	}
+	if diags := lintString(t, `builtins.map f (builtins.map g xs)`); hasRule(diags, "PERF170") {
+		t.Errorf("unexpected PERF170 on function idents: %+v", diags)
+	}
+
+	// PERF077 upgrade: unpinned builtins.fetchurl
+	if diags := lintString(t, `builtins.fetchurl "https://example.com/foo.tar.gz"`); !hasRule(diags, "PERF077") {
+		t.Errorf("expected PERF077 on unpinned builtins.fetchurl")
 	}
 }
 

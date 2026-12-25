@@ -464,11 +464,14 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 	fn, args := nixparse.FlattenApp(app)
 	fnName, hasStaticFn := nixparse.StaticCallPath(fn)
 
-	// Check PERF015: chained `(pkgs.extend a).extend b` or `(pkgs.appendOverlays a).appendOverlays b`
+	// Check PERF015 (`extend`/`appendOverlays`) and PERF169 (`overrideAttrs`/`override`)
 	if sel, ok := nixparse.UnwrapParen(fn).(*nixparse.SelectExpr); ok && len(sel.Path) == 1 && !sel.Path[0].IsDynamic {
 		method := sel.Path[0].Static
 		if (method == "extend" || method == "appendOverlays") && len(args) >= 1 {
 			a.checkPkgsExtend(app, sel, method, args)
+		}
+		if (method == "overrideAttrs" || method == "override") && len(args) >= 1 {
+			a.checkChainedPackageOverride(app, sel, method)
 		}
 	}
 
@@ -577,19 +580,21 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkRedundantUnique(app, args[0])
 	}
 
-	// PERF029, PERF058, PERF076, PERF094 & PERF143: `map` checks
+	// PERF029, PERF058, PERF076, PERF094, PERF143 & PERF170: `map` checks
 	if len(args) == 2 && (fnName == "map" || fnName == "builtins.map" || fnName == "lib.map") {
 		a.checkMapAttrNamesGetAttr(app, args[0], args[1])
 		a.checkMapAttrOfFilterHasAttr(app, args[0], args[1])
 		a.checkIdentityMap(app, args[0], args[1])
+		a.checkNestedInlineMap(app, args[0], args[1])
 		a.checkEtaReducibleLoopCallback(app, fnName, args[0], args[1])
 		a.checkMapStaticSplitString(app, args[0], args[1])
 	}
 
-	// PERF076 & PERF133: `mapAttrs` checks
+	// PERF076, PERF133 & PERF171: `mapAttrs` checks
 	if len(args) == 2 && isBuiltinOrLib(fnName, "mapAttrs") {
 		if !a.checkMapAttrsOfGenAttrs(app, false, args[0], args[1]) {
 			a.checkIdentityMapAttrs(app, args[0], args[1])
+			a.checkNestedInlineMapAttrs(app, args[0], args[1])
 		}
 	}
 
@@ -642,8 +647,8 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkAttrValsOfAttrNames(app, args[0], args[1])
 	}
 
-	// PERF077: `builtins.fetchTarball` without `sha256`
-	if len(args) == 1 && (fnName == "builtins.fetchTarball" || fnName == "fetchTarball") {
+	// PERF077: `builtins.fetchTarball` / `builtins.fetchurl` without `sha256`
+	if len(args) == 1 && (fnName == "builtins.fetchTarball" || fnName == "fetchTarball" || fnName == "builtins.fetchurl") {
 		a.checkUnpinnedFetchTarball(app, args[0])
 	}
 
