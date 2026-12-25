@@ -226,7 +226,7 @@ func processFile(path string, opts RunOptions) FileResult {
 	}
 
 	if (opts.Fix || opts.FixDryRun || opts.ShowDiff) && len(diags) > 0 {
-		newSrc, applied, skipped := ApplyFixes(src, diags, opts.FixUnsafe)
+		newSrc, finalDiags, applied, skipped := ApplyFixesConverge(path, src, diags, opts.Lint, opts.FixUnsafe, 5)
 		fr.AppliedFixes = applied
 		fr.SkippedFixes = skipped
 		if applied > 0 {
@@ -235,9 +235,7 @@ func processFile(path string, opts RunOptions) FileResult {
 			}
 			if opts.Fix && !opts.FixDryRun {
 				if writeErr := os.WriteFile(path, newSrc, 0o644); writeErr == nil {
-					// Re-analyze updated file so reported remaining diagnostics are accurate.
-					reparsed := nixparse.ParseBytes(path, newSrc)
-					fr.Diagnostics = AnalyzeFile(reparsed, opts.Lint)
+					fr.Diagnostics = finalDiags
 				}
 			}
 		}

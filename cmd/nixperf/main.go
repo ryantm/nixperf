@@ -153,12 +153,13 @@ func cmdLint(args []string) int {
 			Duration:     time.Since(start),
 		}
 		if (*fix || *fixDryRun || *showDiff) && len(diags) > 0 {
-			newSrc, applied, _ := lint.ApplyFixes(src, diags, *fixUnsafe)
+			newSrc, finalDiags, applied, _ := lint.ApplyFixesConverge("<stdin>", src, diags, lintOpts, *fixUnsafe, 5)
 			res.AppliedFixes = applied
 			if *fix && !*fixDryRun {
 				fmt.Print(string(newSrc))
 				return 0
 			}
+			res.Diagnostics = finalDiags
 			if applied > 0 {
 				res.Diffs = []string{lint.UnifiedDiff("<stdin>", src, newSrc)}
 			}

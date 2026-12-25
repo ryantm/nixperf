@@ -2445,3 +2445,44 @@ func countRule(diags []Diagnostic, id string) int {
 	}
 	return n
 }
+
+func TestApplyFixesConverge(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "nested_forEach",
+			src:  `lib.forEach xs (x: lib.forEach x.ys (y: y + 1))`,
+		},
+		{
+			name: "nested_mkMerge_and_nameValuePair",
+			src:  `lib.mkMerge [ (lib.mkIf cond (builtins.listToAttrs [ (lib.nameValuePair "a" 1) ])) ]`,
+		},
+		{
+			name: "cascading_length_of_reverseList_literal",
+			src:  `builtins.length (lib.reverseList [ 1 2 3 ])`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed := nixparse.ParseBytes(tc.name+".nix", []byte(tc.src))
+			diags := AnalyzeFile(parsed, Options{})
+			if len(diags) == 0 {
+				t.Fatalf("expected initial diagnostics for %q", tc.src)
+			}
+			newSrc, finalDiags, applied, skipped := ApplyFixesConverge(tc.name+".nix", []byte(tc.src), diags, Options{}, false, 5)
+			if applied < 2 {
+				t.Errorf("expected at least 2 converged fixes, got applied=%d (out=%q)", applied, string(newSrc))
+			}
+			if skipped != 0 {
+				t.Errorf("expected 0 remaining skipped fixes after convergence, got %d", skipped)
+			}
+			for _, d := range finalDiags {
+				if d.Fix != nil && d.Fix.Safe {
+					t.Errorf("unexpected remaining safe fix after convergence: %s (%s) in %q", d.RuleID, d.Message, string(newSrc))
+				}
+			}
+		})
+	}
+}

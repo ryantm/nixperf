@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"github.com/ryantm/nixperf/internal/nixparse"
 )
 
 // ApplyFixes applies non-overlapping fixes from diagnostics onto src.
@@ -65,6 +67,43 @@ func ApplyFixes(src []byte, diags []Diagnostic, includeUnsafe bool) ([]byte, int
 	}
 	b.Write(src[cursor:])
 	return []byte(b.String()), len(accepted), skipped
+}
+
+// ApplyFixesConverge repeatedly applies non-overlapping fixes and re-analyzes
+// the updated AST up to maxPasses (default 5) until a fixpoint is reached so
+// nested fixes and cascading simplifications settle in a single invocation.
+// Includes cycle detection to guarantee termination.
+func ApplyFixesConverge(path string, src []byte, initialDiags []Diagnostic, opts Options, includeUnsafe bool, maxPasses int) ([]byte, []Diagnostic, int, int) {
+	if maxPasses <= 0 {
+		maxPasses = 5
+	}
+	curSrc := src
+	curDiags := initialDiags
+	totalApplied := 0
+	lastSkipped := 0
+	seen := map[string]bool{string(src): true}
+
+	for pass := 0; pass < maxPasses && len(curDiags) > 0; pass++ {
+		nextSrc, applied, skipped := ApplyFixes(curSrc, curDiags, includeUnsafe)
+		lastSkipped = skipped
+		if applied == 0 {
+			break
+		}
+		key := string(nextSrc)
+		if seen[key] {
+			break
+		}
+		seen[key] = true
+		curSrc = nextSrc
+		totalApplied += applied
+
+		reparsed := nixparse.ParseBytes(path, curSrc)
+		curDiags = AnalyzeFile(reparsed, opts)
+		if len(reparsed.Errors) > 0 {
+			break
+		}
+	}
+	return curSrc, curDiags, totalApplied, lastSkipped
 }
 
 // UnifiedDiff generates a concise unified diff between oldSrc and newSrc for path.
