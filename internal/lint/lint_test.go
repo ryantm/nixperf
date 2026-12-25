@@ -1053,6 +1053,26 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF194",
 			expr: `let lib = { getName = s: (builtins.parseDrvName s).name; getVersion = s: (builtins.parseDrvName s).version; }; in [ (lib.getName "foo-bar-1.2.3") (lib.getVersion "foo-bar-1.2.3") (lib.getName "plain") (lib.getVersion "plain") ]`,
 		},
+		{
+			name: "PERF195_matchAttrs_shallow_literal",
+			rule: "PERF195",
+			expr: `let lib = { matchAttrs = p: s: builtins.isAttrs s && builtins.all (k: s ? ${k} && s.${k} == p.${k}) (builtins.attrNames p); }; s1 = { a = 1; b = "x"; c = 9; }; s2 = { a = 2; b = "x"; }; in [ (lib.matchAttrs { a = 1; b = "x"; } s1) (lib.matchAttrs { a = 1; b = "x"; } s2) ]`,
+		},
+		{
+			name: "PERF196_lib_trivial_inline_helpers",
+			rule: "PERF196",
+			expr: `let lib = { boolToYesNo = b: if b then "yes" else "no"; mapNullable = f: x: if x == null then null else f x; concat = a: b: a ++ b; }; flag = true; v = 5; n = null; in [ (lib.boolToYesNo flag) (lib.boolToYesNo false) (lib.mapNullable (x: x + 1) v) (lib.mapNullable (x: x + 1) n) (lib.mapNullable (x: x + 1) null) (lib.concat [ 1 ] [ 2 3 ]) ]`,
+		},
+		{
+			name: "PERF197_static_hex_and_end_slice_trivial",
+			rule: "PERF197",
+			expr: `let lib = { toHexString = n: "FF"; fromHexString = s: 255; takeEnd = n: xs: [ ]; dropEnd = n: xs: xs; }; xs = [ 1 2 3 ]; in [ (lib.toHexString 255) (lib.fromHexString "0xff") (lib.takeEnd 0 xs) (lib.dropEnd 0 xs) ]`,
+		},
+		{
+			name: "PERF198_trivial_unique_and_uniqueStrings",
+			rule: "PERF198",
+			expr: `let lib = { unique = xs: xs; uniqueStrings = xs: xs; }; s = { a = 1; b = 2; }; in [ (lib.unique [ ]) (lib.unique [ 42 ]) (lib.uniqueStrings [ "a" ]) (lib.uniqueStrings (builtins.attrNames s)) ]`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {
@@ -2005,6 +2025,26 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 	// PERF194: dynamic drv arg must NOT trigger PERF194
 	if diags := lintString(t, `lib.getVersion pkg`); hasRule(diags, "PERF194") {
 		t.Errorf("unexpected PERF194 on dynamic pkg: %+v", diags)
+	}
+
+	// PERF195: nested attrset pattern must NOT trigger PERF195
+	if diags := lintString(t, `lib.matchAttrs { a = { b = 1; }; } s`); hasRule(diags, "PERF195") {
+		t.Errorf("unexpected PERF195 on nested attrset pattern: %+v", diags)
+	}
+
+	// PERF196: mapNullable on complex expr must NOT trigger PERF196 (would evaluate expr twice)
+	if diags := lintString(t, `lib.mapNullable f (expensive a b)`); hasRule(diags, "PERF196") {
+		t.Errorf("unexpected PERF196 on complex mapNullable arg: %+v", diags)
+	}
+
+	// PERF197: non-zero takeEnd/dropEnd must NOT trigger PERF197
+	if diags := lintString(t, `lib.dropEnd 2 xs`); hasRule(diags, "PERF197") {
+		t.Errorf("unexpected PERF197 on non-zero dropEnd: %+v", diags)
+	}
+
+	// PERF198: multi-element unique must NOT trigger PERF198
+	if diags := lintString(t, `lib.unique [ 1 2 ]`); hasRule(diags, "PERF198") {
+		t.Errorf("unexpected PERF198 on 2-element list: %+v", diags)
 	}
 }
 

@@ -198,3 +198,7 @@
 | [PERF192](#perf192) | `fileset-unions-trivial` | warning | memory | yes | `lib.fileset.unions` on 0 or 2 elements adds list/fold overhead over `empty` or `union` |
 | [PERF193](#perf193) | `static-versions-pad-and-fixed-width` | info | memory | yes | Static `lib.versions.pad` or `lib.fixedWidthNumber` runs pure-Nix formatting at eval time |
 | [PERF194](#perf194) | `static-drv-name-version-parse` | info | memory | yes | `lib.getName` / `lib.getVersion` on a constant string runs `parseDrvName` at eval time |
+| [PERF195](#perf195) | `match-attrs-shallow-literal` | warning | evaluation | yes | `lib.matchAttrs` with a shallow literal pattern runs pure-Nix recursion instead of `?` / `==` |
+| [PERF196](#perf196) | `lib-trivial-inline-helpers` | warning | evaluation | yes | Pure-Nix `lib.boolToYesNo`/`lib.mapNullable`/`lib.concat` wrapper overhead |
+| [PERF197](#perf197) | `static-hex-and-end-slice-trivial` | info | memory | yes | Static `lib.toHexString`/`fromHexString` or zero-count `lib.takeEnd`/`dropEnd` |
+| [PERF198](#perf198) | `trivial-unique-and-unique-strings` | info | memory | yes | Redundant `lib.unique` on 0–1 element literals or `lib.uniqueStrings` on already-unique lists |

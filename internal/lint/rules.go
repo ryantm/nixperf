@@ -621,6 +621,32 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		fnName == "lib.getVersion" || fnName == "lib.strings.getVersion" || fnName == "strings.getVersion" || fnName == "getVersion") {
 		a.checkStaticGetNameOrVersion(app, fnName, shortFnName(fnName), args[0])
 	}
+	// PERF195: `lib.matchAttrs { shallow } s`
+	if len(args) == 2 && (fnName == "lib.matchAttrs" || fnName == "lib.attrsets.matchAttrs" || fnName == "attrsets.matchAttrs" || fnName == "matchAttrs") {
+		a.checkMatchAttrsShallowLiteral(app, fnName, args[0], args[1])
+	}
+	// PERF196: `lib.boolToYesNo`, `lib.mapNullable`, `lib.concat`
+	if len(args) == 1 && (fnName == "lib.boolToYesNo" || fnName == "lib.trivial.boolToYesNo" || fnName == "trivial.boolToYesNo" || fnName == "boolToYesNo") {
+		a.checkLibBoolToYesNo(app, fnName, args[0])
+	}
+	if len(args) == 2 && (fnName == "lib.mapNullable" || fnName == "lib.trivial.mapNullable" || fnName == "trivial.mapNullable" || fnName == "mapNullable") {
+		a.checkLibMapNullable(app, fnName, args[0], args[1])
+	}
+	if len(args) == 2 && (fnName == "lib.concat" || fnName == "lib.trivial.concat" || fnName == "trivial.concat" || fnName == "concat") {
+		a.checkLibConcatBinary(app, fnName, args[0], args[1])
+	}
+	// PERF197: static `lib.toHexString` / `lib.fromHexString` and zero-count `lib.takeEnd` / `lib.dropEnd`
+	switch shortFnName(fnName) {
+	case "toHexString", "fromHexString", "takeEnd", "dropEnd":
+		if fnName == shortFnName(fnName) || strings.HasPrefix(fnName, "lib.") || strings.HasPrefix(fnName, "trivial.") || strings.HasPrefix(fnName, "lists.") {
+			a.checkStaticHexOrEndSlice(app, fnName, shortFnName(fnName), args)
+		}
+	}
+	// PERF198: trivial `lib.unique [ ]` / `[ x ]` and redundant `lib.uniqueStrings`
+	if len(args) == 1 && (fnName == "lib.unique" || fnName == "lib.lists.unique" || fnName == "lists.unique" || fnName == "unique" ||
+		fnName == "lib.uniqueStrings" || fnName == "lib.lists.uniqueStrings" || fnName == "lists.uniqueStrings" || fnName == "uniqueStrings") {
+		a.checkTrivialUniqueOrUniqueStrings(app, fnName, shortFnName(fnName), args[0])
+	}
 
 	// PERF100: `builtins.fetchGit` with remote URL and no `shallow = true`
 	if len(args) == 1 && (fnName == "builtins.fetchGit" || fnName == "fetchGit") {
