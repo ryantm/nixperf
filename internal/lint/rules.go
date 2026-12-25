@@ -627,12 +627,34 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkUnpinnedFetchTarball(app, args[0])
 	}
 
-	// PERF030 & PERF097: `lib.mapAttrsToList` unused key / unused value
+	// PERF030, PERF057 & PERF097: `lib.mapAttrsToList` checks
 	if len(args) == 2 && (fnName == "mapAttrsToList" || fnName == "lib.mapAttrsToList" || fnName == "lib.attrsets.mapAttrsToList") {
 		if !a.isParentListToAttrsOfMapAttrsToList(app) {
+			a.checkMapAttrsToListNameValuePair(app, args[0], args[1])
 			a.checkMapAttrsToListUnusedKey(app, args[0], args[1])
 			a.checkMapAttrsToListUnusedValue(app, args[0], args[1])
 		}
+	}
+	// PERF057 upgrade: `lib.nameValuePair k v` inside any traversal loop
+	if len(args) == 2 && (fnName == "lib.nameValuePair" || fnName == "lib.attrsets.nameValuePair" || fnName == "attrsets.nameValuePair" || fnName == "nameValuePair") {
+		a.checkNameValuePairInLoop(app, fnName, args[0], args[1])
+	}
+	// PERF151: `lib.mergeAttrs a b` -> `a // b`
+	if len(args) == 2 && (fnName == "lib.mergeAttrs" || fnName == "lib.attrsets.mergeAttrs" || fnName == "attrsets.mergeAttrs" || fnName == "mergeAttrs") {
+		a.checkLibMergeAttrs(app, fnName, args[0], args[1])
+	}
+	// PERF152: `lib.replicate n x` -> `builtins.genList (_: x) n`
+	if len(args) == 2 && (fnName == "lib.replicate" || fnName == "lib.lists.replicate" || fnName == "lists.replicate" || fnName == "replicate") {
+		a.checkLibReplicate(app, fnName, args[0], args[1])
+	}
+	// PERF153: `lib.flip f a b` -> `f b a`
+	if len(args) >= 3 && (fnName == "lib.flip" || fnName == "lib.trivial.flip" || fnName == "trivial.flip" || fnName == "flip") {
+		a.checkLibFlip(app, fnName, args)
+	}
+	// PERF154: `lib.id x` -> `x` and `lib.const x y` -> `x`
+	if (len(args) == 1 && (fnName == "lib.id" || fnName == "lib.trivial.id" || fnName == "trivial.id")) ||
+		(len(args) == 2 && (fnName == "lib.const" || fnName == "lib.trivial.const" || fnName == "trivial.const")) {
+		a.checkLibIdOrConst(app, fnName, shortFnName(fnName), args)
 	}
 	// PERF129 & PERF139: `builtins.listToAttrs` checks
 	if len(args) == 1 && isBuiltinOrLib(fnName, "listToAttrs") {

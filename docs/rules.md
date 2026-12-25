@@ -1,6 +1,6 @@
 # Static Lint Rules {#rules}
 
-`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **150 pathological Nix performance rules** (`PERF001`–`PERF150`), 104 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
+`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **154 pathological Nix performance rules** (`PERF001`–`PERF154`), 108 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
 
 | Rule | Slug | Severity | Category | Auto-Fix | Summary |
 | --- | --- | --- | --- | --- | --- |
@@ -154,3 +154,7 @@
 | [PERF148](#perf148) | `static-to-lower-upper` | info | memory | yes | `lib.toLower` / `lib.toUpper` on a static string literal runs 26-entry `replaceStrings` at eval time |
 | [PERF149](#perf149) | `chained-same-cond-optional-attrs` | warning | memory | yes | Adjacent `lib.optionalAttrs` updates with the same condition allocate extra attrsets |
 | [PERF150](#perf150) | `redundant-double-idempotent-call` | warning | memory | yes | Nested duplicate call to idempotent `lib` function (`flatten`, `toLower`, `toUpper`, `trim`, `cleanSource`) |
+| [PERF151](#perf151) | `lib-merge-attrs-over-update` | info | evaluation | yes | `lib.mergeAttrs a b` invokes a curried pure-Nix wrapper instead of native `//` |
+| [PERF152](#perf152) | `lib-replicate-over-genlist` | info | evaluation | yes | `lib.replicate n x` invokes a pure-Nix wrapper around `builtins.genList` |
+| [PERF153](#perf153) | `lib-flip-full-application` | info | evaluation | yes | Fully applied `lib.flip f a b` allocates 3 curried closures just to swap arguments |
+| [PERF154](#perf154) | `lib-id-const-applied` | info | evaluation | yes | Directly applied `lib.id x` or `lib.const x y` runs pure-Nix combinators for a no-op |

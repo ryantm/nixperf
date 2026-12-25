@@ -813,6 +813,31 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF076",
 			expr: `let lib = { removePrefix = p: s: s; removeSuffix = p: s: s; sublist = start: count: xs: builtins.genList (i: builtins.elemAt xs (start + i)) count; }; s = "hello"; xs = [ 1 2 3 ]; in [ (lib.removePrefix "" s) (lib.removeSuffix "" s) (lib.sublist 1 0 xs) ]`,
 		},
+		{
+			name: "PERF151_lib_mergeAttrs_over_update",
+			rule: "PERF151",
+			expr: `let lib = { mergeAttrs = a: b: a // b; }; a = { x = 1; }; b = { y = 2; }; in [ (lib.mergeAttrs a b) (lib.mergeAttrs (if true then a else {}) b).y ]`,
+		},
+		{
+			name: "PERF152_lib_replicate_over_genList",
+			rule: "PERF152",
+			expr: `let lib = { replicate = n: x: builtins.genList (_: x) n; }; in [ (lib.replicate 3 "a") (lib.replicate 0 1) ]`,
+		},
+		{
+			name: "PERF153_lib_flip_full_application",
+			rule: "PERF153",
+			expr: `let lib = { flip = f: a: b: f b a; }; xs = [ 1 2 3 ]; sub = a: b: a - b; in [ (lib.flip builtins.map xs (x: x * 2)) (lib.flip sub 10 3) ]`,
+		},
+		{
+			name: "PERF154_lib_id_const_applied",
+			rule: "PERF154",
+			expr: `let lib = { id = x: x; const = x: _: x; }; in [ (lib.id (1 + 2)) (lib.const "ok" "ignored") ]`,
+		},
+		{
+			name: "PERF057_mapAttrsToList_and_loop_nameValuePair",
+			rule: "PERF057",
+			expr: `let lib = { mapAttrsToList = f: s: builtins.attrValues (builtins.mapAttrs f s); nameValuePair = name: value: { inherit name value; }; }; s = { a = 1; b = 2; }; xs = [ "x" "y" ]; in [ (lib.mapAttrsToList lib.nameValuePair s) (builtins.map (k: lib.nameValuePair k (k + "!")) xs) ]`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {
@@ -1537,6 +1562,24 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 	// PERF048 / PERF068 deduplication: concatMap (x: lib.optionals cond [ expr ]) emits ONLY PERF048 (not overlapping PERF068)
 	if diags := lintString(t, `builtins.concatMap (x: lib.optionals (x > 2) [ x ]) xs`); !hasRule(diags, "PERF048") || hasRule(diags, "PERF068") {
 		t.Errorf("expected only PERF048 without overlapping PERF068 on concatMap singleton optionals, got %+v", diags)
+	}
+
+	// PERF151: foldl' with lib.mergeAttrs must emit PERF002 without duplicate PERF151
+	if diags := lintString(t, `builtins.foldl' (res: def: lib.mergeAttrs res def.value) {} defs`); !hasRule(diags, "PERF002") || hasRule(diags, "PERF151") {
+		t.Errorf("expected PERF002 without duplicate PERF151 inside fold, got %+v", diags)
+	}
+
+	// PERF153: partially applied lib.flip (2 args) must NOT trigger
+	if diags := lintString(t, `lib.flip builtins.map xs`); hasRule(diags, "PERF153") {
+		t.Errorf("unexpected PERF153 on partially applied lib.flip: %+v", diags)
+	}
+
+	// PERF154: bare id/const or partially applied lib.const (1 arg) must NOT trigger
+	if diags := lintString(t, `id 1`); hasRule(diags, "PERF154") {
+		t.Errorf("unexpected PERF154 on bare id: %+v", diags)
+	}
+	if diags := lintString(t, `builtins.map (lib.const 42) xs`); hasRule(diags, "PERF154") {
+		t.Errorf("unexpected PERF154 on partially applied lib.const: %+v", diags)
 	}
 }
 
