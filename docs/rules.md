@@ -1,6 +1,6 @@
 # Static Lint Rules {#rules}
 
-`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **154 pathological Nix performance rules** (`PERF001`–`PERF154`), 108 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
+`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **158 pathological Nix performance rules** (`PERF001`–`PERF158`), 112 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
 
 | Rule | Slug | Severity | Category | Auto-Fix | Summary |
 | --- | --- | --- | --- | --- | --- |
@@ -158,3 +158,7 @@
 | [PERF152](#perf152) | `lib-replicate-over-genlist` | info | evaluation | yes | `lib.replicate n x` invokes a pure-Nix wrapper around `builtins.genList` |
 | [PERF153](#perf153) | `lib-flip-full-application` | info | evaluation | yes | Fully applied `lib.flip f a b` allocates 3 curried closures just to swap arguments |
 | [PERF154](#perf154) | `lib-id-const-applied` | info | evaluation | yes | Directly applied `lib.id x` or `lib.const x y` runs pure-Nix combinators for a no-op |
+| [PERF155](#perf155) | `chained-same-cond-optionals` | warning | memory | yes | Adjacent `lib.optionals` concatenations with the same condition allocate extra lists |
+| [PERF156](#perf156) | `concat-lists-two-elem-literal` | info | memory | yes | `builtins.concatLists [ a b ]` allocates a wrapper list and thunks instead of `a ++ b` |
+| [PERF157](#perf157) | `lib-min-max-in-loop` | info | evaluation | yes | `lib.min` / `lib.max` inside a traversal loop allocates curried closures per element |
+| [PERF158](#perf158) | `static-lib-range-and-to-int` | info | memory | yes | `lib.range` or `lib.toInt` on constant literals computes static values at evaluation time |

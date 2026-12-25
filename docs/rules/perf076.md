@@ -15,12 +15,13 @@ Applying redundant or identity collection transformations allocates unnecessary 
 
 - `builtins.map (x: x) xs` / `builtins.map lib.id xs` → `xs`
 - `builtins.mapAttrs (_: v: v) s` → `s`
-- `builtins.concatLists [ xs ]` → `xs`
+- `builtins.concatLists [ ]` / `builtins.concatLists [ xs ]` → `[ ]` / `xs`
 - `builtins.length (builtins.map f xs)` / `length (sort cmp xs)` / `length (reverseList xs)` → `builtins.length xs`
 - `builtins.length (lib.stringToCharacters s)` → `builtins.stringLength s`
 - `builtins.attrNames (builtins.mapAttrs f s)` → `builtins.attrNames s`
 - `builtins.hasAttr k (builtins.mapAttrs f s)` / `(builtins.mapAttrs f s) ? k` → `builtins.hasAttr k s` / `s ? k`
-- `builtins.toString "literal"` (or interpolated string) → `"literal"`
+- `builtins.elem x (lib.unique/sort/reverseList ...)` / `builtins.any`/`all` over `unique`/`sort`/`reverseList` → drop redundant inner transform
+- `builtins.toString "literal"` / `builtins.toString 42` → `"literal"` / `"42"`
 - `builtins.replaceStrings [ ] [ ] s` / `builtins.replaceStrings [ "a" ] [ "a" ] s` → `s`
 - `lib.removePrefix "" s` / `lib.removeSuffix "" s` → `s`
 - `lib.sublist start 0 xs` → `[ ]`

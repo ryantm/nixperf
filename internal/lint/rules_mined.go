@@ -770,10 +770,10 @@ func (a *analyzer) checkElemOfMap(app *nixparse.AppExpr, targetArg, listArg nixp
 }
 
 // PERF038: long chained list concat `a ++ b ++ c ++ d ++ e ++ f ++ g` (6+ `++` ops).
-func (a *analyzer) checkChainedListConcat(b *nixparse.BinaryExpr) {
+func (a *analyzer) checkChainedListConcat(b *nixparse.BinaryExpr) bool {
 	// Only inspect outermost `++` node of a chain.
 	if p, ok := a.enclosingNonParenParent().(*nixparse.BinaryExpr); ok && p.Op == nixparse.TokConcat {
-		return
+		return false
 	}
 	var parts []nixparse.Expr
 	var collect func(e nixparse.Expr)
@@ -788,7 +788,7 @@ func (a *analyzer) checkChainedListConcat(b *nixparse.BinaryExpr) {
 	collect(b)
 	// 6+ `++` operators means >= 7 operands.
 	if len(parts) < 7 {
-		return
+		return false
 	}
 	elems := make([]string, len(parts))
 	for i, p := range parts {
@@ -803,6 +803,7 @@ func (a *analyzer) checkChainedListConcat(b *nixparse.BinaryExpr) {
 			Safe:  true,
 			Edits: []TextEdit{{Start: b.Span.Start, End: b.Span.End, Replacement: repl}},
 		})
+	return true
 }
 
 // PERF039: `subtractLists (attrNames s) xs` / `intersectLists (attrNames s) xs`

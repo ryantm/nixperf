@@ -280,7 +280,21 @@ func (a *analyzer) checkIdentityMapAttrs(app *nixparse.AppExpr, fnArg, setArg ni
 
 func (a *analyzer) checkConcatListsSingleton(app *nixparse.AppExpr, arg nixparse.Expr) {
 	lst, ok := nixparse.UnwrapParen(arg).(*nixparse.ListExpr)
-	if !ok || len(lst.Elems) != 1 {
+	if !ok {
+		return
+	}
+	if len(lst.Elems) == 0 {
+		a.emit("PERF076", app.Span,
+			"`concatLists [ ]` always returns `[ ]`.",
+			"Replace with `[ ]`.",
+			&Fix{
+				Title: "Replace empty `concatLists [ ]` with `[ ]`",
+				Safe:  true,
+				Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: "[ ]"}},
+			})
+		return
+	}
+	if len(lst.Elems) != 1 {
 		return
 	}
 	repl := a.maybeWrapExpr(strings.TrimSpace(a.file.Slice(lst.Elems[0].GetSpan())))
@@ -503,18 +517,33 @@ func (a *analyzer) checkHasAttrOpOfMapAttrs(h *nixparse.HasAttrExpr) {
 }
 
 func (a *analyzer) checkToStringOnStringLiteral(app *nixparse.AppExpr, arg nixparse.Expr) {
-	if _, ok := nixparse.UnwrapParen(arg).(*nixparse.StringExpr); !ok {
+	if a.hasOverlappingFix(app.Span) {
 		return
 	}
-	repl := strings.TrimSpace(a.file.Slice(nixparse.UnwrapParen(arg).GetSpan()))
-	a.emit("PERF076", app.Span,
-		"`builtins.toString` on a string literal or string interpolation is a no-op.",
-		fmt.Sprintf("Replace with `%s`.", repl),
-		&Fix{
-			Title: "Remove redundant `builtins.toString` on string expression",
-			Safe:  true,
-			Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
-		})
+	u := nixparse.UnwrapParen(arg)
+	if _, ok := u.(*nixparse.StringExpr); ok {
+		repl := strings.TrimSpace(a.file.Slice(u.GetSpan()))
+		a.emit("PERF076", app.Span,
+			"`builtins.toString` on a string literal or string interpolation is a no-op.",
+			fmt.Sprintf("Replace with `%s`.", repl),
+			&Fix{
+				Title: "Remove redundant `builtins.toString` on string expression",
+				Safe:  true,
+				Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+			})
+		return
+	}
+	if il, ok := u.(*nixparse.IntLit); ok {
+		repl := formatNixStringLit(il.Raw)
+		a.emit("PERF076", app.Span,
+			"`builtins.toString` on a static integer literal allocates a string at eval time instead of using a string literal.",
+			fmt.Sprintf("Replace with `%s`.", repl),
+			&Fix{
+				Title: "Fold `builtins.toString` on integer literal",
+				Safe:  true,
+				Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+			})
+	}
 }
 
 func (a *analyzer) checkNoopReplaceStrings(app *nixparse.AppExpr, fromArg, toArg, strArg nixparse.Expr) bool {

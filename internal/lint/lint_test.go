@@ -641,7 +641,7 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 		{
 			name: "PERF076_mapAttrs_keys_stringToCharacters_toString",
 			rule: "PERF076",
-			expr: `let lib = { stringToCharacters = s: builtins.genList (i: builtins.substring i 1 s) (builtins.stringLength s); }; s = { a = 1; b = 2; }; in [ (builtins.attrNames (builtins.mapAttrs (_: v: v + 1) s)) (builtins.hasAttr "a" (builtins.mapAttrs (_: v: v + 1) s)) ((builtins.mapAttrs (_: v: v + 1) s) ? b) (builtins.length (lib.stringToCharacters "hello")) (builtins.toString "world") (builtins.toString "hi-${toString 1}") ]`,
+			expr: `let lib = { stringToCharacters = s: builtins.genList (i: builtins.substring i 1 s) (builtins.stringLength s); }; s = { a = 1; b = 2; }; n = 1; in [ (builtins.attrNames (builtins.mapAttrs (_: v: v + 1) s)) (builtins.hasAttr "a" (builtins.mapAttrs (_: v: v + 1) s)) ((builtins.mapAttrs (_: v: v + 1) s) ? b) (builtins.length (lib.stringToCharacters "hello")) (builtins.toString "world") (builtins.toString "hi-${toString n}") ]`,
 		},
 		{
 			name: "PERF125_concatMapAttrs_to_map_or_filter",
@@ -837,6 +837,31 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			name: "PERF057_mapAttrsToList_and_loop_nameValuePair",
 			rule: "PERF057",
 			expr: `let lib = { mapAttrsToList = f: s: builtins.attrValues (builtins.mapAttrs f s); nameValuePair = name: value: { inherit name value; }; }; s = { a = 1; b = 2; }; xs = [ "x" "y" ]; in [ (lib.mapAttrsToList lib.nameValuePair s) (builtins.map (k: lib.nameValuePair k (k + "!")) xs) ]`,
+		},
+		{
+			name: "PERF155_chained_same_cond_optionals",
+			rule: "PERF155",
+			expr: `let lib = { optionals = c: l: if c then l else [ ]; }; base = [ 0 ]; en = true; off = false; in [ (base ++ lib.optionals en [ 1 ] ++ lib.optionals en [ 2 3 ]) (lib.optionals off [ 1 ] ++ lib.optionals off [ 2 ]) ]`,
+		},
+		{
+			name: "PERF156_concatLists_two_elem_literal",
+			rule: "PERF156",
+			expr: `let a = [ 1 2 ]; b = [ 3 4 ]; in [ (builtins.concatLists [ a b ]) (builtins.concatLists [ (if true then a else []) b ]) ]`,
+		},
+		{
+			name: "PERF157_lib_min_max_in_loop",
+			rule: "PERF157",
+			expr: `let lib = { min = a: b: if a < b then a else b; max = a: b: if a > b then a else b; }; xs = [ 3 1 4 2 ]; in [ (builtins.foldl' (acc: x: lib.max acc x) 0 xs) (builtins.foldl' (acc: x: lib.min acc x) 99 xs) ]`,
+		},
+		{
+			name: "PERF158_static_lib_range_and_toInt",
+			rule: "PERF158",
+			expr: `let lib = { range = a: b: if a > b then [] else builtins.genList (i: a + i) (b - a + 1); toInt = s: builtins.fromJSON s; toIntBase10 = s: builtins.fromJSON s; }; in [ (lib.range 1 4) (lib.range 5 2) (lib.toInt "42") (lib.toIntBase10 "-7") ]`,
+		},
+		{
+			name: "PERF076_order_invariant_and_toString_int_empty_concatLists",
+			rule: "PERF076",
+			expr: `let lib = { unique = xs: xs; reverseList = xs: let l = builtins.length xs; in builtins.genList (i: builtins.elemAt xs (l - i - 1)) l; }; xs = [ 3 1 2 ]; in [ (builtins.elem 2 (lib.unique xs)) (builtins.elem 2 (builtins.sort builtins.lessThan xs)) (builtins.any (x: x > 2) (lib.reverseList xs)) (builtins.all (x: x > 0) (builtins.sort builtins.lessThan xs)) (builtins.toString 42) (builtins.concatLists [ ]) ]`,
 		},
 	}
 
@@ -1580,6 +1605,32 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 	}
 	if diags := lintString(t, `builtins.map (lib.const 42) xs`); hasRule(diags, "PERF154") {
 		t.Errorf("unexpected PERF154 on partially applied lib.const: %+v", diags)
+	}
+
+	// PERF155: different conditions must NOT trigger
+	if diags := lintString(t, `lib.optionals a [ 1 ] ++ lib.optionals b [ 2 ]`); hasRule(diags, "PERF155") {
+		t.Errorf("unexpected PERF155 on different conditions: %+v", diags)
+	}
+
+	// PERF156: 3-element concatLists must NOT trigger PERF156
+	if diags := lintString(t, `builtins.concatLists [ a b c ]`); hasRule(diags, "PERF156") {
+		t.Errorf("unexpected PERF156 on 3-element concatLists: %+v", diags)
+	}
+
+	// PERF157: lib.max outside loop or with complex expression must NOT trigger
+	if diags := lintString(t, `lib.max a b`); hasRule(diags, "PERF157") {
+		t.Errorf("unexpected PERF157 outside loop: %+v", diags)
+	}
+	if diags := lintString(t, `builtins.map (x: lib.max (expensive x) 0) xs`); hasRule(diags, "PERF157") {
+		t.Errorf("unexpected PERF157 on non-atom operand: %+v", diags)
+	}
+
+	// PERF158: large lib.range (>17 elems) or leading-zero toInt must NOT trigger
+	if diags := lintString(t, `lib.range 0 100`); hasRule(diags, "PERF158") {
+		t.Errorf("unexpected PERF158 on large range: %+v", diags)
+	}
+	if diags := lintString(t, `lib.toInt "08"`); hasRule(diags, "PERF158") {
+		t.Errorf("unexpected PERF158 on leading-zero toInt: %+v", diags)
 	}
 }
 

@@ -656,6 +656,19 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		(len(args) == 2 && (fnName == "lib.const" || fnName == "lib.trivial.const" || fnName == "trivial.const")) {
 		a.checkLibIdOrConst(app, fnName, shortFnName(fnName), args)
 	}
+	// PERF157: `lib.min` / `lib.max` inside a traversal loop
+	if len(args) == 2 && (fnName == "lib.min" || fnName == "lib.trivial.min" || fnName == "trivial.min" || fnName == "min" ||
+		fnName == "lib.max" || fnName == "lib.trivial.max" || fnName == "trivial.max" || fnName == "max") {
+		a.checkLibMinMaxInLoop(app, fnName, shortFnName(fnName), args[0], args[1])
+	}
+	// PERF158: static `lib.range` / `lib.toInt` / `lib.toIntBase10`
+	if len(args) == 2 && (fnName == "lib.range" || fnName == "lib.lists.range" || fnName == "lists.range" || fnName == "range") {
+		a.checkStaticLibRange(app, fnName, args[0], args[1])
+	}
+	if len(args) == 1 && (fnName == "lib.toInt" || fnName == "lib.strings.toInt" || fnName == "strings.toInt" || fnName == "toInt" ||
+		fnName == "lib.toIntBase10" || fnName == "lib.strings.toIntBase10" || fnName == "strings.toIntBase10" || fnName == "toIntBase10") {
+		a.checkStaticLibToInt(app, fnName, shortFnName(fnName), args[0])
+	}
 	// PERF129 & PERF139: `builtins.listToAttrs` checks
 	if len(args) == 1 && isBuiltinOrLib(fnName, "listToAttrs") {
 		a.checkListToAttrsOfMapAttrsToList(app, args[0])
@@ -870,10 +883,11 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkConcatLinesOfMapString(app, args[0])
 	}
 
-	// PERF036, PERF037, PERF063, PERF086, PERF094, PERF102 & PERF134: `any`/`all` checks
+	// PERF036, PERF037, PERF063, PERF076, PERF086, PERF094, PERF102 & PERF134: `any`/`all` checks
 	if len(args) == 2 && (isBuiltinOrLib(fnName, "any") || isBuiltinOrLib(fnName, "all")) {
 		a.checkAnyAllPatterns(app, shortFnName(fnName), args[0], args[1])
 		a.checkAnyEqOrAllNeqOverElem(app, shortFnName(fnName), args[0], args[1])
+		a.checkOrderInvariantConsumer(app, shortFnName(fnName), args[0], args[1])
 		if shortFnName(fnName) == "any" {
 			a.checkAnyElemOverAttrNames(app, args[0], args[1])
 		}
@@ -970,6 +984,7 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 	// PERF005, PERF009, PERF037, PERF074, PERF076, PERF086 & PERF102: `elem` checks
 	if len(args) == 2 && (fnName == "builtins.elem" || fnName == "lib.elem" || fnName == "lib.lists.elem" || fnName == "elem") {
 		a.checkElemOfReverseList(app, args[0], args[1])
+		a.checkOrderInvariantConsumer(app, "elem", args[0], args[1])
 		a.checkListConcatInConsumer(app, "elem", args)
 		if !a.checkElemSingletonOrEmpty(app, args[0], args[1]) {
 			a.checkElem(app, args[0], args[1])
@@ -992,9 +1007,10 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkHeadOfTailOrDrop(app, args[0])
 	}
 
-	// PERF008 & PERF076: `concatLists` checks
+	// PERF008, PERF076 & PERF156: `concatLists` checks
 	if len(args) == 1 && isBuiltinOrLib(fnName, "concatLists") {
 		a.checkConcatListsSingleton(app, args[0])
+		a.checkConcatListsTwoElem(app, args[0])
 		if _, mapArgs, ok := matchCall(args[0], "map"); ok && len(mapArgs) == 2 {
 			repl := fmt.Sprintf("builtins.concatMap %s %s", formatAsArg(a.file, mapArgs[0]), formatAsArg(a.file, mapArgs[1]))
 			repl = a.maybeWrapExpr(repl)
@@ -1617,7 +1633,9 @@ func (a *analyzer) checkElem(app *nixparse.AppExpr, needle, haystack nixparse.Ex
 func (a *analyzer) checkBinary(b *nixparse.BinaryExpr) {
 	// PERF038: long chained list concat `a ++ b ++ c ++ d ++ e ++ f ++ g`
 	if b.Op == nixparse.TokConcat {
-		a.checkChainedListConcat(b)
+		if !a.checkChainedListConcat(b) {
+			a.checkChainedSameCondOptionals(b)
+		}
 		return
 	}
 	// PERF096 & PERF149: chained literal attrset updates / same-cond `optionalAttrs` updates
