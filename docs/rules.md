@@ -1,6 +1,6 @@
 # Static Lint Rules {#rules}
 
-`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import/data-read and `flake.lock` analysis against **232 pathological Nix performance rules** (`PERF001`–`PERF232`), 180 of which support semantics-preserving multi-pass converged deterministic auto-fixes via `nixperf lint -fix`.
+`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import/data-read and `flake.lock` analysis against **233 pathological Nix performance rules** (`PERF001`–`PERF233`), 180 of which support semantics-preserving multi-pass converged deterministic auto-fixes via `nixperf lint -fix`.
 
 | Rule | Slug | Severity | Category | Auto-Fix | Summary |
 | --- | --- | --- | --- | --- | --- |
@@ -236,3 +236,4 @@
 | [PERF230](#perf230) | `cross-file-repeated-data-read` | info | io | no | Same local data file or directory read/parsed across multiple files in repository |
 | [PERF231](#perf231) | `index-of-map-allocates-full-list` | warning | memory | yes | `head`/`last`/`elemAt` over `map` allocates an entire mapped list only to extract one element |
 | [PERF232](#perf232) | `empty-combinatorial-and-attr-helpers` | info | memory | yes | Empty-input `cartesianProduct`, `attrsToList { }`, or empty-dimension `crossLists` runs pure-Nix scaffolding needlessly |
+| [PERF233](#perf233) | `foldl-strict-whnf-thunk-leak` | warning | memory | no | `foldl'`/`foldlAttrs` container accumulator builds an O(n) unforced thunk tower (WHNF leak) |

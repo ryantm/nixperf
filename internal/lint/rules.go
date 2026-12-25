@@ -590,18 +590,20 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkEmptyGenListZero(app, fnName, args[1])
 	}
 
-	// PERF001, PERF002, PERF003, PERF004, PERF013, PERF026, PERF028, PERF053, PERF055, PERF115 & PERF176: Fold rules
+	// PERF001, PERF002, PERF003, PERF004, PERF013, PERF026, PERF028, PERF053, PERF055, PERF115, PERF176 & PERF233: Fold rules
 	if len(args) == 3 && isFoldFn(fnName) {
 		a.checkFold(app, fnName, args[0], args[1], args[2])
 		a.checkFoldCountLength(app, fnName, args[0], args[1], args[2])
+		a.checkFoldlWHNFThunkLeak(app, fnName, args[0], args[1], false)
 	}
 	if (len(args) == 2 || len(args) == 3) && isFoldFn(fnName) {
 		a.checkFoldlLambdaArith(app, fnName, args[0], args[1])
 	}
-	// PERF001-PERF004, PERF046, PERF055, PERF097: foldlAttrs rules
+	// PERF001-PERF004, PERF046, PERF055, PERF097 & PERF233: foldlAttrs rules
 	if len(args) == 3 && (fnName == "foldlAttrs" || fnName == "lib.foldlAttrs" || fnName == "lib.attrsets.foldlAttrs") {
 		a.checkFoldlAttrs(app, fnName, args[0], args[1], args[2])
 		a.checkFoldlAttrsUnusedValue(app, args[0], args[1], args[2])
+		a.checkFoldlWHNFThunkLeak(app, fnName, args[0], args[1], true)
 	}
 
 	// PERF045 & PERF185: static/dynamic literal path passed to attrByPath/hasAttrByPath/getAttrFromPath/setAttrByPath

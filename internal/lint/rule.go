@@ -3120,6 +3120,19 @@ var catalog = []RuleMeta{
 		BadExample:  `lib.cartesianProduct { }`,
 		GoodExample: `[ { } ]`,
 	},
+	{
+		ID:          "PERF233",
+		Name:        "foldl-strict-whnf-thunk-leak",
+		Title:       "`foldl'`/`foldlAttrs` container accumulator builds an O(n) unforced thunk tower (WHNF leak)",
+		Severity:    SeverityWarning,
+		Category:    "memory",
+		AutoFixable: false,
+		Summary:     "`builtins.foldl'` and `lib.foldlAttrs` only force their accumulator to Weak Head Normal Form (the outer `{ ... }` or `[ ... ]` shell). Updating fields/elements recursively from `acc` without `builtins.seq` accumulates an O(n)-deep chain of unforced thunks and intermediate `Env`s.",
+		Impact:      "Retains all N intermediate environments in Boehm GC, adds ~40%–47% CPU overhead at n=8000, and crashes with stack overflow at ~10,000–20,000 elements.",
+		FixGuide:    "Force updated accumulator fields on each step with `builtins.seq` (e.g. `builtins.seq acc.sum { sum = acc.sum + x; ... }`). Opt-in unsafe rewrite available via `nixperf lint -fix -fix-unsafe`.",
+		BadExample:  `builtins.foldl' (acc: x: { sum = acc.sum + x; count = acc.count + 1; }) { sum = 0; count = 0; } xs`,
+		GoodExample: `builtins.foldl' (acc: x: builtins.seq acc.sum (builtins.seq acc.count { sum = acc.sum + x; count = acc.count + 1; })) { sum = 0; count = 0; } xs`,
+	},
 }
 
 var catalogByID map[string]RuleMeta

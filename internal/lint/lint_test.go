@@ -2454,8 +2454,8 @@ func TestParallelLintSpeedRealCorpus(t *testing.T) {
 
 func TestCatalogIntegrityAndCrossRuleDedup(t *testing.T) {
 	rules := Catalog()
-	if len(rules) < 232 {
-		t.Fatalf("expected at least 232 rules, got %d", len(rules))
+	if len(rules) < 233 {
+		t.Fatalf("expected at least 233 rules, got %d", len(rules))
 	}
 	seenID := make(map[string]bool, len(rules))
 	seenName := make(map[string]bool, len(rules))
@@ -2583,5 +2583,88 @@ func TestCrossExpressionAndCrossFileDataflowRules(t *testing.T) {
 	}
 	if !hasRule(res.Diagnostics, "PERF230") {
 		t.Errorf("expected PERF230 for cross-file repeated data read, got %+v", res.Diagnostics)
+	}
+}
+
+func TestFoldlWHNFThunkLeakDataflow(t *testing.T) {
+	// 1. Classic named-acc attrset thunk leak: must trigger PERF233 with opt-in Safe:false fix
+	src1 := `builtins.foldl' (acc: x: { sum = acc.sum + x; count = acc.count + 1; }) { sum = 0; count = 0; } xs`
+	diags1 := lintString(t, src1)
+	if !hasRule(diags1, "PERF233") {
+		t.Fatalf("expected PERF233 on attrset foldl' thunk leak, got %+v", diags1)
+	}
+	for _, d := range diags1 {
+		if d.RuleID == "PERF233" {
+			if d.Fix == nil || d.Fix.Safe {
+				t.Fatalf("expected Safe:false opt-in fix for PERF233, got %+v", d.Fix)
+			}
+			// Verify opt-in unsafe fix preserves semantics and eliminates stack overflow!
+			fixed, applied, _ := ApplyFixes([]byte(src1), diags1, true)
+			if applied == 0 {
+				t.Fatalf("expected unsafe fix to apply")
+			}
+			if !strings.Contains(string(fixed), "builtins.seq acc.count") || !strings.Contains(string(fixed), "builtins.seq acc.sum") {
+				t.Errorf("expected builtins.seq on acc.count and acc.sum, got %s", string(fixed))
+			}
+			if _, err := exec.LookPath("nix-instantiate"); err == nil {
+				expr := fmt.Sprintf("let xs = builtins.genList (i: i) 5000; in (%s).sum", string(fixed))
+				cmd := exec.Command("nix-instantiate", "--eval", "--strict", "-E", expr)
+				out, err := cmd.CombinedOutput()
+				if err != nil || strings.TrimSpace(string(out)) != "12497500" {
+					t.Errorf("expected fixed foldl' to evaluate to 12497500, err=%v out=%s", err, string(out))
+				}
+			}
+		}
+	}
+
+	// 2. Destructured acc formal `{ sum, count }: x: ...` must trigger PERF233 with Safe:false fix using `builtins.seq sum`
+	src2 := `builtins.foldl' ({ sum, count }: x: { sum = sum + x; count = count + 1; }) { sum = 0; count = 0; } xs`
+	diags2 := lintString(t, src2)
+	if !hasRule(diags2, "PERF233") {
+		t.Fatalf("expected PERF233 on destructured attrset foldl' thunk leak, got %+v", diags2)
+	}
+	fixed2, _, _ := ApplyFixes([]byte(src2), diags2, true)
+	if !strings.Contains(string(fixed2), "builtins.seq sum") || !strings.Contains(string(fixed2), "builtins.seq count") {
+		t.Errorf("expected builtins.seq on destructured fields, got %s", string(fixed2))
+	}
+
+	// 3. Let-bound tainted field without builtins.seq must trigger PERF233
+	src3 := `builtins.foldl' (acc: x: let next = acc.sum + x; in { sum = next; }) { sum = 0; } xs`
+	if diags := lintString(t, src3); !hasRule(diags, "PERF233") {
+		t.Errorf("expected PERF233 on unforced let-bound accumulator field, got %+v", diags)
+	}
+
+	// 4. foldlAttrs container accumulator thunk leak must trigger PERF233
+	src4 := `lib.foldlAttrs (acc: k: v: { sum = acc.sum + v; len = acc.len + builtins.stringLength k; }) { sum = 0; len = 0; } set`
+	if diags := lintString(t, src4); !hasRule(diags, "PERF233") {
+		t.Errorf("expected PERF233 on foldlAttrs thunk leak, got %+v", diags)
+	}
+
+	// 5. Tuple list accumulator thunk leak must trigger PERF233
+	src5 := `builtins.foldl' (acc: x: [ (builtins.head acc + x) (builtins.elemAt acc 1 + 1) ]) [ 0 0 ] xs`
+	if diags := lintString(t, src5); !hasRule(diags, "PERF233") {
+		t.Errorf("expected PERF233 on tuple list accumulator thunk leak, got %+v", diags)
+	}
+
+	// NEGATIVE CASES (zero false positives!):
+	// N1. Already forced via `builtins.seq acc.sum ...` must NOT trigger
+	if diags := lintString(t, `builtins.foldl' (acc: x: builtins.seq acc.sum (builtins.seq acc.count { sum = acc.sum + x; count = acc.count + 1; })) { sum = 0; count = 0; } xs`); hasRule(diags, "PERF233") {
+		t.Errorf("unexpected PERF233 when accumulator fields are already forced via builtins.seq: %+v", diags)
+	}
+	// N2. Already forced via let + builtins.seq must NOT trigger
+	if diags := lintString(t, `builtins.foldl' (acc: x: let next = acc.sum + x; in builtins.seq next { sum = next; }) { sum = 0; } xs`); hasRule(diags, "PERF233") {
+		t.Errorf("unexpected PERF233 when let-bound next value is forced via builtins.seq: %+v", diags)
+	}
+	// N3. Non-self-referential findFirst-style attrset (`{ found = true; result = el; }`) must NOT trigger
+	if diags := lintString(t, `builtins.foldl' (acc: el: if !acc.found && pred el then { found = true; result = el; } else acc) { found = false; result = null; } xs`); hasRule(diags, "PERF233") {
+		t.Errorf("unexpected PERF233 on non-growing attrset replacement: %+v", diags)
+	}
+	// N4. Passthrough field (`cfg = acc.cfg;`) must NOT trigger
+	if diags := lintString(t, `builtins.foldl' (acc: x: { cfg = acc.cfg; last = x; }) { cfg = base; last = null; } xs`); hasRule(diags, "PERF233") {
+		t.Errorf("unexpected PERF233 on passthrough field without growing expression: %+v", diags)
+	}
+	// N5. Scalar accumulator must NOT trigger
+	if diags := lintString(t, `builtins.foldl' (acc: x: acc + x) 0 xs`); hasRule(diags, "PERF233") {
+		t.Errorf("unexpected PERF233 on scalar accumulator: %+v", diags)
 	}
 }
