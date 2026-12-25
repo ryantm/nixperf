@@ -893,6 +893,21 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF076",
 			expr: `let lib = { filterAttrs = p: s: {}; subtractLists = a: b: b; intersectLists = a: b: []; and = a: b: a && b; or = a: b: a || b; }; xs = [ 1 2 ]; s = { a = 1; }; in [ (builtins.filter (_: false) xs) (lib.filterAttrs (_: _: false) s) (lib.subtractLists [ ] xs) (lib.intersectLists [ ] xs) (lib.and true false) (lib.or false true) ]`,
 		},
+		{
+			name: "PERF163_mkIf_const_true_and_mkMerge_mkIf_false",
+			rule: "PERF163",
+			expr: `let lib = { mkIf = c: v: if c then v else {}; mkMerge = xs: builtins.foldl' (a: b: a // b) {} xs; }; in [ (lib.mkIf true { a = 1; }) (lib.mkMerge [ (lib.mkIf false { dead = 0; }) { b = 2; } ]) ]`,
+		},
+		{
+			name: "PERF164_lib_hasSuffix_static_in_loop",
+			rule: "PERF164",
+			expr: `let lib = { hasSuffix = suf: s: let ls = builtins.stringLength s; lf = builtins.stringLength suf; in ls >= lf && builtins.substring (ls - lf) lf s == suf; }; xs = [ "a.nix" "a\nb.nix" "a.txt" "x[0]" "" ]; in builtins.map (s: [ (if lib.hasSuffix ".nix" s then 1 else 0) (if lib.hasSuffix "[0]" s then 1 else 0) ]) xs`,
+		},
+		{
+			name: "PERF165_lib_hasInfix_static_in_loop",
+			rule: "PERF165",
+			expr: `let lib = { hasInfix = inf: s: builtins.match (".*" + inf + ".*") "${s}" != null; }; xs = [ "pool.ntp.org" "a\npool\nb" "server.local" "" ]; in builtins.map (s: if lib.hasInfix "pool" s then "p" else "s") xs`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {
@@ -1674,6 +1689,22 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 	// PERF161: dynamic string payload or different conditions must NOT trigger PERF161
 	if diags := lintString(t, `lib.optionalString c a + lib.optionalString c b`); hasRule(diags, "PERF161") {
 		t.Errorf("unexpected PERF161 on non-literal optionalString payloads: %+v", diags)
+	}
+
+	// PERF163: dynamic mkIf must NOT trigger
+	if diags := lintString(t, `lib.mkIf cfg.enable { a = 1; }`); hasRule(diags, "PERF163") {
+		t.Errorf("unexpected PERF163 on dynamic mkIf: %+v", diags)
+	}
+
+	// PERF164 / PERF165: outside loop or eta-reducible callback must NOT emit PERF164/165
+	if diags := lintString(t, `lib.hasSuffix ".nix" s`); hasRule(diags, "PERF164") {
+		t.Errorf("unexpected PERF164 outside loop: %+v", diags)
+	}
+	if diags := lintString(t, `builtins.filter (s: lib.hasSuffix ".nix" s) xs`); !hasRule(diags, "PERF094") || hasRule(diags, "PERF164") {
+		t.Errorf("expected PERF094 without overlapping PERF164, got %+v", diags)
+	}
+	if diags := lintString(t, `lib.hasInfix "pool" s`); hasRule(diags, "PERF165") {
+		t.Errorf("unexpected PERF165 outside loop: %+v", diags)
 	}
 }
 

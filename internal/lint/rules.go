@@ -519,9 +519,15 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 	if len(args) == 2 && (fnName == "lib.intersperse" || fnName == "lib.lists.intersperse" || fnName == "lists.intersperse" || fnName == "intersperse") {
 		a.checkLibIntersperseLiteral(app, fnName, args[0], args[1])
 	}
-	// PERF159: `lib.hasPrefix "static" s` inside traversal loop
+	// PERF159, PERF164 & PERF165: loop-body static `lib.hasPrefix` / `lib.hasSuffix` / `lib.hasInfix`
 	if len(args) == 2 && (fnName == "lib.hasPrefix" || fnName == "lib.strings.hasPrefix" || fnName == "strings.hasPrefix" || fnName == "hasPrefix") {
 		a.checkLibHasPrefixStaticInLoop(app, fnName, args[0], args[1])
+	}
+	if len(args) == 2 && (fnName == "lib.hasSuffix" || fnName == "lib.strings.hasSuffix" || fnName == "strings.hasSuffix" || fnName == "hasSuffix") {
+		a.checkLibHasSuffixStaticInLoop(app, fnName, args[0], args[1])
+	}
+	if len(args) == 2 && (fnName == "lib.hasInfix" || fnName == "lib.strings.hasInfix" || fnName == "strings.hasInfix" || fnName == "hasInfix") {
+		a.checkLibHasInfixStaticInLoop(app, fnName, args[0], args[1])
 	}
 	// PERF076 upgrade: `lib.and a b` / `lib.or a b`
 	if len(args) == 2 && (fnName == "lib.and" || fnName == "lib.trivial.and" || fnName == "lib.or" || fnName == "lib.trivial.or") {
@@ -760,9 +766,11 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkLibAllUnique(app)
 	}
 
-	// PERF116: nested `lib.mkIf c1 (lib.mkIf c2 body)`
+	// PERF116 & PERF163: `lib.mkIf` checks
 	if len(args) == 2 && (fnName == "mkIf" || fnName == "lib.mkIf" || fnName == "lib.modules.mkIf") {
-		a.checkNestedMkIf(app, fn, args[0], args[1])
+		if !a.checkMkIfConstTrue(app, fnName, args[0], args[1]) {
+			a.checkNestedMkIf(app, fn, args[0], args[1])
+		}
 	}
 
 	// PERF117: `lib.getAttrs [ "a" "b" ] s` -> `{ inherit (s) a b; }`
@@ -842,9 +850,11 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkModuleTypesEitherOrOneOf(app, fnName, args)
 	}
 
-	// PERF084: redundant `lib.mkMerge` (singleton or disjoint static attrsets)
+	// PERF084 & PERF163: `lib.mkMerge` checks
 	if len(args) == 1 && (fnName == "mkMerge" || fnName == "lib.mkMerge" || fnName == "lib.modules.mkMerge") {
-		a.checkRedundantMkMerge(app, args[0])
+		if !a.checkMkMergeWithMkIfFalse(app, fn, args[0]) {
+			a.checkRedundantMkMerge(app, args[0])
+		}
 	}
 
 	// PERF085: `lib.recursiveUpdate` with shallow non-attrset RHS -> `//`

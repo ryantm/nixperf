@@ -1,6 +1,6 @@
 # Static Lint Rules {#rules}
 
-`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **162 pathological Nix performance rules** (`PERF001`–`PERF162`), 116 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
+`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **165 pathological Nix performance rules** (`PERF001`–`PERF165`), 119 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
 
 | Rule | Slug | Severity | Category | Auto-Fix | Summary |
 | --- | --- | --- | --- | --- | --- |
@@ -166,3 +166,6 @@
 | [PERF160](#perf160) | `lib-concat-lines-small-literal` | info | memory | yes | `lib.concatLines` on an empty or small static string list allocates at evaluation time |
 | [PERF161](#perf161) | `chained-same-cond-optional-string-lit` | warning | memory | yes | Adjacent `lib.optionalString` static literals with the same condition concatenate extra strings |
 | [PERF162](#perf162) | `lib-intersperse-and-reverse-literal` | info | memory | yes | `lib.intersperse` or `lib.reverseList` on a small literal list runs pure-Nix `genList` |
+| [PERF163](#perf163) | `mk-if-const-bool` | info | nixos | yes | Constant-boolean `lib.mkIf true` or dead `lib.mkIf false` branch in `lib.mkMerge` |
+| [PERF164](#perf164) | `lib-has-suffix-static-in-loop` | warning | evaluation | yes | `lib.hasSuffix "lit" s` inside a traversal loop allocates curried closures per element |
+| [PERF165](#perf165) | `lib-has-infix-static-in-loop` | warning | evaluation | yes | `lib.hasInfix "lit" s` inside a traversal loop re-runs `escapeRegex` and curried closures per element |
