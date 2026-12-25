@@ -593,6 +593,7 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 	// PERF076, PERF133 & PERF171: `mapAttrs` checks
 	if len(args) == 2 && isBuiltinOrLib(fnName, "mapAttrs") {
 		if !a.checkMapAttrsOfGenAttrs(app, false, args[0], args[1]) {
+			a.checkMapAttrsEmpty(app, args[1])
 			a.checkIdentityMapAttrs(app, args[0], args[1])
 			a.checkNestedInlineMapAttrs(app, args[0], args[1])
 		}
@@ -637,9 +638,15 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkTryEvalInLoop(app)
 	}
 
-	// PERF110: `stringLength`/`substring`/`unsafeDiscardStringContext` on a path literal
+	// PERF110 & PERF173: `stringLength`/`substring`/`unsafeDiscardStringContext` checks
 	if isBuiltinOrLib(fnName, "stringLength") || isBuiltinOrLib(fnName, "substring") || isBuiltinOrLib(fnName, "unsafeDiscardStringContext") {
 		a.checkPathInStringPrimop(app, shortFnName(fnName), args)
+		if shortFnName(fnName) == "substring" && len(args) == 3 {
+			a.checkStaticSubstringFold(app, args[0], args[1], args[2])
+		}
+	}
+	if len(args) == 3 && (fnName == "lib.fixedWidthString" || fnName == "lib.strings.fixedWidthString" || fnName == "strings.fixedWidthString" || fnName == "fixedWidthString") {
+		a.checkStaticFixedWidthStringFold(app, fnName, args[0], args[1], args[2])
 	}
 
 	// PERF076: `lib.attrVals (attrNames s) s`
@@ -709,12 +716,13 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		}
 	}
 
-	// PERF033 & PERF076: `attrNames` checks
+	// PERF033, PERF076 & PERF174: `attrNames` checks
 	if len(args) == 1 && isBuiltinOrLib(fnName, "attrNames") {
 		if _, faArgs, ok := matchCall(args[0], "filterAttrs"); ok && len(faArgs) == 2 {
 			a.checkAttrNamesOfFilterAttrs(app, faArgs[0], faArgs[1])
 		}
 		a.checkAttrNamesOfMapAttrs(app, args[0])
+		a.checkStaticAttrNamesLiteral(app, args[0])
 	}
 
 	// PERF031, PERF032, PERF067, PERF076 & PERF166: `filterAttrs` checks
@@ -932,15 +940,17 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkListConcatInConsumer(app, shortFnName(fnName), args)
 	}
 
-	// PERF059: `last (reverseList xs)` / `elemAt (drop n xs) m`
+	// PERF059 & PERF172: `last` / `elemAt` checks
 	if len(args) == 1 && isBuiltinOrLib(fnName, "last") {
 		a.checkLastOfReverseList(app, args[0])
+		a.checkStaticLiteralListIndex(app, "last", args[0], nil)
 	}
 	if len(args) == 2 && isBuiltinOrLib(fnName, "elemAt") {
 		a.checkElemAtOfDrop(app, args[0], args[1])
 		if isIntLitZero(args[1]) {
 			a.checkHeadOfReverseList(app, args[0], true)
 		}
+		a.checkStaticLiteralListIndex(app, "elemAt", args[0], args[1])
 	}
 
 	// PERF061: `lib.mergeAttrsList [ a b ]`
@@ -1042,6 +1052,7 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		}
 		a.checkHeadOfReverseList(app, args[0], false)
 		a.checkHeadOfTailOrDrop(app, args[0])
+		a.checkStaticLiteralListIndex(app, "head", args[0], nil)
 	}
 
 	// PERF008, PERF076 & PERF156: `concatLists` checks
@@ -1140,9 +1151,10 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkLibFlatten(app, args[0])
 	}
 
-	// PERF024 & PERF076: `builtins.replaceStrings` checks
+	// PERF024, PERF076 & PERF173: `builtins.replaceStrings` checks
 	if len(args) == 3 && isBuiltinOrLib(fnName, "replaceStrings") {
 		if !a.checkNoopReplaceStrings(app, args[0], args[1], args[2]) {
+			a.checkStaticReplaceStringsFold(app, args[0], args[1], args[2])
 			if innerFn, innerArgs, ok := matchCall(args[2], "replaceStrings"); ok && len(innerArgs) == 3 {
 				_ = innerFn
 				a.emit("PERF024", app.Span,
@@ -1707,6 +1719,9 @@ func (a *analyzer) checkBinary(b *nixparse.BinaryExpr) {
 			return
 		}
 		if a.checkCompareListsZeroCmp(b) {
+			return
+		}
+		if a.checkOptionalEmptinessCmp(b) {
 			return
 		}
 		a.checkLengthEmptyList(b)

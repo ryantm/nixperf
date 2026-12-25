@@ -933,6 +933,26 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF171",
 			expr: `let s = { a = 1; b = 2; }; in builtins.mapAttrs (k: v: "${k}=${toString (v + 1)}") (builtins.mapAttrs (k: v: v * 10) s)`,
 		},
+		{
+			name: "PERF172_static_literal_list_index",
+			rule: "PERF172",
+			expr: `let lib = { last = xs: builtins.elemAt xs (builtins.length xs - 1); }; x = 42; in [ (builtins.head [ x 2 3 ]) (lib.last [ 1 2 x ]) (builtins.elemAt [ 10 x 30 ] 1) ]`,
+		},
+		{
+			name: "PERF173_static_string_primop_fold",
+			rule: "PERF173",
+			expr: `let lib = { fixedWidthString = w: f: s: builtins.concatStringsSep "" (builtins.genList (_: f) (w - builtins.stringLength s)) + s; }; in [ (builtins.substring 1 3 "abcdef") (builtins.replaceStrings [ "a" "n" ] [ "o" "m" ] "banana") (lib.fixedWidthString 4 "0" "7") ]`,
+		},
+		{
+			name: "PERF174_static_attrNames_literal",
+			rule: "PERF174",
+			expr: `[ (builtins.attrNames { }) (builtins.attrNames { z = 1; a = 2; "b-c" = 3; }) ]`,
+		},
+		{
+			name: "PERF076_mapAttrs_empty_and_optional_cmp",
+			rule: "PERF076",
+			expr: `let lib = { optional = c: x: if c then [ x ] else [ ]; }; c1 = true; c2 = false; in [ (builtins.mapAttrs (_: v: v + 1) { }) (lib.optional c1 1 == [ ]) (lib.optional c2 1 != [ ]) ]`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {
@@ -1772,6 +1792,21 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 	// PERF077 upgrade: unpinned builtins.fetchurl
 	if diags := lintString(t, `builtins.fetchurl "https://example.com/foo.tar.gz"`); !hasRule(diags, "PERF077") {
 		t.Errorf("expected PERF077 on unpinned builtins.fetchurl")
+	}
+
+	// PERF172: out-of-bounds elemAt on literal list must NOT trigger
+	if diags := lintString(t, `builtins.elemAt [ 1 2 ] 5`); hasRule(diags, "PERF172") {
+		t.Errorf("unexpected PERF172 on out-of-bounds elemAt: %+v", diags)
+	}
+
+	// PERF173: empty `from` pattern in replaceStrings must NOT trigger PERF173
+	if diags := lintString(t, `builtins.replaceStrings [ "" ] [ "x" ] "abc"`); hasRule(diags, "PERF173") {
+		t.Errorf("unexpected PERF173 on empty from pattern: %+v", diags)
+	}
+
+	// PERF174: dynamic key or rec attrset must NOT trigger PERF174
+	if diags := lintString(t, `builtins.attrNames { ${k} = 1; }`); hasRule(diags, "PERF174") {
+		t.Errorf("unexpected PERF174 on dynamic key attrset: %+v", diags)
 	}
 }
 

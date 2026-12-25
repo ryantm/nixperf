@@ -1,6 +1,6 @@
 # Static Lint Rules {#rules}
 
-`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **171 pathological Nix performance rules** (`PERF001`–`PERF171`), 124 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
+`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **174 pathological Nix performance rules** (`PERF001`–`PERF174`), 127 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
 
 | Rule | Slug | Severity | Category | Auto-Fix | Summary |
 | --- | --- | --- | --- | --- | --- |
@@ -175,3 +175,6 @@
 | [PERF169](#perf169) | `chained-package-override` | warning | nixpkgs | no | Chained `.overrideAttrs` or `.override` calls re-evaluate `mkDerivation` and hooks multiple times |
 | [PERF170](#perf170) | `nested-inline-map` | warning | memory | yes | Nested inline-lambda `map (y: ...) (map (x: ...) xs)` allocates an intermediate list |
 | [PERF171](#perf171) | `nested-inline-map-attrs` | warning | memory | yes | Nested inline-lambda `mapAttrs (k: v: ...) (mapAttrs (k: v: ...) s)` allocates an intermediate attrset |
+| [PERF172](#perf172) | `static-literal-list-index` | info | memory | yes | `head`, `last`, or `elemAt` on a literal list allocates the full list to extract one element |
+| [PERF173](#perf173) | `static-string-primop-fold` | info | memory | yes | `substring`, `replaceStrings`, or `fixedWidthString` on constant string literals computes at eval time |
+| [PERF174](#perf174) | `static-attr-names-literal` | info | memory | yes | `builtins.attrNames` on a plain static attrset literal allocates an attrset to list known keys |
