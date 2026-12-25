@@ -194,3 +194,7 @@
 | [PERF188](#perf188) | `concat-lists-of-literal-lists` | info | memory | yes | `concatLists` on nested literal lists allocates temporary inner lists |
 | [PERF189](#perf189) | `static-remove-prefix-suffix` | info | memory | yes | Static or empty-affix `lib.removePrefix`/`removeSuffix`/`hasPrefix`/`hasSuffix`/`hasInfix` |
 | [PERF190](#perf190) | `constant-predicate-list-quantifier` | info | evaluation | yes | Constant-predicate `any`/`all`/`count` or zero-count `lib.sublist` |
+| [PERF191](#perf191) | `static-build-flag-helper` | info | nixpkgs | yes | Constant-argument `cmakeBool`/`cmakeFeature`/`mesonBool`/`mesonEnable`/`mesonOption`/`enableFeature`/`withFeature` |
+| [PERF192](#perf192) | `fileset-unions-trivial` | warning | memory | yes | `lib.fileset.unions` on 0 or 2 elements adds list/fold overhead over `empty` or `union` |
+| [PERF193](#perf193) | `static-versions-pad-and-fixed-width` | info | memory | yes | Static `lib.versions.pad` or `lib.fixedWidthNumber` runs pure-Nix formatting at eval time |
+| [PERF194](#perf194) | `static-drv-name-version-parse` | info | memory | yes | `lib.getName` / `lib.getVersion` on a constant string runs `parseDrvName` at eval time |

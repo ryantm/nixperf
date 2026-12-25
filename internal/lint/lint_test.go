@@ -1033,6 +1033,26 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF190",
 			expr: `let lib = { count = p: xs: builtins.length (builtins.filter p xs); sublist = s: c: xs: [ ]; }; xs = [ 1 2 3 ]; empty = [ ]; in [ (builtins.all (_: true) xs) (builtins.all (_: false) xs) (builtins.all (_: false) empty) (builtins.any (_: false) xs) (builtins.any (_: true) xs) (builtins.any (_: true) empty) (lib.count (_: true) xs) (lib.count (_: false) xs) (lib.sublist 1 0 xs) ]`,
 		},
+		{
+			name: "PERF191_static_build_flag_helpers",
+			rule: "PERF191",
+			expr: `let lib = { cmakeBool = f: b: "-D${f}:BOOL=${if b then "TRUE" else "FALSE"}"; cmakeFeature = f: v: "-D${f}:STRING=${v}"; mesonBool = f: b: "-D${f}=${if b then "true" else "false"}"; mesonEnable = f: b: "-D${f}=${if b then "enabled" else "disabled"}"; mesonOption = f: v: "-D${f}=${v}"; enableFeature = b: f: "--${if b then "enable" else "disable"}-${f}"; enableFeatureAs = b: f: v: if b then "--enable-${f}=${v}" else "--disable-${f}"; withFeature = b: f: "--${if b then "with" else "without"}-${f}"; withFeatureAs = b: f: v: if b then "--with-${f}=${v}" else "--without-${f}"; }; in [ (lib.cmakeBool "TESTS" false) (lib.cmakeFeature "FOO" "bar") (lib.mesonBool "x" true) (lib.mesonEnable "docs" false) (lib.mesonOption "a" "b") (lib.enableFeature true "ssl") (lib.enableFeatureAs true "a" "b") (lib.withFeature false "x") (lib.withFeatureAs false "x" "y") ]`,
+		},
+		{
+			name: "PERF192_fileset_unions_trivial",
+			rule: "PERF192",
+			expr: `let lib = { fileset = { empty = [ ]; union = a: b: a ++ b; unions = xs: builtins.concatLists xs; }; }; a = [ 1 ]; b = [ 2 ]; in [ (lib.fileset.unions [ ]) (lib.fileset.unions [ a b ]) ]`,
+		},
+		{
+			name: "PERF193_static_versions_pad_and_fixed_width",
+			rule: "PERF193",
+			expr: `let lib = { versions = { pad = n: v: if v == "1.2" then "1.2.0" else "1.2.3"; }; fixedWidthNumber = w: n: "0007"; }; in [ (lib.versions.pad 3 "1.2") (lib.versions.pad 3 "1.2.3.4") (lib.fixedWidthNumber 4 7) ]`,
+		},
+		{
+			name: "PERF194_static_getName_getVersion",
+			rule: "PERF194",
+			expr: `let lib = { getName = s: (builtins.parseDrvName s).name; getVersion = s: (builtins.parseDrvName s).version; }; in [ (lib.getName "foo-bar-1.2.3") (lib.getVersion "foo-bar-1.2.3") (lib.getName "plain") (lib.getVersion "plain") ]`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {
@@ -1962,6 +1982,29 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 	// PERF190: non-constant predicate must NOT trigger PERF190
 	if diags := lintString(t, `builtins.all (x: x > 0) xs`); hasRule(diags, "PERF190") {
 		t.Errorf("unexpected PERF190 on dynamic predicate: %+v", diags)
+	}
+
+	// PERF191: dynamic flag arg must NOT trigger PERF191
+	if diags := lintString(t, `lib.cmakeBool "TESTS" doCheck`); hasRule(diags, "PERF191") {
+		t.Errorf("unexpected PERF191 on dynamic bool: %+v", diags)
+	}
+
+	// PERF192: 1-element or 3-element fileset.unions must NOT trigger PERF192
+	if diags := lintString(t, `lib.fileset.unions [ ./a ]`); hasRule(diags, "PERF192") {
+		t.Errorf("unexpected PERF192 on 1-element unions (coerces path): %+v", diags)
+	}
+	if diags := lintString(t, `lib.fileset.unions [ ./a ./b ./c ]`); hasRule(diags, "PERF192") {
+		t.Errorf("unexpected PERF192 on 3-element unions: %+v", diags)
+	}
+
+	// PERF193: fixedWidthNumber overflow (len > width) must NOT trigger PERF193
+	if diags := lintString(t, `lib.fixedWidthNumber 2 123`); hasRule(diags, "PERF193") {
+		t.Errorf("unexpected PERF193 on width overflow: %+v", diags)
+	}
+
+	// PERF194: dynamic drv arg must NOT trigger PERF194
+	if diags := lintString(t, `lib.getVersion pkg`); hasRule(diags, "PERF194") {
+		t.Errorf("unexpected PERF194 on dynamic pkg: %+v", diags)
 	}
 }
 

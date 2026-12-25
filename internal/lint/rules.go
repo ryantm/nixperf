@@ -597,6 +597,30 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		fnName == "lib.versions.majorMinor" || fnName == "versions.majorMinor") {
 		a.checkStaticLibVersions(app, fnName, shortFnName(fnName), args[0])
 	}
+	// PERF191: static build-flag helpers (`cmakeBool`, `cmakeFeature`, `mesonBool`, `mesonEnable`, `mesonOption`, `enableFeature*`, `withFeature*`)
+	switch shortFnName(fnName) {
+	case "cmakeBool", "cmakeFeature", "mesonBool", "mesonEnable", "mesonOption",
+		"enableFeature", "enableFeatureAs", "withFeature", "withFeatureAs":
+		if fnName == shortFnName(fnName) || strings.HasPrefix(fnName, "lib.") || strings.HasPrefix(fnName, "strings.") {
+			a.checkStaticBuildFlagHelper(app, fnName, shortFnName(fnName), args)
+		}
+	}
+	// PERF192: trivial `lib.fileset.unions [ ]` / `[ a b ]`
+	if len(args) == 1 && (fnName == "lib.fileset.unions" || fnName == "fileset.unions") {
+		a.checkTrivialFilesetUnions(app, fnName, args[0])
+	}
+	// PERF193: static `lib.versions.pad` and `lib.fixedWidthNumber`
+	if len(args) == 2 && (fnName == "lib.versions.pad" || fnName == "versions.pad") {
+		a.checkStaticVersionsPad(app, fnName, args[0], args[1])
+	}
+	if len(args) == 2 && (fnName == "lib.fixedWidthNumber" || fnName == "lib.strings.fixedWidthNumber" || fnName == "strings.fixedWidthNumber" || fnName == "fixedWidthNumber") {
+		a.checkStaticFixedWidthNumber(app, fnName, args[0], args[1])
+	}
+	// PERF194: static `lib.getName` / `lib.getVersion`
+	if len(args) == 1 && (fnName == "lib.getName" || fnName == "lib.strings.getName" || fnName == "strings.getName" || fnName == "getName" ||
+		fnName == "lib.getVersion" || fnName == "lib.strings.getVersion" || fnName == "strings.getVersion" || fnName == "getVersion") {
+		a.checkStaticGetNameOrVersion(app, fnName, shortFnName(fnName), args[0])
+	}
 
 	// PERF100: `builtins.fetchGit` with remote URL and no `shallow = true`
 	if len(args) == 1 && (fnName == "builtins.fetchGit" || fnName == "fetchGit") {
