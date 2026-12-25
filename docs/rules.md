@@ -1,6 +1,6 @@
 # Static Lint Rules {#rules}
 
-`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **165 pathological Nix performance rules** (`PERF001`–`PERF165`), 119 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
+`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **168 pathological Nix performance rules** (`PERF001`–`PERF168`), 122 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
 
 | Rule | Slug | Severity | Category | Auto-Fix | Summary |
 | --- | --- | --- | --- | --- | --- |
@@ -169,3 +169,6 @@
 | [PERF163](#perf163) | `mk-if-const-bool` | info | nixos | yes | Constant-boolean `lib.mkIf true` or dead `lib.mkIf false` branch in `lib.mkMerge` |
 | [PERF164](#perf164) | `lib-has-suffix-static-in-loop` | warning | evaluation | yes | `lib.hasSuffix "lit" s` inside a traversal loop allocates curried closures per element |
 | [PERF165](#perf165) | `lib-has-infix-static-in-loop` | warning | evaluation | yes | `lib.hasInfix "lit" s` inside a traversal loop re-runs `escapeRegex` and curried closures per element |
+| [PERF166](#perf166) | `filter-attrs-has-attr-over-intersect` | warning | complexity | yes | `lib.filterAttrs` testing `other ? ${k}` / `hasAttr k other` instead of C++ `intersectAttrs`/`removeAttrs` |
+| [PERF167](#perf167) | `gen-attrs-small-static-list` | warning | memory | yes | `lib.genAttrs` on a small static string list allocates `{ name; value; }` pairs and runs `listToAttrs` |
+| [PERF168](#perf168) | `compose-many-extensions-trivial` | info | nixpkgs | yes | `lib.composeManyExtensions` on 0 or 1 overlay adds pure-Nix `foldr` wrapper overhead |

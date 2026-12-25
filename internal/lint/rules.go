@@ -712,10 +712,11 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkAttrNamesOfMapAttrs(app, args[0])
 	}
 
-	// PERF031, PERF032, PERF067 & PERF076: `filterAttrs` checks
+	// PERF031, PERF032, PERF067, PERF076 & PERF166: `filterAttrs` checks
 	if len(args) == 2 && (fnName == "filterAttrs" || fnName == "lib.filterAttrs" || fnName == "lib.attrsets.filterAttrs") {
 		a.checkTrivialFilterAttrsTrue(app, args[0], args[1])
-		if !a.checkFilterAttrsOfFilterAttrs(app, fnName, args[0], args[1]) {
+		if !a.checkFilterAttrsOfFilterAttrs(app, fnName, args[0], args[1]) &&
+			!a.checkFilterAttrsHasAttrOther(app, args[0], args[1]) {
 			a.checkFilterAttrsBuiltins(app, args[0], args[1])
 		}
 	}
@@ -894,9 +895,14 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		}
 	}
 
-	// PERF035: `lib.genAttrs (attrNames s) ...` -> `builtins.mapAttrs`
+	// PERF035 & PERF167: `lib.genAttrs` checks
 	if len(args) == 2 && (fnName == "genAttrs" || fnName == "lib.genAttrs" || fnName == "lib.attrsets.genAttrs") {
 		a.checkGenAttrsOfAttrNames(app, args[0], args[1])
+		a.checkGenAttrsSmallStaticList(app, fnName, args[0], args[1])
+	}
+	// PERF168: `lib.composeManyExtensions [ ]` / `[ f ]`
+	if len(args) == 1 && (fnName == "composeManyExtensions" || fnName == "lib.composeManyExtensions" || fnName == "lib.fixedPoints.composeManyExtensions") {
+		a.checkComposeManyExtensionsTrivial(app, fnName, args[0])
 	}
 
 	// PERF137: nested `removeAttrs`; PERF138: `concatLines (map ...)`

@@ -908,6 +908,21 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF165",
 			expr: `let lib = { hasInfix = inf: s: builtins.match (".*" + inf + ".*") "${s}" != null; }; xs = [ "pool.ntp.org" "a\npool\nb" "server.local" "" ]; in builtins.map (s: if lib.hasInfix "pool" s then "p" else "s") xs`,
 		},
+		{
+			name: "PERF166_filterAttrs_hasAttr_other_over_intersect",
+			rule: "PERF166",
+			expr: `let lib = { filterAttrs = p: s: builtins.removeAttrs s (builtins.filter (k: !p k s.${k}) (builtins.attrNames s)); }; s = { a = 1; b = 2; c = 3; }; other = { a = true; c = false; z = 9; }; in [ (lib.filterAttrs (k: _: other ? ${k}) s) (lib.filterAttrs (k: _: builtins.hasAttr k other) s) (lib.filterAttrs (k: _: !(other ? ${k})) s) (lib.filterAttrs (k: _: !(builtins.hasAttr k other)) s) ]`,
+		},
+		{
+			name: "PERF167_genAttrs_small_static_list",
+			rule: "PERF167",
+			expr: `let lib = { genAttrs = names: f: builtins.listToAttrs (builtins.map (n: { name = n; value = f n; }) names); }; fn = s: s + "!"; in [ (lib.genAttrs [ ] fn) (lib.genAttrs [ "a" "b-c" ] fn) (lib.genAttrs [ "x" "y" ] (_: true)) ]`,
+		},
+		{
+			name: "PERF168_composeManyExtensions_trivial",
+			rule: "PERF168",
+			expr: `let lib = { composeManyExtensions = exts: final: prev: builtins.foldl' (acc: ext: acc // ext final (prev // acc)) {} exts; }; ov = final: prev: { x = prev.x + 1; }; in [ ((lib.composeManyExtensions [ ]) {} { x = 1; }) ((lib.composeManyExtensions [ ov ]) {} { x = 1; }) ]`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {
@@ -1705,6 +1720,24 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 	}
 	if diags := lintString(t, `lib.hasInfix "pool" s`); hasRule(diags, "PERF165") {
 		t.Errorf("unexpected PERF165 outside loop: %+v", diags)
+	}
+
+	// PERF166: value-dependent predicate must NOT trigger PERF166
+	if diags := lintString(t, `lib.filterAttrs (k: v: v && other ? ${k}) s`); hasRule(diags, "PERF166") {
+		t.Errorf("unexpected PERF166 when value param is used: %+v", diags)
+	}
+
+	// PERF167: duplicate keys or expensive lambda body across multiple keys must NOT trigger PERF167
+	if diags := lintString(t, `lib.genAttrs [ "a" "a" ] f`); hasRule(diags, "PERF167") {
+		t.Errorf("unexpected PERF167 on duplicate keys: %+v", diags)
+	}
+	if diags := lintString(t, `lib.genAttrs [ "a" "b" ] (_: expensiveCall 1 2)`); hasRule(diags, "PERF167") {
+		t.Errorf("unexpected PERF167 duplicating non-cheap body: %+v", diags)
+	}
+
+	// PERF168: 2+ overlays must NOT trigger PERF168
+	if diags := lintString(t, `lib.composeManyExtensions [ a b ]`); hasRule(diags, "PERF168") {
+		t.Errorf("unexpected PERF168 on 2 overlays: %+v", diags)
 	}
 }
 

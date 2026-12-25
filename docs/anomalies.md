@@ -1,6 +1,6 @@
 # Runtime Anomalies {#anomalies}
 
-`nixperf profile` and `nixperf optimize` automatically analyze OS `getrusage` metrics, Nix evaluator counters (`NIX_SHOW_STATS`, `NIX_COUNT_CALLS`), flamegraph samples, and IFD events to surface **20 runtime performance anomalies** (`RT001`–`RT020`).
+`nixperf profile` and `nixperf optimize` automatically analyze OS `getrusage` metrics, Nix evaluator counters (`NIX_SHOW_STATS`, `NIX_COUNT_CALLS`), flamegraph samples, and IFD events to surface **22 runtime performance anomalies** (`RT001`–`RT022`).
 
 | Code | Anomaly | Related Static Rules |
 | --- | --- | --- |
@@ -24,3 +24,5 @@
 | [RT018](#rt018) | Concentrated single-site attribute lookup hotspot | [RT008](#rt008), [PERF018](#perf018), [PERF112](#perf112) |
 | [RT019](#rt019) | Deep pure-Nix recursion stack detected in flamegraph | [RT009](#rt009), [PERF013](#perf013), [PERF025](#perf025), [PERF130](#perf130) |
 | [RT020](#rt020) | Parallel-eval fiber thunk contention detected | [RT005](#rt005), [RT010](#rt010), [RT017](#rt017) |
+| [RT021](#rt021) | High `derivationStrict` instantiation volume during evaluation | [PERF070](#perf070), [PERF087](#perf087), [PERF089](#perf089) |
+| [RT022](#rt022) | Heavy `sort`, `compareVersions`, or `genericClosure` primop volume | [PERF088](#perf088), [PERF101](#perf101) |

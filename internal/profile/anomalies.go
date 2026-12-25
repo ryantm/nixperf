@@ -450,6 +450,42 @@ func DetectAnomalies(r *ProfileResult) []Anomaly {
 		}
 	}
 
+	// RT021: High `builtins.derivationStrict` instantiation churn
+	if s != nil && s.PrimOps["derivationStrict"] >= 200 {
+		drvOps := s.PrimOps["derivationStrict"]
+		sev := "medium"
+		if drvOps >= 1_000 {
+			sev = "high"
+		}
+		out = append(out, Anomaly{
+			Code:       "RT021",
+			Severity:   sev,
+			Title:      "High `derivationStrict` instantiation volume during evaluation",
+			Evidence:   fmt.Sprintf("`builtins.derivationStrict` invoked %d times", drvOps),
+			Suggestion: "Avoid forcing entire package sets (`types.attrsOf types.package`, strict `mapAttrs` over `pkgs`) and avoid creating per-item `writeText`/`runCommand` derivations inside loops when one combined derivation suffices.",
+		})
+	}
+
+	// RT022: Heavy `builtins.sort` / `compareVersions` / `genericClosure` algorithmic primop volume
+	if s != nil {
+		sortOps := s.PrimOps["sort"]
+		cmpOps := s.PrimOps["compareVersions"]
+		gcOps := s.PrimOps["genericClosure"]
+		if sortOps >= 2_000 || cmpOps >= 5_000 || gcOps >= 200 {
+			sev := "medium"
+			if sortOps >= 10_000 || cmpOps >= 25_000 || gcOps >= 1_000 {
+				sev = "high"
+			}
+			out = append(out, Anomaly{
+				Code:       "RT022",
+				Severity:   sev,
+				Title:      "Heavy `sort`, `compareVersions`, or `genericClosure` primop volume",
+				Evidence:   fmt.Sprintf("sort=%d, compareVersions=%d, genericClosure=%d", sortOps, cmpOps, gcOps),
+				Suggestion: "Hoist invariant sorts out of loops, pass `builtins.lessThan` directly to `builtins.sort` for the C++ fast path (`PERF101`), and use Schwarzian decorate-sort-undecorate (`PERF088`) when comparators parse strings or versions.",
+			})
+		}
+	}
+
 	for i := range out {
 		if out[i].DocsURL == "" && out[i].Code != "" {
 			out[i].DocsURL = AnomalyDocURL(out[i].Code)

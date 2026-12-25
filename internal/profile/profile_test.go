@@ -183,3 +183,29 @@ func TestDetectAnomaliesRT019AndRT020(t *testing.T) {
 		t.Errorf("expected RT020 severity high for waitRatio 70%%, got %q", got["RT020"].Severity)
 	}
 }
+
+func TestDetectAnomaliesRT021AndRT022(t *testing.T) {
+	res := &ProfileResult{
+		NixStats: &NixStats{
+			PrimOps: map[string]int64{
+				"derivationStrict": 1200,
+				"sort":             3000,
+				"compareVersions":  6000,
+			},
+		},
+	}
+	anomalies := DetectAnomalies(res)
+	got := make(map[string]Anomaly)
+	for _, a := range anomalies {
+		got[a.Code] = a
+		if a.DocsURL != AnomalyDocURL(a.Code) {
+			t.Errorf("anomaly %s missing expected DocsURL, got %q", a.Code, a.DocsURL)
+		}
+	}
+	if _, ok := got["RT021"]; !ok || got["RT021"].Severity != "high" {
+		t.Errorf("expected high RT021 on derivationStrict=1200, got %+v", anomalies)
+	}
+	if _, ok := got["RT022"]; !ok || got["RT022"].Severity != "medium" {
+		t.Errorf("expected medium RT022 on sort=3000/compareVersions=6000, got %+v", anomalies)
+	}
+}
