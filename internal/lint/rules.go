@@ -883,6 +883,22 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 	if len(args) == 1 && (fnName == "lib.normalizePath" || fnName == "lib.strings.normalizePath" || fnName == "strings.normalizePath" || fnName == "normalizePath") {
 		a.checkStaticNormalizePath(app, fnName, args[0])
 	}
+	// PERF226: empty indexed/zip/exclusivity combinators
+	if len(args) == 2 && (fnName == "lib.zipLists" || fnName == "lib.lists.zipLists" || fnName == "lists.zipLists" || fnName == "zipLists" ||
+		fnName == "lib.imap0" || fnName == "lib.lists.imap0" || fnName == "lists.imap0" || fnName == "imap0" ||
+		fnName == "lib.imap1" || fnName == "lib.lists.imap1" || fnName == "lists.imap1" || fnName == "imap1" ||
+		fnName == "lib.concatImapStrings" || fnName == "lib.strings.concatImapStrings" || fnName == "strings.concatImapStrings" || fnName == "concatImapStrings" ||
+		fnName == "lib.mutuallyExclusive" || fnName == "lib.lists.mutuallyExclusive" || fnName == "lists.mutuallyExclusive" || fnName == "mutuallyExclusive") {
+		a.checkEmptyIndexedOrZipCombinator(app, fnName, shortFnName(fnName), args)
+	}
+	if len(args) == 3 && (fnName == "lib.zipListsWith" || fnName == "lib.lists.zipListsWith" || fnName == "lists.zipListsWith" || fnName == "zipListsWith" ||
+		fnName == "lib.concatImapStringsSep" || fnName == "lib.strings.concatImapStringsSep" || fnName == "strings.concatImapStringsSep" || fnName == "concatImapStringsSep") {
+		a.checkEmptyIndexedOrZipCombinator(app, fnName, shortFnName(fnName), args)
+	}
+	// PERF227: static `builtins.splitVersion`
+	if len(args) == 1 && isBuiltinOrLib(fnName, "splitVersion") {
+		a.checkStaticSplitVersion(app, fnName, args[0])
+	}
 	// PERF057 upgrade: `lib.nameValuePair k v` inside any traversal loop
 	if len(args) == 2 && (fnName == "lib.nameValuePair" || fnName == "lib.attrsets.nameValuePair" || fnName == "attrsets.nameValuePair" || fnName == "nameValuePair") {
 		a.checkNameValuePairInLoop(app, fnName, args[0], args[1])
@@ -1957,6 +1973,9 @@ func (a *analyzer) checkBinary(b *nixparse.BinaryExpr) {
 			return
 		}
 		if a.checkOptionalEmptinessCmp(b) {
+			return
+		}
+		if a.checkLengthPreservingTransformEmptyCmp(b) {
 			return
 		}
 		a.checkLengthEmptyList(b)

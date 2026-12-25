@@ -228,3 +228,6 @@
 | [PERF222](#perf222) | `filter-attrs-single-key-eq` | warning | algorithmic | yes | `lib.filterAttrs (k: _: k == "key") s` scans all keys in O(n) instead of O(log n) lookup |
 | [PERF223](#perf223) | `any-all-of-filter` | warning | evaluation | yes | `any`/`all` over `filter` allocates an intermediate list instead of fusing into short-circuiting `builtins.any`/`builtins.all` |
 | [PERF224](#perf224) | `static-normalize-path-and-empty-foldr` | info | memory | yes | `lib.strings.normalizePath` on a constant string or pure-Nix `foldr`/`foldl` on `[ ]` |
+| [PERF225](#perf225) | `length-preserving-transform-empty-cmp` | warning | memory | yes | Emptiness check on `map`/`reverseList`/`sort`/`unique`/`listToAttrs`/`mapAttrs` allocates a throwaway container |
+| [PERF226](#perf226) | `empty-indexed-and-zip-combinators` | info | memory | yes | Empty-list `zipLists`/`zipListsWith`/`imap0`/`imap1`/`concatImapStrings`/`mutuallyExclusive` invokes pure-Nix closures needlessly |
+| [PERF227](#perf227) | `static-split-version` | info | memory | yes | `builtins.splitVersion` on a constant version string allocates the token list at eval time |

@@ -1199,6 +1199,21 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF224",
 			expr: `let lib = { strings = { normalizePath = s: if s == "/a//b///c/" then "/a/b/c/" else s; }; foldr = f: init: xs: init; foldl = f: init: xs: init; }; in [ (lib.strings.normalizePath "/a//b///c/") (lib.foldr (a: b: a + b) 42 [ ]) (lib.foldl (a: b: a + b) "ok" [ ]) ]`,
 		},
+		{
+			name: "PERF225_length_preserving_transform_empty_cmp",
+			rule: "PERF225",
+			expr: `let lib = { reverseList = xs: xs; unique = xs: xs; }; xs = [ 1 2 ]; e = [ ]; s = { a = 1; }; es = { }; in [ (builtins.map (x: x + 1) xs == [ ]) (builtins.map (x: x + 1) e == [ ]) (lib.reverseList xs != [ ]) (builtins.sort builtins.lessThan e == [ ]) (lib.unique xs == [ ]) (builtins.listToAttrs [ { name = "a"; value = 1; } ] == { }) (builtins.listToAttrs e == { }) (builtins.mapAttrs (_: v: v + 1) es == { }) (builtins.mapAttrs (_: v: v + 1) s != { }) ]`,
+		},
+		{
+			name: "PERF226_empty_indexed_and_zip_combinators",
+			rule: "PERF226",
+			expr: `let lib = { zipLists = a: b: [ ]; zipListsWith = f: a: b: [ ]; imap0 = f: xs: [ ]; imap1 = f: xs: [ ]; concatImapStrings = f: xs: ""; concatImapStringsSep = sep: f: xs: ""; mutuallyExclusive = a: b: true; }; ys = [ 1 2 ]; in [ (lib.zipLists [ ] ys) (lib.zipLists ys [ ]) (lib.zipListsWith (a: b: a) [ ] ys) (lib.imap0 (i: x: i) [ ]) (lib.imap1 (i: x: i) [ ]) (lib.concatImapStrings (i: x: "") [ ]) (lib.concatImapStringsSep "," (i: x: "") [ ]) (lib.mutuallyExclusive [ ] ys) (lib.mutuallyExclusive ys [ ]) ]`,
+		},
+		{
+			name: "PERF227_static_splitVersion",
+			rule: "PERF227",
+			expr: `[ (builtins.splitVersion "1.2.3") (builtins.splitVersion "1.2.3-rc1") (builtins.splitVersion "2.10.0pre2") (builtins.splitVersion "") ]`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {
