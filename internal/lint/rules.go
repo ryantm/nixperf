@@ -512,6 +512,26 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 			return
 		}
 	}
+	// PERF207: static `lib.showAttrPath [ "a" "b" ]`
+	if len(args) == 1 && (fnName == "lib.showAttrPath" || fnName == "lib.attrsets.showAttrPath" || fnName == "lib.strings.showAttrPath" || fnName == "showAttrPath") {
+		a.checkStaticShowAttrPath(app, fnName, args[0])
+	}
+	// PERF208: static `builtins.baseNameOf` / `builtins.dirOf`
+	if len(args) == 1 && (isBuiltinOrLib(fnName, "baseNameOf") || isBuiltinOrLib(fnName, "dirOf")) {
+		a.checkStaticBaseNameOrDirOf(app, fnName, shortFnName(fnName), args[0])
+	}
+	// PERF209: trivial `builtins.toJSON` / `builtins.typeOf`
+	if len(args) == 1 && (isBuiltinOrLib(fnName, "toJSON") || isBuiltinOrLib(fnName, "typeOf")) {
+		a.checkStaticToJSONOrTypeOf(app, fnName, shortFnName(fnName), args[0])
+	}
+	// PERF210: unlocked remote `builtins.getFlake` and `builtins.trace` / `lib.traceVal*` in loops
+	if len(args) == 1 && (fnName == "builtins.getFlake" || fnName == "getFlake") {
+		a.checkUnpinnedGetFlake(app, fnName, args[0])
+	}
+	if (len(args) == 2 && (fnName == "builtins.trace" || fnName == "trace")) ||
+		(len(args) >= 1 && (fnName == "lib.traceVal" || fnName == "lib.traceValSeq" || fnName == "lib.traceValSeqN" || fnName == "lib.debug.traceVal")) {
+		a.checkTraceInLoop(app, fnName)
+	}
 
 	// PERF001, PERF002, PERF003, PERF004, PERF013, PERF026, PERF028, PERF053, PERF055, PERF115 & PERF176: Fold rules
 	if len(args) == 3 && isFoldFn(fnName) {

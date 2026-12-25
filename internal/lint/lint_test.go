@@ -1108,6 +1108,21 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF206",
 			expr: `let x = 42; in [ (builtins.partition (v: v > 0) [ ]) (builtins.groupBy (v: v) [ ]) (builtins.sort builtins.lessThan [ ]) (builtins.sort builtins.lessThan [ x ]) ]`,
 		},
+		{
+			name: "PERF207_static_showAttrPath",
+			rule: "PERF207",
+			expr: `let lib = { showAttrPath = xs: if xs == [] then "" else "a.\"b.c\".d"; }; in [ (lib.showAttrPath [ ]) (lib.showAttrPath [ "a" "b.c" "d" ]) ]`,
+		},
+		{
+			name: "PERF208_static_baseNameOf_dirOf",
+			rule: "PERF208",
+			expr: `[ (builtins.baseNameOf "/etc/nixos/configuration.nix") (builtins.dirOf "/etc/nixos/configuration.nix") (builtins.dirOf "/foo") ]`,
+		},
+		{
+			name: "PERF209_static_toJSON_and_typeOf",
+			rule: "PERF209",
+			expr: `[ (builtins.toJSON { }) (builtins.toJSON [ ]) (builtins.toJSON true) (builtins.toJSON null) (builtins.toJSON 42) (builtins.typeOf { a = 1; }) (builtins.typeOf [ 1 2 ]) ]`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {
@@ -2124,6 +2139,35 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 	// PERF206: multi-element sort must NOT trigger PERF206
 	if diags := lintString(t, `builtins.sort builtins.lessThan [ 2 1 ]`); hasRule(diags, "PERF206") {
 		t.Errorf("unexpected PERF206 on 2-element sort: %+v", diags)
+	}
+
+	// PERF207: dynamic element in showAttrPath must NOT trigger PERF207
+	if diags := lintString(t, `lib.showAttrPath [ "a" k ]`); hasRule(diags, "PERF207") {
+		t.Errorf("unexpected PERF207 on dynamic showAttrPath: %+v", diags)
+	}
+
+	// PERF208: trailing slash or plain filename must NOT trigger PERF208
+	if diags := lintString(t, `builtins.baseNameOf "/a/b/"`); hasRule(diags, "PERF208") {
+		t.Errorf("unexpected PERF208 on trailing slash: %+v", diags)
+	}
+
+	// PERF209: non-empty toJSON set or rec set in typeOf must NOT trigger PERF209
+	if diags := lintString(t, `builtins.toJSON { a = 1; }`); hasRule(diags, "PERF209") {
+		t.Errorf("unexpected PERF209 on non-empty toJSON: %+v", diags)
+	}
+
+	// PERF210: unlocked getFlake and trace in loop trigger advisory warning; pinned getFlake / top-level trace do not
+	if diags := lintString(t, `builtins.getFlake "github:NixOS/nixpkgs"`); !hasRule(diags, "PERF210") {
+		t.Errorf("expected PERF210 on unlocked getFlake, got %+v", diags)
+	}
+	if diags := lintString(t, `builtins.getFlake "github:NixOS/nixpkgs?rev=abc123&narHash=sha256-xyz"`); hasRule(diags, "PERF210") {
+		t.Errorf("unexpected PERF210 on pinned getFlake: %+v", diags)
+	}
+	if diags := lintString(t, `builtins.map (x: builtins.trace x x) xs`); !hasRule(diags, "PERF210") {
+		t.Errorf("expected PERF210 on trace inside loop, got %+v", diags)
+	}
+	if diags := lintString(t, `builtins.trace "hi" 1`); hasRule(diags, "PERF210") {
+		t.Errorf("unexpected PERF210 on top-level trace: %+v", diags)
 	}
 }
 

@@ -210,3 +210,7 @@
 | [PERF204](#perf204) | `static-escape-regex-xml` | info | memory | yes | Static `lib.escapeRegex` or `lib.escapeXML` runs pure-Nix escaping at eval time |
 | [PERF205](#perf205) | `static-version-compare` | info | evaluation | yes | Static `lib.versionOlder` / `lib.versionAtLeast` on constant numeric versions |
 | [PERF206](#perf206) | `empty-builtin-partition-sort-groupby` | info | memory | yes | Trivial `builtins.partition`/`groupBy` on `[ ]` or `builtins.sort` on 0–1 element literals |
+| [PERF207](#perf207) | `static-show-attr-path` | info | memory | yes | `lib.showAttrPath` on a constant string list formats the path at eval time |
+| [PERF208](#perf208) | `static-base-name-and-dir-of` | info | memory | yes | `builtins.baseNameOf` / `builtins.dirOf` on a constant path string |
+| [PERF209](#perf209) | `static-to-json-and-typeof-literal` | info | memory | yes | Trivial `builtins.toJSON` on constants or `builtins.typeOf` on container literals |
+| [PERF210](#perf210) | `unpinned-get-flake-and-trace-in-loop` | warning | evaluation | no | Unlocked remote `builtins.getFlake` or `builtins.trace` inside a traversal loop |
