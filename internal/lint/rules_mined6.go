@@ -244,10 +244,10 @@ func isSimpleNixIdent(s string) bool {
 
 // PERF096: Chained literal attrset updates (`base // { a = 1; } // { b = 2; }` or `{ a = 1; } // { b = 2; }`)
 // with provably disjoint single-segment static keys.
-func (a *analyzer) checkChainedLiteralAttrsetUpdate(b *nixparse.BinaryExpr) {
+func (a *analyzer) checkChainedLiteralAttrsetUpdate(b *nixparse.BinaryExpr) bool {
 	// Only inspect outermost `//` chain so we emit once for `base // { a = 1; } // { b = 2; } // { c = 3; }`.
 	if pBin, ok := a.enclosingNonParenParent().(*nixparse.BinaryExpr); ok && pBin.Op == nixparse.TokUpdate {
-		return
+		return false
 	}
 	// Flatten left-associative `//` operands.
 	var operands []nixparse.Expr
@@ -263,7 +263,7 @@ func (a *analyzer) checkChainedLiteralAttrsetUpdate(b *nixparse.BinaryExpr) {
 	}
 	flatten(b)
 	if len(operands) < 2 {
-		return
+		return false
 	}
 
 	// Find any contiguous run of >= 2 plain non-recursive attrset literals with disjoint single-segment static keys.
@@ -315,7 +315,7 @@ func (a *analyzer) checkChainedLiteralAttrsetUpdate(b *nixparse.BinaryExpr) {
 		i++
 	}
 	if !mergedAny {
-		return
+		return false
 	}
 	repl := strings.Join(outParts, " // ")
 	a.emit("PERF096", b.Span,
@@ -326,6 +326,7 @@ func (a *analyzer) checkChainedLiteralAttrsetUpdate(b *nixparse.BinaryExpr) {
 			Safe:  true,
 			Edits: []TextEdit{{Start: b.Span.Start, End: b.Span.End, Replacement: repl}},
 		})
+	return true
 }
 
 func isPlainDisjointStaticAttrSet(e nixparse.Expr) (*nixparse.AttrSetExpr, bool) {

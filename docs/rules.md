@@ -1,6 +1,6 @@
 # Static Lint Rules {#rules}
 
-`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **148 pathological Nix performance rules** (`PERF001`–`PERF148`), 102 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
+`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **150 pathological Nix performance rules** (`PERF001`–`PERF150`), 104 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
 
 | Rule | Slug | Severity | Category | Auto-Fix | Summary |
 | --- | --- | --- | --- | --- | --- |
@@ -152,3 +152,5 @@
 | [PERF146](#perf146) | `static-string-to-characters` | warning | memory | yes | `lib.stringToCharacters` on a static ASCII string allocates `genList` + N `substring` thunks |
 | [PERF147](#perf147) | `find-first-index-static-enum` | warning | complexity | yes | `lib.lists.findFirstIndex` linearly scans a static string list instead of O(log n) attrset indexing |
 | [PERF148](#perf148) | `static-to-lower-upper` | info | memory | yes | `lib.toLower` / `lib.toUpper` on a static string literal runs 26-entry `replaceStrings` at eval time |
+| [PERF149](#perf149) | `chained-same-cond-optional-attrs` | warning | memory | yes | Adjacent `lib.optionalAttrs` updates with the same condition allocate extra attrsets |
+| [PERF150](#perf150) | `redundant-double-idempotent-call` | warning | memory | yes | Nested duplicate call to idempotent `lib` function (`flatten`, `toLower`, `toUpper`, `trim`, `cleanSource`) |

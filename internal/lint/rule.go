@@ -2028,6 +2028,32 @@ var catalog = []RuleMeta{
 		BadExample:  `lib.toLower "HELLO_WORLD"`,
 		GoodExample: `"hello_world"`,
 	},
+	{
+		ID:          "PERF149",
+		Name:        "chained-same-cond-optional-attrs",
+		Title:       "Adjacent `lib.optionalAttrs` updates with the same condition allocate extra attrsets",
+		Severity:    SeverityWarning,
+		Category:    "memory",
+		AutoFixable: true,
+		Summary:     "Chaining `lib.optionalAttrs cond { a = 1; } // lib.optionalAttrs cond { b = 2; }` with identical `cond` and disjoint static keys evaluates `cond` twice, calls pure-Nix `optionalAttrs` twice, and performs an extra `//` attrset copy.",
+		Impact:      "Up to 100% extra GC allocations, 25% more thunks, and 50% more `Env` frames and Nix function calls vs a single merged `optionalAttrs`.",
+		FixGuide:    "Merge adjacent disjoint attrsets guarded by the same condition into one `lib.optionalAttrs cond { a = 1; b = 2; }`.",
+		BadExample:  `base // lib.optionalAttrs cfg.enable { a = 1; } // lib.optionalAttrs cfg.enable { b = 2; }`,
+		GoodExample: `base // lib.optionalAttrs cfg.enable { a = 1; b = 2; }`,
+	},
+	{
+		ID:          "PERF150",
+		Name:        "redundant-double-idempotent-call",
+		Title:       "Nested duplicate call to idempotent `lib` function (`flatten`, `toLower`, `toUpper`, `trim`, `cleanSource`)",
+		Severity:    SeverityWarning,
+		Category:    "memory",
+		AutoFixable: true,
+		Summary:     "Nesting `lib.flatten (lib.flatten xs)`, `lib.toLower (lib.toLower s)`, `lib.toUpper (lib.toUpper s)`, `lib.trim (lib.trim s)`, or `lib.cleanSource (lib.cleanSource p)` runs an idempotent pure-Nix pass twice and allocates redundant intermediate values.",
+		Impact:      "8%–46% extra GC allocations and 33%–99.8% more thunks compared to calling the function once.",
+		FixGuide:    "Remove the redundant outer call.",
+		BadExample:  `lib.flatten (lib.flatten xs)`,
+		GoodExample: `lib.flatten xs`,
+	},
 }
 
 var catalogByID map[string]RuleMeta

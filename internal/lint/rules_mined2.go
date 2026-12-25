@@ -516,6 +516,9 @@ func (a *analyzer) checkConcatMapSingletonOrFilter(app *nixparse.AppExpr, fnArg,
 	// Case 3 & 4: `concatMap (x: lib.optional cond val) xs`
 	if _, optArgs, ok := matchCall(body, "optional"); ok && len(optArgs) == 2 {
 		condExpr, valExpr := optArgs[0], optArgs[1]
+		if isIdentNamed(condExpr, "true") || isIdentNamed(condExpr, "false") {
+			return
+		}
 		if isIdentNamed(valExpr, param) {
 			repl := a.maybeWrapExpr(fmt.Sprintf("builtins.filter (%s: %s) %s",
 				param, a.file.Slice(condExpr.GetSpan()), formatAsArg(a.file, listArg)))
@@ -539,6 +542,41 @@ func (a *analyzer) checkConcatMapSingletonOrFilter(app *nixparse.AppExpr, fnArg,
 				Safe:  true,
 				Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
 			})
+		return
+	}
+
+	// Case 5: `concatMap (x: lib.optionals cond [ expr ]) xs`
+	if _, optArgs, ok := matchCall(body, "optionals"); ok && len(optArgs) == 2 {
+		condExpr := optArgs[0]
+		if isIdentNamed(condExpr, "true") || isIdentNamed(condExpr, "false") {
+			return
+		}
+		if lst, ok := nixparse.UnwrapParen(optArgs[1]).(*nixparse.ListExpr); ok && len(lst.Elems) == 1 {
+			valExpr := lst.Elems[0]
+			if isIdentNamed(valExpr, param) {
+				repl := a.maybeWrapExpr(fmt.Sprintf("builtins.filter (%s: %s) %s",
+					param, a.file.Slice(condExpr.GetSpan()), formatAsArg(a.file, listArg)))
+				a.emit("PERF048", app.Span,
+					"`concatMap (x: lib.optionals cond [ x ])` invokes pure-Nix `optionals` and allocates singleton lists instead of `builtins.filter`.",
+					fmt.Sprintf("Replace with `%s`.", repl),
+					&Fix{
+						Title: "Replace `concatMap` + singleton `optionals` with `builtins.filter`",
+						Safe:  true,
+						Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+					})
+				return
+			}
+			repl := a.maybeWrapExpr(fmt.Sprintf("builtins.map (%s: %s) (builtins.filter (%s: %s) %s)",
+				param, a.file.Slice(valExpr.GetSpan()), param, a.file.Slice(condExpr.GetSpan()), formatAsArg(a.file, listArg)))
+			a.emit("PERF048", app.Span,
+				"`concatMap (x: lib.optionals cond [ expr ])` invokes pure-Nix `optionals` and allocates singleton lists on every item.",
+				fmt.Sprintf("Replace with `%s`.", repl),
+				&Fix{
+					Title: "Replace `concatMap` + singleton `optionals` with `builtins.map` over `builtins.filter`",
+					Safe:  true,
+					Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+				})
+		}
 	}
 }
 

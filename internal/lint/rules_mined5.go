@@ -553,6 +553,40 @@ func (a *analyzer) checkNoopReplaceStrings(app *nixparse.AppExpr, fromArg, toArg
 	return true
 }
 
+func (a *analyzer) checkNoopRemovePrefixSuffix(app *nixparse.AppExpr, fnName, short string, affixArg, strArg nixparse.Expr) {
+	affix, ok := staticStringOf(affixArg)
+	if !ok || affix != "" {
+		return
+	}
+	// Skip if parent is `if hasPrefix "" s then removePrefix "" s else s` (handled by PERF141 without overlap).
+	if pIf, ok := a.enclosingNonParenParent().(*nixparse.IfExpr); ok && nixparse.UnwrapParen(pIf.Then) == app {
+		return
+	}
+	repl := a.maybeWrapExpr(strings.TrimSpace(a.file.Slice(strArg.GetSpan())))
+	a.emit("PERF076", app.Span,
+		fmt.Sprintf("`%s \"\" s` runs pure-Nix length/substring logic for a no-op.", fnName),
+		fmt.Sprintf("Replace with `%s`.", repl),
+		&Fix{
+			Title: fmt.Sprintf("Remove no-op `%s \"\"`", short),
+			Safe:  true,
+			Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+		})
+}
+
+func (a *analyzer) checkZeroSublist(app *nixparse.AppExpr, fnName string, countArg nixparse.Expr) {
+	if !isIntLitZero(countArg) {
+		return
+	}
+	a.emit("PERF076", app.Span,
+		fmt.Sprintf("`%s start 0 xs` always returns `[ ]`.", fnName),
+		"Replace with `[ ]`.",
+		&Fix{
+			Title: "Replace zero-count `lib.sublist` with `[ ]`",
+			Safe:  true,
+			Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: "[ ]"}},
+		})
+}
+
 // PERF077: `builtins.fetchTarball` without `sha256` / `hash`.
 func (a *analyzer) checkUnpinnedFetchTarball(app *nixparse.AppExpr, arg nixparse.Expr) {
 	u := nixparse.UnwrapParen(arg)

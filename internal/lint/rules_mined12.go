@@ -136,6 +136,13 @@ func (a *analyzer) checkStaticToLowerUpper(app *nixparse.AppExpr, fnName, short 
 	if fnName == short && a.withDepth == 0 {
 		return
 	}
+	// Skip when parent is the same `toLower`/`toUpper` call so PERF150 unwraps outer first without overlapping edits.
+	if pApp, ok := a.enclosingNonParenParent().(*nixparse.AppExpr); ok {
+		if pFn, pArgs, ok := matchCall(pApp, short); ok && len(pArgs) == 1 &&
+			nixparse.UnwrapParen(pArgs[0]) == app && isIdempotentLibCall(pFn, short, a.withDepth) {
+			return
+		}
+	}
 	s, ok := staticStringOf(arg)
 	if !ok {
 		return

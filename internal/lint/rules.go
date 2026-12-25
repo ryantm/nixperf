@@ -514,11 +514,26 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkDoubleReverseList(app, args[0])
 	}
 
-	// PERF076 & PERF132: `lib.take 0 xs` / `lib.drop 0 xs` / `lib.drop 1 xs`
+	// PERF076 & PERF132: `lib.take 0 xs` / `lib.drop 0 xs` / `lib.drop 1 xs` / `lib.sublist start 0 xs` / `lib.removePrefix "" s`
 	if len(args) == 2 && (isBuiltinOrLib(fnName, "take") || isBuiltinOrLib(fnName, "drop")) {
 		a.checkZeroTakeOrDrop(app, shortFnName(fnName), args[0], args[1])
 		if shortFnName(fnName) == "drop" {
 			a.checkLibDropOne(app, fnName, args[0], args[1])
+		}
+	}
+	if len(args) == 2 && (fnName == "lib.removePrefix" || fnName == "lib.strings.removePrefix" || fnName == "strings.removePrefix" || (fnName == "removePrefix" && a.withDepth > 0) ||
+		fnName == "lib.removeSuffix" || fnName == "lib.strings.removeSuffix" || fnName == "strings.removeSuffix" || (fnName == "removeSuffix" && a.withDepth > 0)) {
+		a.checkNoopRemovePrefixSuffix(app, fnName, shortFnName(fnName), args[0], args[1])
+	}
+	if len(args) == 3 && (fnName == "lib.sublist" || fnName == "lib.lists.sublist" || fnName == "lists.sublist" || (fnName == "sublist" && a.withDepth > 0)) {
+		a.checkZeroSublist(app, fnName, args[1])
+	}
+
+	// PERF150: redundant double idempotent lib calls (`flatten`, `toLower`, `toUpper`, `trim`, `cleanSource`)
+	if len(args) == 1 {
+		sh := shortFnName(fnName)
+		if sh == "flatten" || sh == "toLower" || sh == "toUpper" || sh == "trim" || sh == "cleanSource" {
+			a.checkDoubleIdempotentCall(app, fnName, sh, args[0])
 		}
 	}
 
@@ -825,10 +840,7 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkGenAttrsOfAttrNames(app, args[0], args[1])
 	}
 
-	// PERF136: nested `filter` fusion; PERF137: nested `removeAttrs`; PERF138: `concatLines (map ...)`
-	if len(args) == 2 && isBuiltinOrLib(fnName, "filter") {
-		a.checkNestedFilter(app, args[0], args[1])
-	}
+	// PERF137: nested `removeAttrs`; PERF138: `concatLines (map ...)`
 	if len(args) == 2 && isBuiltinOrLib(fnName, "removeAttrs") {
 		a.checkNestedRemoveAttrs(app, args[0], args[1])
 	}
@@ -854,6 +866,9 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 	}
 	if len(args) == 2 && isBuiltinOrLib(fnName, "elemAt") {
 		a.checkElemAtOfDrop(app, args[0], args[1])
+		if isIntLitZero(args[1]) {
+			a.checkHeadOfReverseList(app, args[0], true)
+		}
 	}
 
 	// PERF061: `lib.mergeAttrsList [ a b ]`
@@ -913,10 +928,12 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkConcatStringsLiteralList(app, nil, args[0])
 	}
 
-	// PERF043, PERF060, PERF075, PERF076, PERF086 & PERF094: `filter` checks
+	// PERF043, PERF060, PERF075, PERF076, PERF086, PERF094 & PERF136: `filter` checks
 	if len(args) == 2 && isBuiltinOrLib(fnName, "filter") {
 		a.checkTrivialFilterTrue(app, args[0], args[1])
-		a.checkFilterOfFilter(app, args[0], args[1])
+		if !a.checkNestedFilter(app, args[0], args[1]) {
+			a.checkFilterOfFilter(app, args[0], args[1])
+		}
 		a.checkFilterOfUnique(app, args[0], args[1])
 		a.checkFilterNonNullOfMapIf(app, args[0], args[1])
 		a.checkLoopDirectLargeStaticElem(app, fnName, args[0], args[1])
@@ -949,7 +966,7 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 					formatAsArg(a.file, innerArgs[0]), formatAsArg(a.file, innerArgs[1])),
 				nil)
 		}
-		a.checkHeadOfReverseList(app, args[0])
+		a.checkHeadOfReverseList(app, args[0], false)
 		a.checkHeadOfTailOrDrop(app, args[0])
 	}
 
@@ -1581,9 +1598,11 @@ func (a *analyzer) checkBinary(b *nixparse.BinaryExpr) {
 		a.checkChainedListConcat(b)
 		return
 	}
-	// PERF096: chained literal attrset updates `base // { a = 1; } // { b = 2; }`
+	// PERF096 & PERF149: chained literal attrset updates / same-cond `optionalAttrs` updates
 	if b.Op == nixparse.TokUpdate {
-		a.checkChainedLiteralAttrsetUpdate(b)
+		if !a.checkChainedLiteralAttrsetUpdate(b) {
+			a.checkChainedSameCondOptionalAttrs(b)
+		}
 		return
 	}
 	// PERF006, PERF011, PERF027, PERF050, PERF051: emptiness and zero comparisons

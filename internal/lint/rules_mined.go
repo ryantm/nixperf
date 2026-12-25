@@ -916,8 +916,8 @@ func (a *analyzer) checkMapOfRange(app *nixparse.AppExpr, fnArg, listArg nixpars
 		nil)
 }
 
-// PERF041: `head (reverseList xs)` -> `builtins.elemAt xs (builtins.length xs - 1)` or `lib.last xs`
-func (a *analyzer) checkHeadOfReverseList(app *nixparse.AppExpr, arg nixparse.Expr) {
+// PERF041: `head (reverseList xs)` / `elemAt (reverseList xs) 0` -> `builtins.elemAt xs (builtins.length xs - 1)` or `lib.last xs`
+func (a *analyzer) checkHeadOfReverseList(app *nixparse.AppExpr, arg nixparse.Expr, isElemAt bool) {
 	_, revArgs, ok := matchCall(arg, "reverseList")
 	if !ok || len(revArgs) != 1 {
 		return
@@ -933,11 +933,15 @@ func (a *analyzer) checkHeadOfReverseList(app *nixparse.AppExpr, arg nixparse.Ex
 		repl = a.maybeWrapExpr(fmt.Sprintf("let __xs = %s; in builtins.elemAt __xs (builtins.length __xs - 1)",
 			a.file.Slice(xsExpr.GetSpan())))
 	}
+	form := "head (reverseList xs)"
+	if isElemAt {
+		form = "elemAt (reverseList xs) 0"
+	}
 	a.emit("PERF041", app.Span,
-		"`head (reverseList xs)` allocates a full O(n) reversed list just to read the last element.",
+		fmt.Sprintf("`%s` allocates a full O(n) reversed list just to read the last element.", form),
 		fmt.Sprintf("Replace with O(1) `%s`.", repl),
 		&Fix{
-			Title: "Replace `head (reverseList xs)` with O(1) last-element lookup",
+			Title: fmt.Sprintf("Replace `%s` with O(1) last-element lookup", form),
 			Safe:  true,
 			Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
 		})
@@ -963,6 +967,19 @@ func (a *analyzer) checkConcatStringsIntersperse(app *nixparse.AppExpr, arg nixp
 
 // PERF043: `filter p (filter q xs)` -> fused `builtins.filter (x: q x && p x) xs`
 func (a *analyzer) checkFilterOfFilter(app *nixparse.AppExpr, outerPred, listArg nixparse.Expr) {
+	// Skip inner `filter` when parent is an outer `filter` (outermost fuses the chain).
+	if pApp, ok := a.enclosingNonParenParent().(*nixparse.AppExpr); ok {
+		if _, pArgs, ok := matchCall(pApp, "filter"); ok && len(pArgs) == 2 && nixparse.UnwrapParen(pArgs[1]) == app {
+			return
+		}
+	}
+	// Skip when directly compared to [] (handled by PERF006).
+	if pBin, ok := a.enclosingNonParenParent().(*nixparse.BinaryExpr); ok {
+		if (pBin.Op == nixparse.TokEq || pBin.Op == nixparse.TokNeq) &&
+			(isEmptyList(pBin.Left) || isEmptyList(pBin.Right)) {
+			return
+		}
+	}
 	_, innerArgs, ok := matchCall(listArg, "filter")
 	if !ok || len(innerArgs) != 2 {
 		return

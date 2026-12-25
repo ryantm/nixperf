@@ -788,6 +788,31 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF148",
 			expr: `let lib = { toLower = builtins.replaceStrings [ "A" "B" "H" "E" "L" "O" ] [ "a" "b" "h" "e" "l" "o" ]; toUpper = builtins.replaceStrings [ "a" "b" "h" "e" "l" "o" ] [ "A" "B" "H" "E" "L" "O" ]; }; in [ (lib.toLower "HELLO-1") (lib.toUpper "hello-1") ]`,
 		},
+		{
+			name: "PERF149_chained_same_cond_optionalAttrs",
+			rule: "PERF149",
+			expr: `let lib = { optionalAttrs = c: s: if c then s else { }; }; base = { z = 0; }; en = true; off = false; in [ (base // lib.optionalAttrs en { a = 1; } // lib.optionalAttrs en { b = 2; }) (lib.optionalAttrs off { a = 1; } // lib.optionalAttrs off { b = 2; }) ]`,
+		},
+		{
+			name: "PERF150_double_idempotent_calls",
+			rule: "PERF150",
+			expr: `let lib = { flatten = x: if builtins.isList x then builtins.concatMap lib.flatten x else [ x ]; toLower = builtins.replaceStrings [ "A" "B" ] [ "a" "b" ]; toUpper = builtins.replaceStrings [ "a" "b" ] [ "A" "B" ]; trim = s: s; }; xs = [ [ 1 ] [ [ 2 ] ] ]; s = "Ab"; in [ (lib.flatten (lib.flatten xs)) (lib.flatten (lib.flatten (lib.flatten xs))) (lib.toLower (lib.toLower s)) (lib.toUpper (lib.toUpper s)) (lib.trim (lib.trim s)) ]`,
+		},
+		{
+			name: "PERF048_concatMap_optionals_singleton",
+			rule: "PERF048",
+			expr: `let lib = { optionals = c: l: if c then l else [ ]; }; xs = [ 1 2 3 4 ]; in [ (builtins.concatMap (x: lib.optionals (x > 2) [ x ]) xs) (builtins.concatMap (x: lib.optionals (x > 2) [ (x * 10) ]) xs) ]`,
+		},
+		{
+			name: "PERF041_elemAt_reverseList_zero",
+			rule: "PERF041",
+			expr: `let lib = { reverseList = xs: let l = builtins.length xs; in builtins.genList (n: builtins.elemAt xs (l - n - 1)) l; last = xs: builtins.elemAt xs (builtins.length xs - 1); }; xs = [ "a" "b" "c" ]; in [ (builtins.elemAt (lib.reverseList xs) 0) (builtins.elemAt (lib.reverseList [ 1 2 3 ]) 0) ]`,
+		},
+		{
+			name: "PERF076_noop_removePrefix_removeSuffix_zero_sublist",
+			rule: "PERF076",
+			expr: `let lib = { removePrefix = p: s: s; removeSuffix = p: s: s; sublist = start: count: xs: builtins.genList (i: builtins.elemAt xs (start + i)) count; }; s = "hello"; xs = [ 1 2 3 ]; in [ (lib.removePrefix "" s) (lib.removeSuffix "" s) (lib.sublist 1 0 xs) ]`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {
@@ -1483,6 +1508,35 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 	}
 	if diags := lintString(t, `lib.lists.findFirstIndex (x: x == v) null [ "a" "b" "a" ]`); hasRule(diags, "PERF147") {
 		t.Errorf("unexpected PERF147 on duplicate keys: %+v", diags)
+	}
+
+	// PERF149: different conditions or overlapping keys must NOT trigger
+	if diags := lintString(t, `lib.optionalAttrs a { x = 1; } // lib.optionalAttrs b { y = 2; }`); hasRule(diags, "PERF149") {
+		t.Errorf("unexpected PERF149 on different conditions: %+v", diags)
+	}
+	if diags := lintString(t, `lib.optionalAttrs a { x = 1; } // lib.optionalAttrs a { x = 2; }`); hasRule(diags, "PERF149") {
+		t.Errorf("unexpected PERF149 on overlapping keys: %+v", diags)
+	}
+
+	// PERF150: single call or mismatched outer/inner must NOT trigger; nested toLower on static string avoids PERF148 overlap
+	if diags := lintString(t, `lib.flatten xs`); hasRule(diags, "PERF150") {
+		t.Errorf("unexpected PERF150 on single flatten: %+v", diags)
+	}
+	if diags := lintString(t, `lib.toLower (lib.toUpper s)`); hasRule(diags, "PERF150") {
+		t.Errorf("unexpected PERF150 on mismatched toLower(toUpper): %+v", diags)
+	}
+	if diags := lintString(t, `lib.toLower (lib.toLower "ABC")`); !hasRule(diags, "PERF150") || hasRule(diags, "PERF148") {
+		t.Errorf("expected PERF150 without overlapping PERF148 on toLower(toLower \"ABC\"), got %+v", diags)
+	}
+
+	// PERF043 / PERF136 deduplication: inline-lambda nested filter emits ONLY PERF136 (not duplicate PERF043)
+	if diags := lintString(t, `builtins.filter (x: x < 5) (builtins.filter (x: x > 1) xs)`); !hasRule(diags, "PERF136") || hasRule(diags, "PERF043") {
+		t.Errorf("expected only PERF136 without duplicate PERF043 on inline-lambda nested filter, got %+v", diags)
+	}
+
+	// PERF048 / PERF068 deduplication: concatMap (x: lib.optionals cond [ expr ]) emits ONLY PERF048 (not overlapping PERF068)
+	if diags := lintString(t, `builtins.concatMap (x: lib.optionals (x > 2) [ x ]) xs`); !hasRule(diags, "PERF048") || hasRule(diags, "PERF068") {
+		t.Errorf("expected only PERF048 without overlapping PERF068 on concatMap singleton optionals, got %+v", diags)
 	}
 }
 

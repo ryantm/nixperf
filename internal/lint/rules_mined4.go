@@ -123,9 +123,16 @@ func (a *analyzer) checkOptionalHelperInLoop(app *nixparse.AppExpr, fnName strin
 	default:
 		return
 	}
-	// Skip `concatMap (x: lib.optional ...)` which is already handled in one shot by PERF048.
-	if short == "optional" {
-		if pLam, ok := a.enclosingNonParenParent().(*nixparse.LambdaExpr); ok {
+	// Skip `concatMap (x: lib.optional ...)` and `concatMap (x: lib.optionals cond [ expr ])`
+	// which are already handled in one shot by PERF048.
+	isSingleOptionals := false
+	if short == "optionals" {
+		if lst, ok := nixparse.UnwrapParen(args[1]).(*nixparse.ListExpr); ok && len(lst.Elems) == 1 {
+			isSingleOptionals = true
+		}
+	}
+	if short == "optional" || isSingleOptionals {
+		if pLam, ok := a.enclosingNonParenParent().(*nixparse.LambdaExpr); ok && !pLam.HasFormals && pLam.Param != "" {
 			// Check if grandparent of app (parent of pLam) is a concatMap call.
 			for i := len(a.parents) - 1; i >= 0; i-- {
 				if a.parents[i] == pLam {

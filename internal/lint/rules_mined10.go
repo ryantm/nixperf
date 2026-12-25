@@ -163,37 +163,37 @@ func (a *analyzer) checkElemOfMapOverAny(app *nixparse.AppExpr, valArg, listArg 
 }
 
 // PERF136: Nested `filter (x: p) (filter (x: q) xs)` -> `builtins.filter (x: (q) && (p)) xs`.
-func (a *analyzer) checkNestedFilter(app *nixparse.AppExpr, outerPred, listArg nixparse.Expr) {
+func (a *analyzer) checkNestedFilter(app *nixparse.AppExpr, outerPred, listArg nixparse.Expr) bool {
 	// Skip inner `filter` when parent is an outer fusable `filter`, so 3+ deep chains fuse cleanly from outside in.
 	if pApp, ok := a.enclosingNonParenParent().(*nixparse.AppExpr); ok {
 		if _, pArgs, ok := matchCall(pApp, "filter"); ok && len(pArgs) == 2 && nixparse.UnwrapParen(pArgs[1]) == app {
-			return
+			return false
 		}
 	}
 	// Skip when directly compared to [] (handled by PERF006).
 	if pBin, ok := a.enclosingNonParenParent().(*nixparse.BinaryExpr); ok {
 		if (pBin.Op == nixparse.TokEq || pBin.Op == nixparse.TokNeq) &&
 			(isEmptyList(pBin.Left) || isEmptyList(pBin.Right)) {
-			return
+			return false
 		}
 	}
 	outerLam, ok1 := nixparse.UnwrapParen(outerPred).(*nixparse.LambdaExpr)
 	if !ok1 || outerLam.HasFormals || outerLam.Param == "" {
-		return
+		return false
 	}
 	_, innerArgs, ok := matchCall(listArg, "filter")
 	if !ok || len(innerArgs) != 2 {
-		return
+		return false
 	}
 	innerLam, ok2 := nixparse.UnwrapParen(innerArgs[0]).(*nixparse.LambdaExpr)
 	if !ok2 || innerLam.HasFormals || innerLam.Param == "" {
-		return
+		return false
 	}
 	// Only auto-fuse when parameter names match (or outer doesn't reference its param) so no renaming bugs occur.
 	pParam := innerLam.Param
 	if outerLam.Param != innerLam.Param {
 		if outerLam.Param != "_" && usesIdent(outerLam.Body, outerLam.Param) {
-			return
+			return false
 		}
 	}
 	// Collect any further nested inline-lambda filters with compatible param names.
@@ -229,6 +229,7 @@ func (a *analyzer) checkNestedFilter(app *nixparse.AppExpr, outerPred, listArg n
 			Safe:  true,
 			Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
 		})
+	return true
 }
 
 // PERF137: `builtins.removeAttrs (builtins.removeAttrs s a) b` -> `builtins.removeAttrs s (a ++ b)`
