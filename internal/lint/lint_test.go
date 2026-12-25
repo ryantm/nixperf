@@ -1143,6 +1143,26 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF214",
 			expr: `let lib = { strings = { charToInt = c: if c == "A" then 65 else 97; }; }; in [ (lib.strings.charToInt "A") (lib.strings.charToInt "a") ]`,
 		},
+		{
+			name: "PERF215_static_length_and_tail_literal_list",
+			rule: "PERF215",
+			expr: `let x = 10; in [ (builtins.length [ x 1 2 3 ]) (builtins.length [ ]) (builtins.tail [ x 1 2 ]) (builtins.tail [ x ]) ]`,
+		},
+		{
+			name: "PERF216_static_attrValues_literal",
+			rule: "PERF216",
+			expr: `let x = 5; in [ (builtins.attrValues { b = 1 + 2; a = x; }) (builtins.attrValues { }) ]`,
+		},
+		{
+			name: "PERF217_static_hasAttr_literal_set",
+			rule: "PERF217",
+			expr: `let x = 1; in [ ({ a = x; b = 2; } ? a) ({ a = x; b = 2; } ? c) (builtins.hasAttr "b" { a = x; b = 2; }) (builtins.hasAttr "z" { a = x; }) ]`,
+		},
+		{
+			name: "PERF218_empty_genList_zero",
+			rule: "PERF218",
+			expr: `builtins.genList (i: i * 2) 0`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {
@@ -2211,6 +2231,26 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 	// PERF214: multi-char string must NOT trigger PERF214
 	if diags := lintString(t, `lib.strings.charToInt "AB"`); hasRule(diags, "PERF214") {
 		t.Errorf("unexpected PERF214 on 2-char string: %+v", diags)
+	}
+
+	// PERF215: empty tail throws -> must NOT trigger PERF215
+	if diags := lintString(t, `builtins.tail [ ]`); hasRule(diags, "PERF215") {
+		t.Errorf("unexpected PERF215 on empty tail: %+v", diags)
+	}
+
+	// PERF216: rec attrset must NOT trigger PERF216
+	if diags := lintString(t, `builtins.attrValues (rec { a = 1; b = a; })`); hasRule(diags, "PERF216") {
+		t.Errorf("unexpected PERF216 on rec attrset: %+v", diags)
+	}
+
+	// PERF217: dynamic key in set must NOT trigger PERF217
+	if diags := lintString(t, `{ ${k} = 1; } ? a`); hasRule(diags, "PERF217") {
+		t.Errorf("unexpected PERF217 on dynamic-key attrset: %+v", diags)
+	}
+
+	// PERF218: non-zero genList must NOT trigger PERF218
+	if diags := lintString(t, `builtins.genList (i: i) 5`); hasRule(diags, "PERF218") {
+		t.Errorf("unexpected PERF218 on non-zero genList: %+v", diags)
 	}
 }
 

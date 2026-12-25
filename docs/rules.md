@@ -218,3 +218,7 @@
 | [PERF212](#perf212) | `trivial-natural-sort-and-sort-on` | info | memory | yes | `lib.naturalSort` / `lib.sortOn` on a 0–1 element literal list |
 | [PERF213](#perf213) | `empty-zip-attrs-and-shell-vars` | info | memory | yes | `lib.zipAttrs [ ]` / `lib.zipAttrsWith f [ ]` / `lib.toShellVars { }` on empty literals |
 | [PERF214](#perf214) | `static-char-to-int` | info | memory | yes | `lib.strings.charToInt` on a constant ASCII character literal |
+| [PERF215](#perf215) | `static-length-and-tail-literal-list` | info | memory | yes | `builtins.length` / `builtins.tail` on a literal list allocates the list unnecessarily |
+| [PERF216](#perf216) | `static-attr-values-literal` | info | memory | yes | `builtins.attrValues` on a plain static attrset literal allocates a throwaway attrset |
+| [PERF217](#perf217) | `static-has-attr-literal-set` | info | memory | yes | `?` or `builtins.hasAttr` on a plain static attrset literal allocates a throwaway attrset |
+| [PERF218](#perf218) | `empty-gen-list-zero` | info | memory | yes | `builtins.genList f 0` invokes a primop only to return `[ ]` |

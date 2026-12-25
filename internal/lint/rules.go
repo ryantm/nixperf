@@ -346,6 +346,7 @@ func (a *analyzer) visit(e nixparse.Expr) {
 
 	case *nixparse.HasAttrExpr:
 		a.checkHasAttrOpOfMapAttrs(n)
+		a.checkStaticHasAttrOpLiteral(n)
 		a.parents = append(a.parents, n)
 		a.visit(n.Target)
 		for _, seg := range n.Path {
@@ -549,6 +550,22 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 	// PERF214: static `lib.strings.charToInt "A"`
 	if len(args) == 1 && (fnName == "lib.strings.charToInt" || fnName == "strings.charToInt" || fnName == "lib.charToInt" || fnName == "charToInt") {
 		a.checkStaticCharToInt(app, fnName, args[0])
+	}
+	// PERF215: static `builtins.length [ ... ]` / `builtins.tail [ ... ]`
+	if len(args) == 1 && (isBuiltinOrLib(fnName, "length") || isBuiltinOrLib(fnName, "tail")) {
+		a.checkStaticLengthOrTailLiteralList(app, fnName, shortFnName(fnName), args[0])
+	}
+	// PERF216: static `builtins.attrValues { ... }`
+	if len(args) == 1 && isBuiltinOrLib(fnName, "attrValues") {
+		a.checkStaticAttrValuesLiteral(app, fnName, args[0])
+	}
+	// PERF217: static `builtins.hasAttr "k" { ... }`
+	if len(args) == 2 && isBuiltinOrLib(fnName, "hasAttr") {
+		a.checkStaticHasAttrCallLiteral(app, fnName, args[0], args[1])
+	}
+	// PERF218: `builtins.genList f 0` -> `[ ]`
+	if len(args) == 2 && isBuiltinOrLib(fnName, "genList") {
+		a.checkEmptyGenListZero(app, fnName, args[1])
 	}
 
 	// PERF001, PERF002, PERF003, PERF004, PERF013, PERF026, PERF028, PERF053, PERF055, PERF115 & PERF176: Fold rules
