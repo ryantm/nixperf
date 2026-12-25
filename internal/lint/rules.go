@@ -58,9 +58,12 @@ type analyzer struct {
 	foldDepth        int // inside foldl'/foldl/foldr/foldlAttrs callback
 	withDepth        int // inside `with`
 
-	nixpkgsImports  int
-	pkgsExtends     int
-	staticReadFiles map[string]int
+	nixpkgsImports     int
+	pkgsExtends        int
+	staticReadFiles    map[string]int
+	repeatedParseCalls map[string]int
+	loopFrames         []*loopFrame
+	loopInvSpans       []nixparse.Span
 }
 
 func (a *analyzer) parent() nixparse.Expr {
@@ -231,6 +234,7 @@ func (a *analyzer) visit(e nixparse.Expr) {
 			sc := make(map[string]bool)
 			addBindingNames(n.Bindings, sc)
 			a.pushScope(sc)
+			a.pushLoopLocals(sc)
 		}
 		a.visitBindings(n.Bindings)
 		if n.Rec || n.Legacy {
@@ -246,6 +250,7 @@ func (a *analyzer) visit(e nixparse.Expr) {
 		sc := make(map[string]bool)
 		addBindingNames(n.Bindings, sc)
 		a.pushScope(sc)
+		a.pushLoopLocals(sc)
 		a.visitBindings(n.Bindings)
 		a.visit(n.Body)
 		a.popScope()
@@ -263,6 +268,7 @@ func (a *analyzer) visit(e nixparse.Expr) {
 			sc[fm.Name] = true
 		}
 		a.pushScope(sc)
+		a.pushLoopLocals(sc)
 		for _, fm := range n.Formals {
 			if fm.Default != nil {
 				a.visit(fm.Default)
@@ -421,6 +427,19 @@ func (a *analyzer) visitTraversalApp(app *nixparse.AppExpr, fn nixparse.Expr, ar
 	for i, arg := range args {
 		if i == cbIdx {
 			a.checkUnhoistedLibSelectsInCallback(arg)
+			maxParams := 1
+			sh := shortFnName(fnName)
+			if isFold || sh == "mapAttrs" || sh == "filterAttrs" || sh == "mapAttrsToList" || sh == "mapAttrs'" || sh == "concatMapAttrs" || sh == "imap0" || sh == "imap1" || sh == "concatImapStrings" || sh == "concatImapStringsSep" || sh == "concatMapAttrsStringSep" {
+				maxParams = 2
+			}
+			if sh == "foldlAttrs" {
+				maxParams = 3
+			}
+			pushedFrame := false
+			if params, ok := collectCallbackLambdaParams(arg, maxParams); ok {
+				a.loopFrames = append(a.loopFrames, &loopFrame{bound: params})
+				pushedFrame = true
+			}
 			a.loopDepth++
 			if isFold {
 				a.foldDepth++
@@ -430,6 +449,9 @@ func (a *analyzer) visitTraversalApp(app *nixparse.AppExpr, fn nixparse.Expr, ar
 				a.foldDepth--
 			}
 			a.loopDepth--
+			if pushedFrame {
+				a.loopFrames = a.loopFrames[:len(a.loopFrames)-1]
+			}
 		} else {
 			a.visit(arg)
 		}
@@ -898,6 +920,12 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 	// PERF227: static `builtins.splitVersion`
 	if len(args) == 1 && isBuiltinOrLib(fnName, "splitVersion") {
 		a.checkStaticSplitVersion(app, fnName, args[0])
+	}
+	// PERF228: loop-invariant expensive pure computation inside traversal callback
+	a.checkLoopInvariantExpensiveCall(app, fnName, args)
+	// PERF229: repeated identical pure parse call in same file
+	if len(args) == 1 {
+		a.checkRepeatedParseCallInFile(app, fnName, args[0])
 	}
 	// PERF057 upgrade: `lib.nameValuePair k v` inside any traversal loop
 	if len(args) == 2 && (fnName == "lib.nameValuePair" || fnName == "lib.attrsets.nameValuePair" || fnName == "attrsets.nameValuePair" || fnName == "nameValuePair") {

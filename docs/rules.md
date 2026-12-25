@@ -231,3 +231,6 @@
 | [PERF225](#perf225) | `length-preserving-transform-empty-cmp` | warning | memory | yes | Emptiness check on `map`/`reverseList`/`sort`/`unique`/`listToAttrs`/`mapAttrs` allocates a throwaway container |
 | [PERF226](#perf226) | `empty-indexed-and-zip-combinators` | info | memory | yes | Empty-list `zipLists`/`zipListsWith`/`imap0`/`imap1`/`concatImapStrings`/`mutuallyExclusive` invokes pure-Nix closures needlessly |
 | [PERF227](#perf227) | `static-split-version` | info | memory | yes | `builtins.splitVersion` on a constant version string allocates the token list at eval time |
+| [PERF228](#perf228) | `loop-invariant-expensive-computation` | info | evaluation | no | Loop-invariant expensive computation inside a traversal callback is recomputed on every element |
+| [PERF229](#perf229) | `repeated-pure-parse-call-in-file` | warning | io | no | Repeated `fromJSON`/`fromTOML`/`importJSON`/`importTOML` on the same input in one file |
+| [PERF230](#perf230) | `cross-file-repeated-data-read` | info | io | no | Same local data file or directory read/parsed across multiple files in repository |

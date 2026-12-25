@@ -2536,3 +2536,42 @@ func TestApplyFixesConverge(t *testing.T) {
 		})
 	}
 }
+
+func TestCrossExpressionAndCrossFileDataflowRules(t *testing.T) {
+	// PERF228: loop-invariant expensive call inside traversal callback triggers; loop-dependent call does NOT
+	if diags := lintString(t, `builtins.map (x: lib.splitString ":" envPath ++ [ x ]) items`); !hasRule(diags, "PERF228") {
+		t.Errorf("expected PERF228 for loop-invariant splitString, got %+v", diags)
+	}
+	if diags := lintString(t, `builtins.map (x: lib.splitString ":" x) items`); hasRule(diags, "PERF228") {
+		t.Errorf("unexpected PERF228 when splitString depends on loop param x: %+v", diags)
+	}
+	if diags := lintString(t, `builtins.map (x: let y = x + ":a"; in lib.splitString ":" y) items`); hasRule(diags, "PERF228") {
+		t.Errorf("unexpected PERF228 when splitString depends on loop-local let binding y: %+v", diags)
+	}
+
+	// PERF229: repeated fromJSON on same input in one file
+	if diags := lintString(t, `{ a = (builtins.fromJSON raw).a; b = (builtins.fromJSON raw).b; }`); !hasRule(diags, "PERF229") {
+		t.Errorf("expected PERF229 for repeated fromJSON on same var, got %+v", diags)
+	}
+	if diags := lintString(t, `{ a = (builtins.fromJSON raw1).a; b = (builtins.fromJSON raw2).b; }`); hasRule(diags, "PERF229") {
+		t.Errorf("unexpected PERF229 for distinct inputs: %+v", diags)
+	}
+
+	// PERF230: same local data file read across >= 2 distinct files
+	dir := t.TempDir()
+	aPath := filepath.Join(dir, "a.nix")
+	bPath := filepath.Join(dir, "b.nix")
+	if err := os.WriteFile(aPath, []byte(`let d = builtins.fromJSON (builtins.readFile ./meta.json); in d.a`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bPath, []byte(`let d = builtins.fromJSON (builtins.readFile ./meta.json); in d.b`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := RunPaths([]string{dir}, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasRule(res.Diagnostics, "PERF230") {
+		t.Errorf("expected PERF230 for cross-file repeated data read, got %+v", res.Diagnostics)
+	}
+}

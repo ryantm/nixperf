@@ -267,8 +267,22 @@ type importCallFact struct {
 	Display   string
 }
 
+type dataReadFact struct {
+	File      string
+	Span      nixparse.Span
+	Line      int
+	Col       int
+	EndLine   int
+	EndCol    int
+	Snippet   string
+	TargetKey string // canonical absolute path of the data file or directory
+	Kind      string // readFile, readDir, importJSON, importTOML, fromJSON(readFile), fromTOML(readFile)
+	Display   string
+}
+
 type fileGraphFacts struct {
-	Imports []importCallFact
+	Imports   []importCallFact
+	DataReads []dataReadFact
 }
 
 func collectFileGraphFacts(f *nixparse.File, supp *suppressions) fileGraphFacts {
@@ -277,6 +291,7 @@ func collectFileGraphFacts(f *nixparse.File, supp *suppressions) fileGraphFacts 
 		return facts
 	}
 	baseDir := filepath.Dir(f.Path)
+	recordedReadSpans := make(map[int]bool)
 	nixparse.Walk(f.Root, func(node nixparse.Expr) bool {
 		app, ok := node.(*nixparse.AppExpr)
 		if !ok {
@@ -284,7 +299,66 @@ func collectFileGraphFacts(f *nixparse.File, supp *suppressions) fileGraphFacts 
 		}
 		fn, args := nixparse.FlattenApp(app)
 		fnName, ok := nixparse.StaticCallPath(fn)
-		if !ok || (fnName != "import" && fnName != "builtins.import") || len(args) < 2 {
+		if !ok {
+			return true
+		}
+
+		// Collect cross-file static local data reads for PERF230.
+		if len(args) == 1 && !recordedReadSpans[app.Span.Start] {
+			sh := shortFnName(fnName)
+			var pathExpr *nixparse.PathExpr
+			var kind string
+			switch sh {
+			case "readFile", "readDir", "importJSON", "importTOML":
+				if pe, ok := nixparse.UnwrapParen(args[0]).(*nixparse.PathExpr); ok {
+					pathExpr = pe
+					kind = sh
+				}
+			case "fromJSON", "fromTOML":
+				if rfFn, rfArgs, ok := matchCall(args[0], "readFile"); ok && len(rfArgs) == 1 {
+					_ = rfFn
+					if pe, ok := nixparse.UnwrapParen(rfArgs[0]).(*nixparse.PathExpr); ok {
+						pathExpr = pe
+						kind = sh + "(readFile)"
+						recordedReadSpans[nixparse.UnwrapParen(args[0]).GetSpan().Start] = true
+					}
+				}
+			}
+			if pathExpr != nil {
+				if lit, static := pathExpr.StaticPath(); static {
+					startPos := f.Lines.LineCol(app.Span.Start)
+					if supp == nil || !supp.isSuppressed("PERF230", startPos.Line) {
+						endOff := app.Span.End
+						if endOff > app.Span.Start {
+							endOff--
+						}
+						endPos := f.Lines.LineCol(endOff)
+						snippet := strings.TrimSpace(f.LineText(startPos.Line))
+						if len(snippet) > 160 {
+							snippet = snippet[:157] + "..."
+						}
+						resolved := filepath.Clean(filepath.Join(baseDir, lit))
+						if abs, err := filepath.Abs(resolved); err == nil {
+							resolved = abs
+						}
+						facts.DataReads = append(facts.DataReads, dataReadFact{
+							File:      f.Path,
+							Span:      app.Span,
+							Line:      startPos.Line,
+							Col:       startPos.Col,
+							EndLine:   endPos.Line,
+							EndCol:    endPos.Col,
+							Snippet:   snippet,
+							TargetKey: resolved,
+							Kind:      kind,
+							Display:   lit,
+						})
+					}
+				}
+			}
+		}
+
+		if (fnName != "import" && fnName != "builtins.import") || len(args) < 2 {
 			return true
 		}
 		startPos := f.Lines.LineCol(app.Span.Start)
@@ -359,83 +433,123 @@ func collectFileGraphFacts(f *nixparse.File, supp *suppressions) fileGraphFacts 
 	return facts
 }
 
-// analyzeCrossFileGraph emits PERF079 diagnostics from cross-file import facts.
+// analyzeCrossFileGraph emits PERF079 and PERF230 diagnostics from cross-file facts.
 func analyzeCrossFileGraph(results []FileResult, opts Options) []Diagnostic {
-	meta, ok := LookupRule("PERF079")
-	if !ok || !opts.ruleEnabled(meta.ID, meta.Severity) {
-		return nil
-	}
-
-	byTarget := make(map[string][]importCallFact)
-	for _, fr := range results {
-		for _, imp := range fr.graphFacts.Imports {
-			byTarget[imp.TargetKey] = append(byTarget[imp.TargetKey], imp)
-		}
-	}
-
 	var diags []Diagnostic
-	for target, calls := range byTarget {
-		distinctFiles := make(map[string]bool)
-		for _, c := range calls {
-			distinctFiles[c.File] = true
+	if meta, ok := LookupRule("PERF079"); ok && opts.ruleEnabled(meta.ID, meta.Severity) {
+		byTarget := make(map[string][]importCallFact)
+		for _, fr := range results {
+			for _, imp := range fr.graphFacts.Imports {
+				byTarget[imp.TargetKey] = append(byTarget[imp.TargetKey], imp)
+			}
 		}
-		if target == "nixpkgs" {
-			// Emit when >= 2 distinct files each instantiate nixpkgs directly.
+
+		for target, calls := range byTarget {
+			distinctFiles := make(map[string]bool)
+			for _, c := range calls {
+				distinctFiles[c.File] = true
+			}
+			if target == "nixpkgs" {
+				// Emit when >= 2 distinct files each instantiate nixpkgs directly.
+				if len(distinctFiles) < 2 {
+					continue
+				}
+				// Report once per distinct file (first call in each file) to avoid spam.
+				reported := make(map[string]bool)
+				for _, c := range calls {
+					if reported[c.File] {
+						continue
+					}
+					reported[c.File] = true
+					diags = append(diags, Diagnostic{
+						File:       c.File,
+						RuleID:     meta.ID,
+						RuleName:   meta.Name,
+						Category:   meta.Category,
+						Severity:   meta.Severity,
+						Line:       c.Line,
+						Col:        c.Col,
+						EndLine:    c.EndLine,
+						EndCol:     c.EndCol,
+						Span:       c.Span,
+						Message:    fmt.Sprintf("`import %s` is instantiated across %d distinct files in this repository; each instantiation evaluates a separate Nixpkgs fixpoint.", c.Display, len(distinctFiles)),
+						Impact:     meta.Impact,
+						Suggestion: "Instantiate `pkgs` once at the top-level entry point (or use `nixpkgs.legacyPackages.${system}`) and pass `pkgs` down via arguments or `_module.args`.",
+						DocsURL:    meta.DocsURL,
+						Snippet:    c.Snippet,
+					})
+				}
+			} else {
+				// Parameterized local import `import ./foo.nix { ... }` called >= 3 times across >= 2 files.
+				if len(calls) < 3 || len(distinctFiles) < 2 {
+					continue
+				}
+				reported := make(map[string]bool)
+				for _, c := range calls {
+					if reported[c.File] {
+						continue
+					}
+					reported[c.File] = true
+					diags = append(diags, Diagnostic{
+						File:       c.File,
+						RuleID:     meta.ID,
+						RuleName:   meta.Name,
+						Category:   meta.Category,
+						Severity:   meta.Severity,
+						Line:       c.Line,
+						Col:        c.Col,
+						EndLine:    c.EndLine,
+						EndCol:     c.EndCol,
+						Span:       c.Span,
+						Message:    fmt.Sprintf("Parameterized `import %s { ... }` is called %d times across %d files; Nix memoizes `import` only, not re-applying the returned function.", filepath.Base(target), len(calls), len(distinctFiles)),
+						Impact:     meta.Impact,
+						Suggestion: "Evaluate the parameterized helper once at the top level and pass the result down via `specialArgs`, `_module.args`, or function arguments.",
+						DocsURL:    meta.DocsURL,
+						Snippet:    c.Snippet,
+					})
+				}
+			}
+		}
+	}
+
+	// PERF230: Same local data file or directory read/parsed across >= 2 distinct files.
+	if meta230, ok := LookupRule("PERF230"); ok && opts.ruleEnabled(meta230.ID, meta230.Severity) {
+		byRead := make(map[string][]dataReadFact)
+		for _, fr := range results {
+			for _, dr := range fr.graphFacts.DataReads {
+				byRead[dr.TargetKey] = append(byRead[dr.TargetKey], dr)
+			}
+		}
+		for target, reads := range byRead {
+			distinctFiles := make(map[string]bool)
+			for _, r := range reads {
+				distinctFiles[r.File] = true
+			}
 			if len(distinctFiles) < 2 {
 				continue
 			}
-			// Report once per distinct file (first call in each file) to avoid spam.
 			reported := make(map[string]bool)
-			for _, c := range calls {
-				if reported[c.File] {
+			for _, r := range reads {
+				if reported[r.File] {
 					continue
 				}
-				reported[c.File] = true
+				reported[r.File] = true
 				diags = append(diags, Diagnostic{
-					File:       c.File,
-					RuleID:     meta.ID,
-					RuleName:   meta.Name,
-					Category:   meta.Category,
-					Severity:   meta.Severity,
-					Line:       c.Line,
-					Col:        c.Col,
-					EndLine:    c.EndLine,
-					EndCol:     c.EndCol,
-					Span:       c.Span,
-					Message:    fmt.Sprintf("`import %s` is instantiated across %d distinct files in this repository; each instantiation evaluates a separate Nixpkgs fixpoint.", c.Display, len(distinctFiles)),
-					Impact:     meta.Impact,
-					Suggestion: "Instantiate `pkgs` once at the top-level entry point (or use `nixpkgs.legacyPackages.${system}`) and pass `pkgs` down via arguments or `_module.args`.",
-					DocsURL:    meta.DocsURL,
-					Snippet:    c.Snippet,
-				})
-			}
-		} else {
-			// Parameterized local import `import ./foo.nix { ... }` called >= 3 times across >= 2 files.
-			if len(calls) < 3 || len(distinctFiles) < 2 {
-				continue
-			}
-			reported := make(map[string]bool)
-			for _, c := range calls {
-				if reported[c.File] {
-					continue
-				}
-				reported[c.File] = true
-				diags = append(diags, Diagnostic{
-					File:       c.File,
-					RuleID:     meta.ID,
-					RuleName:   meta.Name,
-					Category:   meta.Category,
-					Severity:   meta.Severity,
-					Line:       c.Line,
-					Col:        c.Col,
-					EndLine:    c.EndLine,
-					EndCol:     c.EndCol,
-					Span:       c.Span,
-					Message:    fmt.Sprintf("Parameterized `import %s { ... }` is called %d times across %d files; Nix memoizes `import` only, not re-applying the returned function.", filepath.Base(target), len(calls), len(distinctFiles)),
-					Impact:     meta.Impact,
-					Suggestion: "Evaluate the parameterized helper once at the top level and pass the result down via `specialArgs`, `_module.args`, or function arguments.",
-					DocsURL:    meta.DocsURL,
-					Snippet:    c.Snippet,
+					File:       r.File,
+					RuleID:     meta230.ID,
+					RuleName:   meta230.Name,
+					Category:   meta230.Category,
+					Severity:   meta230.Severity,
+					Line:       r.Line,
+					Col:        r.Col,
+					EndLine:    r.EndLine,
+					EndCol:     r.EndCol,
+					Span:       r.Span,
+					Message:    fmt.Sprintf("`%s` on `%s` is repeated across %d distinct files (%d total calls); Nix re-reads/re-parses the path independently at each call site.", r.Kind, filepath.Base(target), len(distinctFiles), len(reads)),
+					Impact:     meta230.Impact,
+					Suggestion: "Read and parse the shared data file/directory once in a common `.nix` module (memoized by `import`) or pass it down via `_module.args`/`specialArgs`.",
+					DocsURL:    meta230.DocsURL,
+					Snippet:    r.Snippet,
 				})
 			}
 		}
