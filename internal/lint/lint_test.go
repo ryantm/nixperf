@@ -953,6 +953,31 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF076",
 			expr: `let lib = { optional = c: x: if c then [ x ] else [ ]; }; c1 = true; c2 = false; in [ (builtins.mapAttrs (_: v: v + 1) { }) (lib.optional c1 1 == [ ]) (lib.optional c2 1 != [ ]) ]`,
 		},
+		{
+			name: "PERF175_complementary_optional_pair",
+			rule: "PERF175",
+			expr: `let lib = { optionalAttrs = c: s: if c then s else {}; optionals = c: l: if c then l else []; optionalString = c: s: if c then s else ""; }; c = true; d = false; in [ (lib.optionalAttrs c { a = 1; } // lib.optionalAttrs (!c) { b = 2; }) (lib.optionals (!d) [ 1 ] ++ lib.optionals d [ 2 ]) (lib.optionalString c "yes" + lib.optionalString (!c) "no") ]`,
+		},
+		{
+			name: "PERF176_foldl_count_length",
+			rule: "PERF176",
+			expr: `let xs = [ "a" "b" "c" ]; in [ (builtins.foldl' (acc: _: acc + 1) 0 xs) (builtins.foldl' (acc: _: acc + 1) 10 xs) ]`,
+		},
+		{
+			name: "PERF177_concatStringsSep_of_optional",
+			rule: "PERF177",
+			expr: `let lib = { optional = c: x: if c then [ x ] else []; }; c1 = true; c2 = false; in [ (builtins.concatStringsSep "," (lib.optional c1 "hi")) (builtins.concatStringsSep "," (lib.optional c2 "hi")) ]`,
+		},
+		{
+			name: "PERF178_findFirst_eq_literal_over_elem",
+			rule: "PERF178",
+			expr: `let lib = { findFirst = p: d: xs: let f = builtins.filter p xs; in if f == [] then d else builtins.head f; }; xs = [ "a" "target" "b" ]; in [ (lib.findFirst (x: x == "target") null xs) (lib.findFirst (x: x == "missing") "def" xs) ]`,
+		},
+		{
+			name: "PERF179_static_lib_versions_fold",
+			rule: "PERF179",
+			expr: `let lib = { versions = { major = v: builtins.elemAt (builtins.splitVersion v) 0; minor = v: builtins.elemAt (builtins.splitVersion v) 1; patch = v: builtins.elemAt (builtins.splitVersion v) 2; majorMinor = v: "${builtins.elemAt (builtins.splitVersion v) 0}.${builtins.elemAt (builtins.splitVersion v) 1}"; }; }; in [ (lib.versions.major "12.4.1") (lib.versions.minor "12.4.1") (lib.versions.patch "12.4.1") (lib.versions.majorMinor "12.4.1") ]`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {
@@ -1807,6 +1832,27 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 	// PERF174: dynamic key or rec attrset must NOT trigger PERF174
 	if diags := lintString(t, `builtins.attrNames { ${k} = 1; }`); hasRule(diags, "PERF174") {
 		t.Errorf("unexpected PERF174 on dynamic key attrset: %+v", diags)
+	}
+
+	// PERF175: non-complementary conditions must NOT trigger PERF175
+	if diags := lintString(t, `lib.optionalString a "x" + lib.optionalString (!b) "y"`); hasRule(diags, "PERF175") {
+		t.Errorf("unexpected PERF175 on unrelated conditions: %+v", diags)
+	}
+
+	// PERF178: non-string literal comparison must NOT trigger PERF178 (1 == 1.0 edge case)
+	if diags := lintString(t, `lib.findFirst (x: x == 1) null xs`); hasRule(diags, "PERF178") {
+		t.Errorf("unexpected PERF178 on numeric literal: %+v", diags)
+	}
+
+	// PERF179: non-numeric version suffix or dynamic version must NOT trigger PERF179
+	if diags := lintString(t, `lib.versions.majorMinor "1.2-rc1"`); hasRule(diags, "PERF179") {
+		t.Errorf("unexpected PERF179 on prerelease suffix: %+v", diags)
+	}
+
+	// Malformed/truncated binary operators must never panic
+	for _, bad := range []string{`a // `, `a ++ `, `a + `, `{ a = 1; } // `} {
+		f := nixparse.ParseBytes("bad.nix", []byte(bad))
+		_ = AnalyzeFile(f, Options{})
 	}
 }
 

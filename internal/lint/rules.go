@@ -202,6 +202,7 @@ func (a *analyzer) visit(e nixparse.Expr) {
 		a.checkBinary(n)
 		a.checkChainedStringPlus(n)
 		a.checkChainedSameCondOptionalStringLit(n)
+		a.checkComplementaryOptionalPair(n)
 		a.parents = append(a.parents, n)
 		a.visit(n.Left)
 		a.visit(n.Right)
@@ -479,9 +480,10 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		return
 	}
 
-	// PERF001, PERF002, PERF003, PERF004, PERF013, PERF026, PERF028, PERF053, PERF055, PERF115: Fold rules
+	// PERF001, PERF002, PERF003, PERF004, PERF013, PERF026, PERF028, PERF053, PERF055, PERF115 & PERF176: Fold rules
 	if len(args) == 3 && isFoldFn(fnName) {
 		a.checkFold(app, fnName, args[0], args[1], args[2])
+		a.checkFoldCountLength(app, fnName, args[0], args[1], args[2])
 	}
 	if (len(args) == 2 || len(args) == 3) && isFoldFn(fnName) {
 		a.checkFoldlLambdaArith(app, fnName, args[0], args[1])
@@ -565,9 +567,21 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkLibForEach(app, args[0], args[1])
 	}
 
-	// PERF099: `builtins.concatStringsSep sep [ e1 e2 ... ]` on small literal list
+	// PERF099 & PERF177: `builtins.concatStringsSep` checks
 	if len(args) == 2 && isBuiltinOrLib(fnName, "concatStringsSep") {
 		a.checkConcatStringsLiteralList(app, args[0], args[1])
+		a.checkConcatStringsSepOfOptional(app, args[1])
+	}
+	// PERF178: `lib.findFirst (x: x == "lit") def xs`
+	if len(args) == 3 && (fnName == "lib.findFirst" || fnName == "lib.lists.findFirst" || fnName == "lists.findFirst" || fnName == "findFirst") {
+		a.checkFindFirstEqLiteral(app, fnName, args[0], args[1], args[2])
+	}
+	// PERF179: static `lib.versions.major`/`minor`/`patch`/`majorMinor`
+	if len(args) == 1 && (fnName == "lib.versions.major" || fnName == "versions.major" ||
+		fnName == "lib.versions.minor" || fnName == "versions.minor" ||
+		fnName == "lib.versions.patch" || fnName == "versions.patch" ||
+		fnName == "lib.versions.majorMinor" || fnName == "versions.majorMinor") {
+		a.checkStaticLibVersions(app, fnName, shortFnName(fnName), args[0])
 	}
 
 	// PERF100: `builtins.fetchGit` with remote URL and no `shallow = true`

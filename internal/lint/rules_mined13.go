@@ -29,6 +29,9 @@ func (a *analyzer) checkChainedSameCondOptionalAttrs(b *nixparse.BinaryExpr) {
 	var operands []nixparse.Expr
 	var flatten func(e nixparse.Expr)
 	flatten = func(e nixparse.Expr) {
+		if e == nil {
+			return
+		}
 		u := nixparse.UnwrapParen(e)
 		if bin, ok := u.(*nixparse.BinaryExpr); ok && bin.Op == nixparse.TokUpdate {
 			flatten(bin.Left)

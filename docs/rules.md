@@ -1,6 +1,6 @@
 # Static Lint Rules {#rules}
 
-`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **174 pathological Nix performance rules** (`PERF001`–`PERF174`), 127 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
+`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **179 pathological Nix performance rules** (`PERF001`–`PERF179`), 132 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
 
 | Rule | Slug | Severity | Category | Auto-Fix | Summary |
 | --- | --- | --- | --- | --- | --- |
@@ -178,3 +178,8 @@
 | [PERF172](#perf172) | `static-literal-list-index` | info | memory | yes | `head`, `last`, or `elemAt` on a literal list allocates the full list to extract one element |
 | [PERF173](#perf173) | `static-string-primop-fold` | info | memory | yes | `substring`, `replaceStrings`, or `fixedWidthString` on constant string literals computes at eval time |
 | [PERF174](#perf174) | `static-attr-names-literal` | info | memory | yes | `builtins.attrNames` on a plain static attrset literal allocates an attrset to list known keys |
+| [PERF175](#perf175) | `complementary-optional-pair` | warning | memory | yes | Complementary `optionalAttrs`/`optionals`/`optionalString` pair on `c` and `!c` instead of `if ... then ... else ...` |
+| [PERF176](#perf176) | `foldl-count-length` | warning | complexity | yes | `foldl' (acc: _: acc + 1) 0 xs` counts list elements in O(n) instead of O(1) `builtins.length` |
+| [PERF177](#perf177) | `concat-strings-sep-of-optional` | info | evaluation | yes | `concatStringsSep sep (lib.optional c s)` allocates a singleton list for at most one string |
+| [PERF178](#perf178) | `find-first-eq-literal-over-elem` | warning | evaluation | yes | `lib.findFirst (x: x == "lit") def xs` scans in pure Nix instead of C++ `builtins.elem` |
+| [PERF179](#perf179) | `static-lib-versions-fold` | info | memory | yes | `lib.versions.major`/`minor`/`patch`/`majorMinor` on a constant version string runs at eval time |

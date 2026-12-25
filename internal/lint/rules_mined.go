@@ -778,6 +778,9 @@ func (a *analyzer) checkChainedListConcat(b *nixparse.BinaryExpr) bool {
 	var parts []nixparse.Expr
 	var collect func(e nixparse.Expr)
 	collect = func(e nixparse.Expr) {
+		if e == nil {
+			return
+		}
 		if bb, ok := nixparse.UnwrapParen(e).(*nixparse.BinaryExpr); ok && bb.Op == nixparse.TokConcat {
 			collect(bb.Left)
 			collect(bb.Right)
