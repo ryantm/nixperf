@@ -190,3 +190,7 @@
 | [PERF184](#perf184) | `filter-attrs-empty-check` | warning | memory | yes | `filterAttrs ... s == { }` allocates a filtered attrset just to test emptiness instead of `builtins.any` |
 | [PERF185](#perf185) | `attr-path-dynamic-literal-list` | warning | evaluation | yes | `attrByPath`/`hasAttrByPath`/`getAttrFromPath`/`setAttrByPath` with a dynamic literal path list |
 | [PERF186](#perf186) | `filter-attr-names-over-intersect` | warning | complexity | yes | `filter (k: hasAttr k o) (attrNames s)` filters keys in Nix closures instead of C++ `intersectAttrs` |
+| [PERF187](#perf187) | `imap0-unused-value` | warning | memory | yes | `lib.imap0 (i: _: ...)` allocates element-lookup thunks when the element value is unused |
+| [PERF188](#perf188) | `concat-lists-of-literal-lists` | info | memory | yes | `concatLists` on nested literal lists allocates temporary inner lists |
+| [PERF189](#perf189) | `static-remove-prefix-suffix` | info | memory | yes | Static or empty-affix `lib.removePrefix`/`removeSuffix`/`hasPrefix`/`hasSuffix`/`hasInfix` |
+| [PERF190](#perf190) | `constant-predicate-list-quantifier` | info | evaluation | yes | Constant-predicate `any`/`all`/`count` or zero-count `lib.sublist` |

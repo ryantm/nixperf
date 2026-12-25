@@ -1013,6 +1013,26 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF186",
 			expr: `let s = { a = 1; b = 2; c = 3; }; o = { b = 10; c = 20; d = 30; }; in [ (builtins.filter (k: builtins.hasAttr k o) (builtins.attrNames s)) (builtins.filter (k: o ? ${k}) (builtins.attrNames s)) (builtins.filter (k: builtins.elem k (builtins.attrNames o)) (builtins.attrNames s)) ]`,
 		},
+		{
+			name: "PERF187_imap0_unused_value",
+			rule: "PERF187",
+			expr: `let lib = { imap0 = f: xs: builtins.genList (i: f i (builtins.elemAt xs i)) (builtins.length xs); }; xs = [ "a" "b" "c" ]; in lib.imap0 (i: _: i * 10) xs`,
+		},
+		{
+			name: "PERF188_concatLists_of_literal_lists",
+			rule: "PERF188",
+			expr: `let x = 1; in [ (builtins.concatLists [ [ x 2 ] [ 3 4 ] ]) (builtins.concatLists [ [ ] [ 5 ] [ 6 7 ] ]) ]`,
+		},
+		{
+			name: "PERF189_static_remove_or_has_prefix_suffix",
+			rule: "PERF189",
+			expr: `let lib = { removePrefix = p: s: if p == "" then s else "hello"; removeSuffix = p: s: if p == "" then s else "default"; hasPrefix = p: s: true; hasSuffix = p: s: false; hasInfix = p: s: true; }; s = "abc"; in [ (lib.removePrefix "" s) (lib.removeSuffix "" s) (lib.removePrefix "pre-" "pre-hello") (lib.removeSuffix ".nix" "default.nix") (lib.hasPrefix "ab" "abcd") (lib.hasSuffix ".rs" "a.nix") (lib.hasInfix "bc" "abcd") ]`,
+		},
+		{
+			name: "PERF190_constant_predicate_quantifier_and_sublist0",
+			rule: "PERF190",
+			expr: `let lib = { count = p: xs: builtins.length (builtins.filter p xs); sublist = s: c: xs: [ ]; }; xs = [ 1 2 3 ]; empty = [ ]; in [ (builtins.all (_: true) xs) (builtins.all (_: false) xs) (builtins.all (_: false) empty) (builtins.any (_: false) xs) (builtins.any (_: true) xs) (builtins.any (_: true) empty) (lib.count (_: true) xs) (lib.count (_: false) xs) (lib.sublist 1 0 xs) ]`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {
@@ -1919,6 +1939,29 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 	// PERF186: other expr capturing k must NOT trigger PERF186
 	if diags := lintString(t, `builtins.filter (k: builtins.hasAttr k (f k)) (builtins.attrNames s)`); hasRule(diags, "PERF186") {
 		t.Errorf("unexpected PERF186 when other captures k: %+v", diags)
+	}
+
+	// PERF187: imap0 using both i and v must NOT trigger PERF187; imap0 unused index triggers PERF062 not PERF187
+	if diags := lintString(t, `lib.imap0 (i: v: i + v) xs`); hasRule(diags, "PERF187") {
+		t.Errorf("unexpected PERF187 when both i and v are used: %+v", diags)
+	}
+	if diags := lintString(t, `lib.imap0 (_: v: v + 1) xs`); hasRule(diags, "PERF187") {
+		t.Errorf("unexpected PERF187 when index is unused (belongs to PERF062): %+v", diags)
+	}
+
+	// PERF188: concatLists with non-literal element must NOT trigger PERF188
+	if diags := lintString(t, `builtins.concatLists [ [ 1 ] xs ]`); hasRule(diags, "PERF188") {
+		t.Errorf("unexpected PERF188 with non-literal element: %+v", diags)
+	}
+
+	// PERF189: dynamic target with non-empty prefix must NOT trigger PERF189
+	if diags := lintString(t, `lib.removePrefix "pre-" s`); hasRule(diags, "PERF189") {
+		t.Errorf("unexpected PERF189 on dynamic target: %+v", diags)
+	}
+
+	// PERF190: non-constant predicate must NOT trigger PERF190
+	if diags := lintString(t, `builtins.all (x: x > 0) xs`); hasRule(diags, "PERF190") {
+		t.Errorf("unexpected PERF190 on dynamic predicate: %+v", diags)
 	}
 }
 

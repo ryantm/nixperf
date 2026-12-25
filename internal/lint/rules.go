@@ -526,15 +526,27 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 	if len(args) == 2 && (fnName == "lib.intersperse" || fnName == "lib.lists.intersperse" || fnName == "lists.intersperse" || fnName == "intersperse") {
 		a.checkLibIntersperseLiteral(app, fnName, args[0], args[1])
 	}
-	// PERF159, PERF164 & PERF165: loop-body static `lib.hasPrefix` / `lib.hasSuffix` / `lib.hasInfix`
+	// PERF159, PERF164, PERF165 & PERF189: static & loop-body `lib.hasPrefix`/`hasSuffix`/`hasInfix`/`removePrefix`/`removeSuffix`
 	if len(args) == 2 && (fnName == "lib.hasPrefix" || fnName == "lib.strings.hasPrefix" || fnName == "strings.hasPrefix" || fnName == "hasPrefix") {
-		a.checkLibHasPrefixStaticInLoop(app, fnName, args[0], args[1])
+		if !a.checkStaticRemoveOrHasStringOp(app, fnName, "hasPrefix", args[0], args[1]) {
+			a.checkLibHasPrefixStaticInLoop(app, fnName, args[0], args[1])
+		}
 	}
 	if len(args) == 2 && (fnName == "lib.hasSuffix" || fnName == "lib.strings.hasSuffix" || fnName == "strings.hasSuffix" || fnName == "hasSuffix") {
-		a.checkLibHasSuffixStaticInLoop(app, fnName, args[0], args[1])
+		if !a.checkStaticRemoveOrHasStringOp(app, fnName, "hasSuffix", args[0], args[1]) {
+			a.checkLibHasSuffixStaticInLoop(app, fnName, args[0], args[1])
+		}
 	}
 	if len(args) == 2 && (fnName == "lib.hasInfix" || fnName == "lib.strings.hasInfix" || fnName == "strings.hasInfix" || fnName == "hasInfix") {
-		a.checkLibHasInfixStaticInLoop(app, fnName, args[0], args[1])
+		if !a.checkStaticRemoveOrHasStringOp(app, fnName, "hasInfix", args[0], args[1]) {
+			a.checkLibHasInfixStaticInLoop(app, fnName, args[0], args[1])
+		}
+	}
+	if len(args) == 2 && (fnName == "lib.removePrefix" || fnName == "lib.strings.removePrefix" || fnName == "strings.removePrefix" || fnName == "removePrefix") {
+		a.checkStaticRemoveOrHasStringOp(app, fnName, "removePrefix", args[0], args[1])
+	}
+	if len(args) == 2 && (fnName == "lib.removeSuffix" || fnName == "lib.strings.removeSuffix" || fnName == "strings.removeSuffix" || fnName == "removeSuffix") {
+		a.checkStaticRemoveOrHasStringOp(app, fnName, "removeSuffix", args[0], args[1])
 	}
 	// PERF076 upgrade: `lib.and a b` / `lib.or a b`
 	if len(args) == 2 && (fnName == "lib.and" || fnName == "lib.trivial.and" || fnName == "lib.or" || fnName == "lib.trivial.or") {
@@ -634,9 +646,15 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkSortLambdaLessThan(app, args[0])
 	}
 
-	// PERF103: `lib.count pred xs` -> `builtins.length (builtins.filter pred xs)`
+	// PERF103 & PERF190: `lib.count pred xs`
 	if len(args) == 2 && (fnName == "lib.count" || fnName == "lib.lists.count" || fnName == "lists.count" || fnName == "count") {
-		a.checkLibCount(app, fnName, args[0], args[1])
+		if !a.checkConstantPredicateListQuantifier(app, fnName, "count", args[0], args[1]) {
+			a.checkLibCount(app, fnName, args[0], args[1])
+		}
+	}
+	// PERF190: `lib.sublist start 0 xs` -> `[ ]`
+	if len(args) == 3 && (fnName == "lib.sublist" || fnName == "lib.lists.sublist" || fnName == "lists.sublist" || fnName == "sublist") {
+		a.checkZeroCountSublist(app, fnName, args[1])
 	}
 
 	// PERF107: `builtins.deepSeq` inside a fold
@@ -958,17 +976,19 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkLibConcatLinesSmallLiteral(app, fnName, args[0])
 	}
 
-	// PERF036, PERF037, PERF063, PERF076, PERF086, PERF094, PERF102 & PERF134: `any`/`all` checks
+	// PERF036, PERF037, PERF063, PERF076, PERF086, PERF094, PERF102, PERF134 & PERF190: `any`/`all` checks
 	if len(args) == 2 && (isBuiltinOrLib(fnName, "any") || isBuiltinOrLib(fnName, "all")) {
-		a.checkAnyAllPatterns(app, shortFnName(fnName), args[0], args[1])
-		a.checkAnyEqOrAllNeqOverElem(app, shortFnName(fnName), args[0], args[1])
-		a.checkOrderInvariantConsumer(app, shortFnName(fnName), args[0], args[1])
-		if shortFnName(fnName) == "any" {
-			a.checkAnyElemOverAttrNames(app, args[0], args[1])
+		if !a.checkConstantPredicateListQuantifier(app, fnName, shortFnName(fnName), args[0], args[1]) {
+			a.checkAnyAllPatterns(app, shortFnName(fnName), args[0], args[1])
+			a.checkAnyEqOrAllNeqOverElem(app, shortFnName(fnName), args[0], args[1])
+			a.checkOrderInvariantConsumer(app, shortFnName(fnName), args[0], args[1])
+			if shortFnName(fnName) == "any" {
+				a.checkAnyElemOverAttrNames(app, args[0], args[1])
+			}
+			a.checkLoopDirectLargeStaticElem(app, fnName, args[0], args[1])
+			a.checkEtaReducibleLoopCallback(app, fnName, args[0], args[1])
+			a.checkListConcatInConsumer(app, shortFnName(fnName), args)
 		}
-		a.checkLoopDirectLargeStaticElem(app, fnName, args[0], args[1])
-		a.checkEtaReducibleLoopCallback(app, fnName, args[0], args[1])
-		a.checkListConcatInConsumer(app, shortFnName(fnName), args)
 	}
 
 	// PERF059 & PERF172: `last` / `elemAt` checks
@@ -993,6 +1013,9 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 	if len(args) == 2 && (fnName == "imap0" || fnName == "lib.imap0" || fnName == "lib.lists.imap0" ||
 		fnName == "imap1" || fnName == "lib.imap1" || fnName == "lib.lists.imap1") {
 		a.checkImapUnusedIndex(app, args[0], args[1])
+		if shortFnName(fnName) == "imap0" {
+			a.checkImap0UnusedValue(app, args[0], args[1])
+		}
 	}
 	if len(args) == 2 && (fnName == "ifilter0" || fnName == "lib.ifilter0" || fnName == "lib.lists.ifilter0") {
 		a.checkIfilterUnusedIndex(app, args[0], args[1])
@@ -1088,10 +1111,12 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkStaticLiteralListIndex(app, "head", args[0], nil)
 	}
 
-	// PERF008, PERF076 & PERF156: `concatLists` checks
+	// PERF008, PERF076, PERF156 & PERF188: `concatLists` checks
 	if len(args) == 1 && isBuiltinOrLib(fnName, "concatLists") {
 		a.checkConcatListsSingleton(app, args[0])
-		a.checkConcatListsTwoElem(app, args[0])
+		if !a.checkConcatListsOfLiteralLists(app, args[0]) {
+			a.checkConcatListsTwoElem(app, args[0])
+		}
 		if _, mapArgs, ok := matchCall(args[0], "map"); ok && len(mapArgs) == 2 {
 			repl := fmt.Sprintf("builtins.concatMap %s %s", formatAsArg(a.file, mapArgs[0]), formatAsArg(a.file, mapArgs[1]))
 			repl = a.maybeWrapExpr(repl)
