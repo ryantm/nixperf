@@ -6,7 +6,7 @@
 
 ## Features
 
-- **Ultra-Fast Static Linter & Auto-Fixer (`nixperf lint`)**: Hand-written Nix lexer/parser + parallel single-pass AST analyzer + cross-file/`flake.lock` pass scanning **>140 MiB/s**. Detects **179 pathological Nix patterns** ([Static Lint Rules](#rules)) across evaluation, NixOS module system, flake/import graphs, store I/O, and derivation builds, with **132 deterministic auto-fixes** (`-fix`, `-fix-dry-run`, `-diff`) and CI outputs (`text`, `llm`, `json`, `sarif`, `github`).
+- **Ultra-Fast Static Linter & Auto-Fixer (`nixperf lint`)**: Hand-written Nix lexer/parser + parallel single-pass AST analyzer + cross-file/`flake.lock` pass scanning **>140 MiB/s**. Detects **183 pathological Nix patterns** ([Static Lint Rules](#rules)) across evaluation, NixOS module system, flake/import graphs, store I/O, and derivation builds, with **136 deterministic auto-fixes** (`-fix`, `-fix-dry-run`, `-diff`) and CI outputs (`text`, `llm`, `json`, `sarif`, `github`).
 - **LLM-Digestible Evaluation Traces (`nixperf profile`)**: Combines OS `getrusage` (wall time, user/sys CPU, peak RSS), Nix evaluator stats (`NIX_SHOW_STATS`, `NIX_COUNT_CALLS`), folded flamegraphs with user-code boundary attribution and recursion collapsing, optional nanosecond `--trace-function-calls`, and automatic runtime anomaly detection ([Runtime Anomalies](#anomalies)).
 - **Combined Optimization Dossier (`nixperf optimize`)**: Profiles an evaluation, discovers touched user-code `.nix` files, lints them, correlates static anti-patterns directly with measured runtime hotspots, and runs profile-guided dynamic hotspot diagnostics (`PG001`–`PG010`) for patterns only costly at scale.
 - **Before/After Comparison & CI Gating (`nixperf compare`)**: Diffs two profile JSON snapshots with optional regression thresholds (`-max-time-regression`, `-max-rss-regression`, `-max-alloc-regression`).
@@ -51,6 +51,6 @@ in x
 ## Documentation Index
 
 - [LLM Nix Optimization Workflow](#llm-workflow) — 4-step evidence-driven optimization loop for LLMs and humans.
-- [Static Lint Rules](#rules) — Complete reference for `PERF001`–`PERF179`, why each pattern is slow in Nix evaluation or builds, and how to fix it.
+- [Static Lint Rules](#rules) — Complete reference for `PERF001`–`PERF183`, why each pattern is slow in Nix evaluation or builds, and how to fix it.
 - [Runtime Anomalies](#anomalies) — Complete reference for `RT001`–`RT022` detected during `nixperf profile`.
 - Agent-friendly Markdown index: [`llms.txt`](llms.txt) and [`llms-full.txt`](llms-full.txt).

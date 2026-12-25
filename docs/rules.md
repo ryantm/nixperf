@@ -183,3 +183,7 @@
 | [PERF177](#perf177) | `concat-strings-sep-of-optional` | info | evaluation | yes | `concatStringsSep sep (lib.optional c s)` allocates a singleton list for at most one string |
 | [PERF178](#perf178) | `find-first-eq-literal-over-elem` | warning | evaluation | yes | `lib.findFirst (x: x == "lit") def xs` scans in pure Nix instead of C++ `builtins.elem` |
 | [PERF179](#perf179) | `static-lib-versions-fold` | info | memory | yes | `lib.versions.major`/`minor`/`patch`/`majorMinor` on a constant version string runs at eval time |
+| [PERF180](#perf180) | `elem-tiny-literal-list-in-loop` | warning | evaluation | yes | `builtins.elem x [ a b ]` / `[ a b c ]` inside a loop allocates a list and thunks per iteration |
+| [PERF181](#perf181) | `map-attrs-to-list-filter-attrs-unused-value` | warning | memory | yes | `mapAttrsToList (k: _: ...) (filterAttrs (k: _: ...) s)` allocates two throwaway attrsets |
+| [PERF182](#perf182) | `static-trim-and-empty-string-builders` | info | memory | yes | Static `lib.trim` literal or empty `makeBinPath`/`makeLibraryPath`/`makeSearchPath`/`escapeShellArgs [ ]` |
+| [PERF183](#perf183) | `filter-attrs-key-only-of-map-attrs` | warning | memory | yes | `filterAttrs (k: _: pred) (mapAttrs f s)` maps discarded entries before filtering by key |

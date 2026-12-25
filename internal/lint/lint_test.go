@@ -978,6 +978,26 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF179",
 			expr: `let lib = { versions = { major = v: builtins.elemAt (builtins.splitVersion v) 0; minor = v: builtins.elemAt (builtins.splitVersion v) 1; patch = v: builtins.elemAt (builtins.splitVersion v) 2; majorMinor = v: "${builtins.elemAt (builtins.splitVersion v) 0}.${builtins.elemAt (builtins.splitVersion v) 1}"; }; }; in [ (lib.versions.major "12.4.1") (lib.versions.minor "12.4.1") (lib.versions.patch "12.4.1") (lib.versions.majorMinor "12.4.1") ]`,
 		},
+		{
+			name: "PERF180_elem_tiny_literal_list_in_loop",
+			rule: "PERF180",
+			expr: `let xs = [ "a" "b" "c" "d" ]; in [ (builtins.filter (x: builtins.elem x [ "a" "c" ]) xs) (builtins.filter (x: !(builtins.elem x [ "a" "b" "c" ])) xs) ]`,
+		},
+		{
+			name: "PERF181_mapAttrsToList_filterAttrs_unused_value",
+			rule: "PERF181",
+			expr: `let lib = { mapAttrsToList = f: s: builtins.attrValues (builtins.mapAttrs f s); filterAttrs = p: s: builtins.removeAttrs s (builtins.filter (k: !p k s.${k}) (builtins.attrNames s)); }; s = { a = 1; b = 2; c = 3; }; in [ (lib.mapAttrsToList (k: _: k + "!") (lib.filterAttrs (k: _: k != "b") s)) (lib.mapAttrsToList (k: _: k) (lib.filterAttrs (k: _: k != "a") s)) ]`,
+		},
+		{
+			name: "PERF182_static_trim_and_empty_string_builders",
+			rule: "PERF182",
+			expr: `let lib = { trim = s: "hello"; makeBinPath = xs: ""; makeLibraryPath = xs: ""; makeSearchPath = d: xs: ""; escapeShellArgs = xs: ""; }; in [ (lib.trim "  hello \n\t") (lib.makeBinPath [ ]) (lib.makeLibraryPath [ ]) (lib.makeSearchPath "bin" [ ]) (lib.escapeShellArgs [ ]) ]`,
+		},
+		{
+			name: "PERF183_filterAttrs_key_only_of_mapAttrs",
+			rule: "PERF183",
+			expr: `let lib = { filterAttrs = p: s: builtins.removeAttrs s (builtins.filter (k: !p k s.${k}) (builtins.attrNames s)); }; s = { a = 1; b = 2; c = 3; }; in lib.filterAttrs (k: _: k != "b") (builtins.mapAttrs (k: v: v * 10) s)`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {
@@ -1853,6 +1873,19 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 	for _, bad := range []string{`a // `, `a ++ `, `a + `, `{ a = 1; } // `} {
 		f := nixparse.ParseBytes("bad.nix", []byte(bad))
 		_ = AnalyzeFile(f, Options{})
+	}
+
+	// PERF180: outside loop or 4+ elements must NOT trigger PERF180
+	if diags := lintString(t, `builtins.elem x [ "a" "b" ]`); hasRule(diags, "PERF180") {
+		t.Errorf("unexpected PERF180 outside loop: %+v", diags)
+	}
+	if diags := lintString(t, `builtins.filter (x: builtins.elem x [ "a" "b" "c" "d" ]) xs`); hasRule(diags, "PERF180") {
+		t.Errorf("unexpected PERF180 on 4-element list: %+v", diags)
+	}
+
+	// PERF183: value-dependent filterAttrs must NOT trigger PERF183
+	if diags := lintString(t, `lib.filterAttrs (k: v: v > 0) (builtins.mapAttrs (k: v: v * 2) s)`); hasRule(diags, "PERF183") {
+		t.Errorf("unexpected PERF183 when value is used: %+v", diags)
 	}
 }
 

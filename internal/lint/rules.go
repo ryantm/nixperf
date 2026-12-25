@@ -673,13 +673,27 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkUnpinnedFetchTarball(app, args[0])
 	}
 
-	// PERF030, PERF057 & PERF097: `lib.mapAttrsToList` checks
+	// PERF030, PERF057, PERF097 & PERF181: `lib.mapAttrsToList` checks
 	if len(args) == 2 && (fnName == "mapAttrsToList" || fnName == "lib.mapAttrsToList" || fnName == "lib.attrsets.mapAttrsToList") {
 		if !a.isParentListToAttrsOfMapAttrsToList(app) {
 			a.checkMapAttrsToListNameValuePair(app, args[0], args[1])
 			a.checkMapAttrsToListUnusedKey(app, args[0], args[1])
-			a.checkMapAttrsToListUnusedValue(app, args[0], args[1])
+			if !a.checkMapAttrsToListFilterAttrsUnusedValue(app, args[0], args[1]) {
+				a.checkMapAttrsToListUnusedValue(app, args[0], args[1])
+			}
 		}
+	}
+	// PERF182: static `lib.trim` and empty `makeBinPath`/`makeLibraryPath`/`makeSearchPath`/`escapeShellArgs`
+	if len(args) == 1 && (fnName == "lib.trim" || fnName == "lib.strings.trim" || fnName == "strings.trim" || fnName == "trim") {
+		a.checkStaticLibTrim(app, fnName, args[0])
+	}
+	if len(args) == 1 && (fnName == "lib.makeBinPath" || fnName == "lib.strings.makeBinPath" || fnName == "makeBinPath" ||
+		fnName == "lib.makeLibraryPath" || fnName == "lib.strings.makeLibraryPath" || fnName == "makeLibraryPath" ||
+		fnName == "lib.escapeShellArgs" || fnName == "lib.strings.escapeShellArgs" || fnName == "escapeShellArgs") {
+		a.checkEmptyStringBuilderHelper(app, fnName, shortFnName(fnName), args[0])
+	}
+	if len(args) == 2 && (fnName == "lib.makeSearchPath" || fnName == "lib.strings.makeSearchPath" || fnName == "makeSearchPath") {
+		a.checkEmptyStringBuilderHelper(app, fnName, "makeSearchPath", args[1])
 	}
 	// PERF057 upgrade: `lib.nameValuePair k v` inside any traversal loop
 	if len(args) == 2 && (fnName == "lib.nameValuePair" || fnName == "lib.attrsets.nameValuePair" || fnName == "attrsets.nameValuePair" || fnName == "nameValuePair") {
@@ -739,11 +753,12 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkStaticAttrNamesLiteral(app, args[0])
 	}
 
-	// PERF031, PERF032, PERF067, PERF076 & PERF166: `filterAttrs` checks
+	// PERF031, PERF032, PERF067, PERF076, PERF166 & PERF183: `filterAttrs` checks
 	if len(args) == 2 && (fnName == "filterAttrs" || fnName == "lib.filterAttrs" || fnName == "lib.attrsets.filterAttrs") {
 		a.checkTrivialFilterAttrsTrue(app, args[0], args[1])
 		if !a.checkFilterAttrsOfFilterAttrs(app, fnName, args[0], args[1]) &&
-			!a.checkFilterAttrsHasAttrOther(app, args[0], args[1]) {
+			!a.checkFilterAttrsHasAttrOther(app, args[0], args[1]) &&
+			!a.checkFilterAttrsKeyOnlyOfMapAttrs(app, fnName, args[0], args[1]) {
 			a.checkFilterAttrsBuiltins(app, args[0], args[1])
 		}
 	}
@@ -1042,12 +1057,12 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkRootListFilesRecursive(app, args[0])
 	}
 
-	// PERF005, PERF009, PERF037, PERF074, PERF076, PERF086 & PERF102: `elem` checks
+	// PERF005, PERF009, PERF037, PERF074, PERF076, PERF086, PERF102 & PERF180: `elem` checks
 	if len(args) == 2 && (fnName == "builtins.elem" || fnName == "lib.elem" || fnName == "lib.lists.elem" || fnName == "elem") {
 		a.checkElemOfReverseList(app, args[0], args[1])
 		a.checkOrderInvariantConsumer(app, "elem", args[0], args[1])
 		a.checkListConcatInConsumer(app, "elem", args)
-		if !a.checkElemSingletonOrEmpty(app, args[0], args[1]) {
+		if !a.checkElemSingletonOrEmpty(app, args[0], args[1]) && !a.checkElemTinyLiteralInLoop(app, args[0], args[1]) {
 			a.checkElem(app, args[0], args[1])
 			a.checkElemOfMap(app, args[0], args[1])
 			a.checkElemLargeStaticListInLoop(app, args[1])
