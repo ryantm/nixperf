@@ -753,6 +753,41 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF145",
 			expr: `let lib = { optional = c: x: if c then [ x ] else [ ]; optionals = c: x: if c then x else [ ]; optionalAttrs = c: x: if c then x else { }; optionalString = c: x: if c then x else ""; }; in [ (lib.optional true 1) (lib.optional false 1) (lib.optionals true [ 1 2 ]) (lib.optionals false [ 1 2 ]) (lib.optionalAttrs true { a = 1; }) (lib.optionalAttrs false { a = 1; }) (lib.optionalString true "ok") (lib.optionalString false "no") ]`,
 		},
+		{
+			name: "PERF001_foldr_concat_to_concatLists_map",
+			rule: "PERF001",
+			expr: `let lib = { foldr = op: nul: list: let len = builtins.length list; go = i: if i == len then nul else op (builtins.elemAt list i) (go (i + 1)); in go 0; concat = a: b: a ++ b; }; in [ (lib.foldr (x: acc: x ++ acc) [ ] [ [ 1 2 ] [ 3 ] ]) (lib.foldr (x: acc: [ (x * 10) ] ++ acc) [ ] [ 1 2 3 ]) (lib.foldr lib.concat [ ] [ [ 4 ] [ 5 6 ] ]) ]`,
+		},
+		{
+			name: "PERF031_and_PERF032_filterAttrs_eq_or_neq_chains",
+			rule: "PERF032",
+			expr: `let lib = { filterAttrs = p: s: builtins.removeAttrs s (builtins.filter (k: !p k s.${k}) (builtins.attrNames s)); }; s = { a = 1; b = 2; c = 3; "x-y" = 4; }; in [ (lib.filterAttrs (k: _: k == "a") s) (lib.filterAttrs (k: _: k == "a" || k == "x-y") s) ]`,
+		},
+		{
+			name: "PERF031_filterAttrs_and_neq_chain",
+			rule: "PERF031",
+			expr: `let lib = { filterAttrs = p: s: builtins.removeAttrs s (builtins.filter (k: !p k s.${k}) (builtins.attrNames s)); }; s = { a = 1; b = 2; c = 3; }; in lib.filterAttrs (k: _: k != "a" && k != "c") s`,
+		},
+		{
+			name: "PERF059_head_of_take",
+			rule: "PERF059",
+			expr: `let lib = { take = n: xs: builtins.genList (builtins.elemAt xs) (if n < builtins.length xs then n else builtins.length xs); }; in builtins.head (lib.take 3 [ 10 20 30 40 ])`,
+		},
+		{
+			name: "PERF146_static_stringToCharacters",
+			rule: "PERF146",
+			expr: `let lib = { stringToCharacters = s: builtins.genList (i: builtins.substring i 1 s) (builtins.stringLength s); }; in [ (lib.stringToCharacters "abc") (lib.stringToCharacters "") ]`,
+		},
+		{
+			name: "PERF147_findFirstIndex_static_enum",
+			rule: "PERF147",
+			expr: `let lib = { lists.findFirstIndex = pred: def: xs: let len = builtins.length xs; go = i: if i == len then def else if pred (builtins.elemAt xs i) then i else go (i + 1); in go 0; }; m1 = "manual"; m2 = "missing"; m3 = null; in [ (lib.lists.findFirstIndex (x: x == m1) (-1) [ "auto" "manual" "off" ]) (lib.lists.findFirstIndex (x: x == m2) (-1) [ "auto" "manual" "off" ]) (lib.lists.findFirstIndex (x: x == m3) (-1) [ "auto" "manual" "off" ]) ]`,
+		},
+		{
+			name: "PERF148_static_toLower_toUpper",
+			rule: "PERF148",
+			expr: `let lib = { toLower = builtins.replaceStrings [ "A" "B" "H" "E" "L" "O" ] [ "a" "b" "h" "e" "l" "o" ]; toUpper = builtins.replaceStrings [ "a" "b" "h" "e" "l" "o" ] [ "A" "B" "H" "E" "L" "O" ]; }; in [ (lib.toLower "HELLO-1") (lib.toUpper "hello-1") ]`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {
@@ -1427,6 +1462,27 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 	// PERF145: non-constant condition must NOT trigger
 	if diags := lintString(t, `lib.optionalAttrs cfg.enable { a = 1; }`); hasRule(diags, "PERF145") {
 		t.Errorf("unexpected PERF145 on dynamic condition: %+v", diags)
+	}
+
+	// PERF065 upgrade: repeated static importTOML / importJSON / readDir
+	if diags := lintString(t, `{ a = lib.importTOML ./foo.toml; b = lib.importTOML ./foo.toml; }`); !hasRule(diags, "PERF065") {
+		t.Errorf("expected PERF065 on repeated lib.importTOML ./foo.toml")
+	}
+	if diags := lintString(t, `{ a = builtins.readDir ./dir; b = builtins.readDir ./dir; }`); !hasRule(diags, "PERF065") {
+		t.Errorf("expected PERF065 on repeated builtins.readDir ./dir")
+	}
+
+	// PERF146: non-ASCII string must NOT trigger (Nix substring slices bytes, not code points)
+	if diags := lintString(t, `lib.stringToCharacters "🦄"`); hasRule(diags, "PERF146") {
+		t.Errorf("unexpected PERF146 on non-ASCII string: %+v", diags)
+	}
+
+	// PERF147: duplicate keys or <3 elements must NOT trigger
+	if diags := lintString(t, `lib.lists.findFirstIndex (x: x == v) null [ "a" "b" ]`); hasRule(diags, "PERF147") {
+		t.Errorf("unexpected PERF147 on 2-element list: %+v", diags)
+	}
+	if diags := lintString(t, `lib.lists.findFirstIndex (x: x == v) null [ "a" "b" "a" ]`); hasRule(diags, "PERF147") {
+		t.Errorf("unexpected PERF147 on duplicate keys: %+v", diags)
 	}
 }
 

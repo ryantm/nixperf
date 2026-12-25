@@ -675,6 +675,22 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkLibToListKnownType(app, fnName, args[0])
 	}
 
+	// PERF146: `lib.stringToCharacters` on static ASCII string
+	if len(args) == 1 && (fnName == "lib.stringToCharacters" || fnName == "lib.strings.stringToCharacters" || fnName == "strings.stringToCharacters" || fnName == "stringToCharacters") {
+		a.checkStaticStringToCharacters(app, fnName, args[0])
+	}
+
+	// PERF147: `lib.lists.findFirstIndex (x: x == val) default [ "a" "b" "c" ... ]`
+	if len(args) == 3 && (fnName == "lib.findFirstIndex" || fnName == "lib.lists.findFirstIndex" || fnName == "lists.findFirstIndex" || fnName == "findFirstIndex") {
+		a.checkFindFirstIndexStaticEnum(app, fnName, args[0], args[1], args[2])
+	}
+
+	// PERF148: `lib.toLower` / `lib.toUpper` on static string literal
+	if len(args) == 1 && (fnName == "lib.toLower" || fnName == "lib.strings.toLower" || fnName == "strings.toLower" || fnName == "toLower" ||
+		fnName == "lib.toUpper" || fnName == "lib.strings.toUpper" || fnName == "strings.toUpper" || fnName == "toUpper") {
+		a.checkStaticToLowerUpper(app, fnName, shortFnName(fnName), args[0])
+	}
+
 	// PERF071: `lib.allUnique xs` runs O(n^2) `length (unique xs) == length xs`
 	if len(args) == 1 && (fnName == "lib.allUnique" || fnName == "lib.lists.allUnique" || (fnName == "allUnique" && a.withDepth > 0)) {
 		a.checkLibAllUnique(app)
@@ -819,10 +835,6 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 	if len(args) == 1 && (fnName == "lib.concatLines" || fnName == "lib.strings.concatLines" || fnName == "strings.concatLines" || (fnName == "concatLines" && a.withDepth > 0)) {
 		a.checkConcatLinesOfMapString(app, args[0])
 	}
-	// PERF016 upgrade: unfiltered `builtins.path { path = ./.; }` without `filter`
-	if len(args) == 1 && fnName == "builtins.path" {
-		a.checkUnfilteredBuiltinsPath(app, args[0])
-	}
 
 	// PERF036, PERF037, PERF063, PERF086, PERF094, PERF102 & PERF134: `any`/`all` checks
 	if len(args) == 2 && (isBuiltinOrLib(fnName, "any") || isBuiltinOrLib(fnName, "all")) {
@@ -879,9 +891,10 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkBuiltinsPathUnfilteredRoot(app, args[0])
 	}
 
-	// PERF065: repeated `builtins.readFile` on same static path in one file
-	if len(args) == 1 && (fnName == "builtins.readFile" || fnName == "lib.readFile") {
-		a.checkRepeatedReadFile(app, args[0])
+	// PERF065: repeated static `readFile`/`readDir`/`importJSON`/`importTOML` on same path in one file
+	if len(args) == 1 && (fnName == "builtins.readFile" || fnName == "lib.readFile" ||
+		fnName == "builtins.readDir" || fnName == "lib.importJSON" || fnName == "lib.importTOML") {
+		a.checkRepeatedReadFile(app, fnName, args[0])
 	}
 
 	// PERF039: `subtractLists`/`intersectLists` with `attrNames s`
@@ -1096,6 +1109,18 @@ func (a *analyzer) checkFold(app *nixparse.AppExpr, fnName string, stepFn, initE
 				fmt.Sprintf("Folding `%s` over a list recursively clones nested attrsets in O(n^2 * depth).", stepPath),
 				"Use `lib.mkMerge` in NixOS/Home Manager modules, `lib.zipAttrsWith`, or a balanced binary merge.",
 				nil)
+			return
+		}
+		if short == "concat" && isEmptyList(initExpr) {
+			repl := a.maybeWrapExpr("builtins.concatLists " + formatAsArg(a.file, listExpr))
+			a.emit("PERF001", app.Span,
+				fmt.Sprintf("Folding `%s` over a list copies the growing list in O(n^2).", stepPath),
+				fmt.Sprintf("Replace with native `%s`.", repl),
+				&Fix{
+					Title: "Replace quadratic `concat` fold with `builtins.concatLists`",
+					Safe:  true,
+					Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+				})
 			return
 		}
 		if short == "mergeAttrs" {
@@ -1319,20 +1344,29 @@ func (a *analyzer) checkFold(app *nixparse.AppExpr, fnName string, stepFn, initE
 			// PERF001: `acc ++ rhs` or `lhs ++ acc`
 			if isIdentNamed(bin.Left, accParam) || isIdentNamed(bin.Right, accParam) {
 				var fix *Fix
-				suggestion := "Use `builtins.map` or `builtins.concatMap` instead of accumulating with `++`."
-				if isDirectBody && !isRight && isIdentNamed(bin.Left, accParam) && isEmptyList(initExpr) && !usesIdent(bin.Right, accParam) {
-					rhs := nixparse.UnwrapParen(bin.Right)
+				suggestion := "Use `builtins.map`, `builtins.concatMap`, or `builtins.concatLists` instead of accumulating with `++`."
+				var itemExpr nixparse.Expr
+				if isDirectBody && isEmptyList(initExpr) {
+					if !isRight && isIdentNamed(bin.Left, accParam) && !usesIdent(bin.Right, accParam) {
+						itemExpr = nixparse.UnwrapParen(bin.Right)
+					} else if isRight && isIdentNamed(bin.Right, accParam) && !usesIdent(bin.Left, accParam) {
+						itemExpr = nixparse.UnwrapParen(bin.Left)
+					}
+				}
+				if itemExpr != nil {
 					var repl string
-					if listLit, ok := rhs.(*nixparse.ListExpr); ok && len(listLit.Elems) == 1 {
+					if isIdentNamed(itemExpr, elemParam) {
+						repl = fmt.Sprintf("builtins.concatLists %s", formatAsArg(a.file, listExpr))
+					} else if listLit, ok := itemExpr.(*nixparse.ListExpr); ok && len(listLit.Elems) == 1 {
 						el := listLit.Elems[0]
 						repl = fmt.Sprintf("builtins.map (%s: %s) %s", elemParam, a.file.Slice(el.GetSpan()), formatAsArg(a.file, listExpr))
 					} else {
-						repl = fmt.Sprintf("builtins.concatMap (%s: %s) %s", elemParam, a.file.Slice(rhs.GetSpan()), formatAsArg(a.file, listExpr))
+						repl = fmt.Sprintf("builtins.concatMap (%s: %s) %s", elemParam, a.file.Slice(itemExpr.GetSpan()), formatAsArg(a.file, listExpr))
 					}
 					repl = a.maybeWrapExpr(repl)
 					suggestion = fmt.Sprintf("Replace with `%s`.", repl)
 					fix = &Fix{
-						Title: "Replace quadratic `++` fold with `builtins.map`/`builtins.concatMap`",
+						Title: "Replace quadratic `++` fold with `builtins.map`/`builtins.concatMap`/`builtins.concatLists`",
 						Safe:  true,
 						Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
 					}

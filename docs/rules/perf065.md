@@ -1,4 +1,4 @@
-# PERF065: Same static path read multiple times via `builtins.readFile` in one file {#perf065}
+# PERF065: Same static path read multiple times via `readFile`/`readDir`/`importJSON`/`importTOML` in one file {#perf065}
 
 | Field | Value |
 | --- | --- |
@@ -11,7 +11,7 @@
 
 ## Overview
 
-Calling `builtins.readFile` multiple times on the exact same static path (e.g., `./ca.cert.pem`) within a single Nix file performs redundant filesystem I/O and allocates duplicate copies of the file string.
+Calling `builtins.readFile`, `builtins.readDir`, `lib.importJSON`, or `lib.importTOML` multiple times on the exact same static path (e.g., `./ca.cert.pem` or `./packages.toml`) within a single Nix file performs redundant filesystem I/O, JSON/TOML parsing, and duplicate allocations.
 
 ## Why this is slow
 

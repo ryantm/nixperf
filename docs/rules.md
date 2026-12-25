@@ -1,6 +1,6 @@
 # Static Lint Rules {#rules}
 
-`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **145 pathological Nix performance rules** (`PERF001`–`PERF145`), 99 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
+`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **148 pathological Nix performance rules** (`PERF001`–`PERF148`), 102 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
 
 | Rule | Slug | Severity | Category | Auto-Fix | Summary |
 | --- | --- | --- | --- | --- | --- |
@@ -68,7 +68,7 @@
 | [PERF062](#perf062) | `imap-unused-index` | warning | evaluation | yes | `lib.imap0` / `lib.imap1` ignores the index parameter instead of using `builtins.map` |
 | [PERF063](#perf063) | `any-elem-over-attr-names` | warning | complexity | yes | `any (k: elem k list) (attrNames s)` allocates keys and scans in O(n * m) instead of O(m log n) `hasAttr` |
 | [PERF064](#perf064) | `lib-remove-over-filter` | info | evaluation | yes | `lib.remove val xs` wraps `builtins.filter` in pure Nix |
-| [PERF065](#perf065) | `repeated-static-read-file` | warning | io | no | Same static path read multiple times via `builtins.readFile` in one file |
+| [PERF065](#perf065) | `repeated-static-read-file` | warning | io | no | Same static path read multiple times via `readFile`/`readDir`/`importJSON`/`importTOML` in one file |
 | [PERF066](#perf066) | `lib-override-existing` | info | evaluation | yes | `lib.overrideExisting a b` runs pure-Nix `mapAttrs` lookup instead of `a // builtins.intersectAttrs a b` |
 | [PERF067](#perf067) | `filter-attrs-of-filter-attrs` | warning | memory | yes | Nested `filterAttrs p (filterAttrs q s)` allocates two intermediate attrsets in pure Nix |
 | [PERF068](#perf068) | `optional-helper-in-loop` | info | evaluation | yes | `lib.optional`/`optionals`/`optionalAttrs`/`optionalString` inside traversal loop adds curried closure churn |
@@ -149,3 +149,6 @@
 | [PERF143](#perf143) | `static-split-string-literal` | warning | memory | yes | `lib.splitString` on static string literals runs double-pass regex splitting at evaluation time |
 | [PERF144](#perf144) | `lib-to-list-known-type` | info | evaluation | yes | `lib.toList` on a literal list or provably non-list literal adds unnecessary pure-Nix branching |
 | [PERF145](#perf145) | `optional-const-bool` | info | evaluation | yes | `lib.optional`/`optionals`/`optionalAttrs`/`optionalString` with constant `true`/`false` |
+| [PERF146](#perf146) | `static-string-to-characters` | warning | memory | yes | `lib.stringToCharacters` on a static ASCII string allocates `genList` + N `substring` thunks |
+| [PERF147](#perf147) | `find-first-index-static-enum` | warning | complexity | yes | `lib.lists.findFirstIndex` linearly scans a static string list instead of O(log n) attrset indexing |
+| [PERF148](#perf148) | `static-to-lower-upper` | info | memory | yes | `lib.toLower` / `lib.toUpper` on a static string literal runs 26-entry `replaceStrings` at eval time |

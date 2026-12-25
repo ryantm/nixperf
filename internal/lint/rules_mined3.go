@@ -70,6 +70,21 @@ func (a *analyzer) checkHeadOfTailOrDrop(app *nixparse.AppExpr, arg nixparse.Exp
 			"`head (drop n xs)` slices and copies the remaining list in pure Nix just to read element `n`.",
 			fmt.Sprintf("Replace with O(1) `%s`.", repl),
 			fix)
+		return
+	}
+	// Case 3: `head (lib.take n xs)` with static n >= 1 -> `builtins.head xs`
+	if _, tkArgs, ok := matchCall(arg, "take"); ok && len(tkArgs) == 2 {
+		if n, ok := isNonNegIntLit(tkArgs[0]); ok && n >= 1 {
+			repl := a.maybeWrapExpr("builtins.head " + formatAsArg(a.file, tkArgs[1]))
+			a.emit("PERF059", app.Span,
+				"`head (lib.take n xs)` allocates a sliced prefix list in pure Nix just to read the first element.",
+				fmt.Sprintf("Replace with O(1) `%s`.", repl),
+				&Fix{
+					Title: "Replace `head (take n xs)` with `builtins.head xs`",
+					Safe:  true,
+					Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+				})
+		}
 	}
 }
 
@@ -265,8 +280,9 @@ func (a *analyzer) checkLibRemove(app *nixparse.AppExpr, valArg, listArg nixpars
 		})
 }
 
-// PERF065: repeated `builtins.readFile` on the exact same static path in one file.
-func (a *analyzer) checkRepeatedReadFile(app *nixparse.AppExpr, pathArg nixparse.Expr) {
+// PERF065: repeated `builtins.readFile` / `builtins.readDir` / `lib.importJSON` / `lib.importTOML`
+// on the exact same static path in one file.
+func (a *analyzer) checkRepeatedReadFile(app *nixparse.AppExpr, fnName string, pathArg nixparse.Expr) {
 	p, ok := nixparse.UnwrapParen(pathArg).(*nixparse.PathExpr)
 	if !ok {
 		return
@@ -278,11 +294,12 @@ func (a *analyzer) checkRepeatedReadFile(app *nixparse.AppExpr, pathArg nixparse
 	if a.staticReadFiles == nil {
 		a.staticReadFiles = make(map[string]int)
 	}
-	a.staticReadFiles[lit]++
-	if a.staticReadFiles[lit] >= 2 {
+	key := shortFnName(fnName) + ":" + lit
+	a.staticReadFiles[key]++
+	if a.staticReadFiles[key] >= 2 {
 		a.emit("PERF065", app.Span,
-			fmt.Sprintf("`builtins.readFile %s` is called multiple times on the same static path in this file.", lit),
-			fmt.Sprintf("Hoist `builtins.readFile %s` into a shared `let` binding.", lit),
+			fmt.Sprintf("`%s %s` is called multiple times on the same static path in this file.", fnName, lit),
+			fmt.Sprintf("Hoist `%s %s` into a shared `let` binding.", fnName, lit),
 			nil)
 	}
 }

@@ -124,6 +124,35 @@ func (a *analyzer) checkFilterAttrsBuiltins(app *nixparse.AppExpr, predArg, setA
 		}
 	}
 
+	// PERF031 Case 1b: `k != "a" && k != "b" && ...` -> `builtins.removeAttrs s [ "a" "b" ... ]`
+	if b, ok := body.(*nixparse.BinaryExpr); ok && b.Op == nixparse.TokAndAnd {
+		if keys, ok := extractKeyNeqChain(body, keyParam); ok && len(keys) >= 2 {
+			allStatic := true
+			elems := make([]string, len(keys))
+			for i, ke := range keys {
+				if !isStaticStringExpr(ke) {
+					allStatic = false
+				}
+				elems[i] = formatAsListElem(a.file, ke)
+			}
+			repl := a.maybeWrapExpr(fmt.Sprintf("builtins.removeAttrs %s [ %s ]",
+				formatAsArg(a.file, setArg), strings.Join(elems, " ")))
+			var fix *Fix
+			if allStatic {
+				fix = &Fix{
+					Title: "Replace multi-key exclusion `filterAttrs` with `builtins.removeAttrs`",
+					Safe:  true,
+					Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+				}
+			}
+			a.emit("PERF031", app.Span,
+				"`filterAttrs` excluding multiple keys with `&&` rebuilds the attrset in pure Nix instead of native `builtins.removeAttrs`.",
+				fmt.Sprintf("Replace with `%s`.", repl),
+				fix)
+			return
+		}
+	}
+
 	// Negated forms: `!(elem k keys)` and `!(other ? ${k})` / `!(hasAttr k other)`
 	if u, ok := body.(*nixparse.UnaryExpr); ok && u.Op == nixparse.TokNot {
 		inner := nixparse.UnwrapParen(u.Expr)
@@ -195,6 +224,43 @@ func (a *analyzer) checkFilterAttrsBuiltins(app *nixparse.AppExpr, predArg, setA
 		}
 		a.emit("PERF032", app.Span,
 			"`filterAttrs` selecting keys via `elem` runs O(n * m) in pure Nix instead of native `builtins.intersectAttrs`.",
+			fmt.Sprintf("Replace with `%s`.", repl),
+			fix)
+		return
+	}
+
+	// PERF032 Case 3: `k == "a"` or `k == "a" || k == "b" || ...` -> `builtins.intersectAttrs { a = null; b = null; } s`
+	if keys, ok := extractKeyEqChain(body, keyParam); ok && len(keys) >= 1 {
+		seen := make(map[string]bool, len(keys))
+		allStaticUnique := true
+		bindings := make([]string, 0, len(keys))
+		for _, ke := range keys {
+			s, ok := staticStringOf(ke)
+			if !ok {
+				allStaticUnique = false
+				break
+			}
+			if !seen[s] {
+				seen[s] = true
+				bindings = append(bindings, fmt.Sprintf("%s = null;", formatAttrBindingKey(s)))
+			}
+		}
+		var repl string
+		var fix *Fix
+		if allStaticUnique && len(bindings) > 0 {
+			repl = a.maybeWrapExpr(fmt.Sprintf("builtins.intersectAttrs { %s } %s",
+				strings.Join(bindings, " "), formatAsArg(a.file, setArg)))
+			fix = &Fix{
+				Title: "Replace key-equality `filterAttrs` with `builtins.intersectAttrs`",
+				Safe:  true,
+				Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+			}
+		} else {
+			repl = fmt.Sprintf("builtins.intersectAttrs { ${%s} = null; } %s",
+				strings.TrimSpace(a.file.Slice(keys[0].GetSpan())), formatAsArg(a.file, setArg))
+		}
+		a.emit("PERF032", app.Span,
+			"`filterAttrs` selecting specific keys with `==`/`||` iterates all attributes in pure Nix instead of O(k log n) `builtins.intersectAttrs`.",
 			fmt.Sprintf("Replace with `%s`.", repl),
 			fix)
 	}
