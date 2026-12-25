@@ -1,6 +1,6 @@
 # Static Lint Rules {#rules}
 
-`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **179 pathological Nix performance rules** (`PERF001`–`PERF179`), 132 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
+`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import/data-read and `flake.lock` analysis against **232 pathological Nix performance rules** (`PERF001`–`PERF232`), 180 of which support semantics-preserving multi-pass converged deterministic auto-fixes via `nixperf lint -fix`.
 
 | Rule | Slug | Severity | Category | Auto-Fix | Summary |
 | --- | --- | --- | --- | --- | --- |

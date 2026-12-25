@@ -2454,8 +2454,8 @@ func TestParallelLintSpeedRealCorpus(t *testing.T) {
 
 func TestCatalogIntegrityAndCrossRuleDedup(t *testing.T) {
 	rules := Catalog()
-	if len(rules) < 218 {
-		t.Fatalf("expected at least 218 rules, got %d", len(rules))
+	if len(rules) < 232 {
+		t.Fatalf("expected at least 232 rules, got %d", len(rules))
 	}
 	seenID := make(map[string]bool, len(rules))
 	seenName := make(map[string]bool, len(rules))
