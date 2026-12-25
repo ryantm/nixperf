@@ -863,6 +863,36 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF076",
 			expr: `let lib = { unique = xs: xs; reverseList = xs: let l = builtins.length xs; in builtins.genList (i: builtins.elemAt xs (l - i - 1)) l; }; xs = [ 3 1 2 ]; in [ (builtins.elem 2 (lib.unique xs)) (builtins.elem 2 (builtins.sort builtins.lessThan xs)) (builtins.any (x: x > 2) (lib.reverseList xs)) (builtins.all (x: x > 0) (builtins.sort builtins.lessThan xs)) (builtins.toString 42) (builtins.concatLists [ ]) ]`,
 		},
+		{
+			name: "PERF159_lib_hasPrefix_static_in_loop",
+			rule: "PERF159",
+			expr: `let lib = { hasPrefix = p: s: builtins.substring 0 (builtins.stringLength p) s == p; }; xs = [ "foo-1" "bar-2" "foo-3" ]; in builtins.map (s: if lib.hasPrefix "foo-" s then 1 else 0) xs`,
+		},
+		{
+			name: "PERF160_lib_concatLines_small_literal",
+			rule: "PERF160",
+			expr: `let lib = { concatLines = list: builtins.concatStringsSep "\n" list + (if list == [] then "" else "\n"); }; in [ (lib.concatLines [ ]) (lib.concatLines [ "a" "b" ]) ]`,
+		},
+		{
+			name: "PERF161_chained_same_cond_optionalString_lit",
+			rule: "PERF161",
+			expr: `let lib = { optionalString = c: s: if c then s else ""; }; en = true; off = false; in [ ("head:" + lib.optionalString en "a" + lib.optionalString en "b") (lib.optionalString off "x" + lib.optionalString off "y") ]`,
+		},
+		{
+			name: "PERF162_lib_intersperse_and_reverse_literal",
+			rule: "PERF162",
+			expr: `let lib = { intersperse = sep: list: let len = builtins.length list; in if len < 2 then list else builtins.genList (i: if i / 2 * 2 == i then builtins.elemAt list (i / 2) else sep) (2 * len - 1); reverseList = xs: let l = builtins.length xs; in builtins.genList (i: builtins.elemAt xs (l - i - 1)) l; }; in [ (lib.intersperse "," [ "a" "b" "c" ]) (lib.reverseList [ 1 2 3 ]) ]`,
+		},
+		{
+			name: "PERF085_recursiveUpdate_empty_lhs",
+			rule: "PERF085",
+			expr: `let lib = { recursiveUpdate = a: b: a // b; }; x = { a = 1; }; in lib.recursiveUpdate { } x`,
+		},
+		{
+			name: "PERF076_filter_false_empty_setops_and_or",
+			rule: "PERF076",
+			expr: `let lib = { filterAttrs = p: s: {}; subtractLists = a: b: b; intersectLists = a: b: []; and = a: b: a && b; or = a: b: a || b; }; xs = [ 1 2 ]; s = { a = 1; }; in [ (builtins.filter (_: false) xs) (lib.filterAttrs (_: _: false) s) (lib.subtractLists [ ] xs) (lib.intersectLists [ ] xs) (lib.and true false) (lib.or false true) ]`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {
@@ -1631,6 +1661,19 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 	}
 	if diags := lintString(t, `lib.toInt "08"`); hasRule(diags, "PERF158") {
 		t.Errorf("unexpected PERF158 on leading-zero toInt: %+v", diags)
+	}
+
+	// PERF159: outside loop or eta-reducible `filter (s: lib.hasPrefix "a" s) xs` must NOT emit PERF159
+	if diags := lintString(t, `lib.hasPrefix "foo" s`); hasRule(diags, "PERF159") {
+		t.Errorf("unexpected PERF159 outside loop: %+v", diags)
+	}
+	if diags := lintString(t, `builtins.filter (s: lib.hasPrefix "foo" s) xs`); !hasRule(diags, "PERF094") || hasRule(diags, "PERF159") {
+		t.Errorf("expected PERF094 without overlapping PERF159 on eta-reducible hasPrefix, got %+v", diags)
+	}
+
+	// PERF161: dynamic string payload or different conditions must NOT trigger PERF161
+	if diags := lintString(t, `lib.optionalString c a + lib.optionalString c b`); hasRule(diags, "PERF161") {
+		t.Errorf("unexpected PERF161 on non-literal optionalString payloads: %+v", diags)
 	}
 }
 

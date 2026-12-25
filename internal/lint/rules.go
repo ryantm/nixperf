@@ -201,6 +201,7 @@ func (a *analyzer) visit(e nixparse.Expr) {
 	case *nixparse.BinaryExpr:
 		a.checkBinary(n)
 		a.checkChainedStringPlus(n)
+		a.checkChainedSameCondOptionalStringLit(n)
 		a.parents = append(a.parents, n)
 		a.visit(n.Left)
 		a.visit(n.Right)
@@ -508,10 +509,23 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkIdentityConcatMapStrings(app, shortFnName(fnName), args)
 	}
 
-	// PERF052 & PERF076: `lib.reverseList` checks
+	// PERF052, PERF076 & PERF162: `lib.reverseList` checks
 	if len(args) == 1 && isBuiltinOrLib(fnName, "reverseList") {
 		a.checkReverseListOfSort(app, args[0])
 		a.checkDoubleReverseList(app, args[0])
+		a.checkLibReverseLiteral(app, fnName, args[0])
+	}
+	// PERF162: `lib.intersperse sep [ ... ]`
+	if len(args) == 2 && (fnName == "lib.intersperse" || fnName == "lib.lists.intersperse" || fnName == "lists.intersperse" || fnName == "intersperse") {
+		a.checkLibIntersperseLiteral(app, fnName, args[0], args[1])
+	}
+	// PERF159: `lib.hasPrefix "static" s` inside traversal loop
+	if len(args) == 2 && (fnName == "lib.hasPrefix" || fnName == "lib.strings.hasPrefix" || fnName == "strings.hasPrefix" || fnName == "hasPrefix") {
+		a.checkLibHasPrefixStaticInLoop(app, fnName, args[0], args[1])
+	}
+	// PERF076 upgrade: `lib.and a b` / `lib.or a b`
+	if len(args) == 2 && (fnName == "lib.and" || fnName == "lib.trivial.and" || fnName == "lib.or" || fnName == "lib.trivial.or") {
+		a.checkLibAndOr(app, fnName, shortFnName(fnName), args[0], args[1])
 	}
 
 	// PERF076 & PERF132: `lib.take 0 xs` / `lib.drop 0 xs` / `lib.drop 1 xs` / `lib.sublist start 0 xs` / `lib.removePrefix "" s`
@@ -881,6 +895,7 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 	}
 	if len(args) == 1 && (fnName == "lib.concatLines" || fnName == "lib.strings.concatLines" || fnName == "strings.concatLines" || (fnName == "concatLines" && a.withDepth > 0)) {
 		a.checkConcatLinesOfMapString(app, args[0])
+		a.checkLibConcatLinesSmallLiteral(app, fnName, args[0])
 	}
 
 	// PERF036, PERF037, PERF063, PERF076, PERF086, PERF094, PERF102 & PERF134: `any`/`all` checks
@@ -948,9 +963,10 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkRepeatedReadFile(app, fnName, args[0])
 	}
 
-	// PERF039: `subtractLists`/`intersectLists` with `attrNames s`
+	// PERF039 & PERF076: `subtractLists`/`intersectLists` checks
 	if len(args) == 2 && (isBuiltinOrLib(fnName, "subtractLists") || isBuiltinOrLib(fnName, "intersectLists")) {
 		a.checkListSetOpAttrNames(app, shortFnName(fnName), args[0], args[1])
+		a.checkEmptyListSetOp(app, shortFnName(fnName), args[0], args[1])
 	}
 
 	// PERF040: `map f (range a b)` -> `builtins.genList`

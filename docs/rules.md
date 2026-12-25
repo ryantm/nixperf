@@ -1,6 +1,6 @@
 # Static Lint Rules {#rules}
 
-`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **158 pathological Nix performance rules** (`PERF001`–`PERF158`), 112 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
+`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **162 pathological Nix performance rules** (`PERF001`–`PERF162`), 116 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
 
 | Rule | Slug | Severity | Category | Auto-Fix | Summary |
 | --- | --- | --- | --- | --- | --- |
@@ -162,3 +162,7 @@
 | [PERF156](#perf156) | `concat-lists-two-elem-literal` | info | memory | yes | `builtins.concatLists [ a b ]` allocates a wrapper list and thunks instead of `a ++ b` |
 | [PERF157](#perf157) | `lib-min-max-in-loop` | info | evaluation | yes | `lib.min` / `lib.max` inside a traversal loop allocates curried closures per element |
 | [PERF158](#perf158) | `static-lib-range-and-to-int` | info | memory | yes | `lib.range` or `lib.toInt` on constant literals computes static values at evaluation time |
+| [PERF159](#perf159) | `lib-has-prefix-static-in-loop` | warning | evaluation | yes | `lib.hasPrefix "lit" s` inside a traversal loop allocates curried closures per element |
+| [PERF160](#perf160) | `lib-concat-lines-small-literal` | info | memory | yes | `lib.concatLines` on an empty or small static string list allocates at evaluation time |
+| [PERF161](#perf161) | `chained-same-cond-optional-string-lit` | warning | memory | yes | Adjacent `lib.optionalString` static literals with the same condition concatenate extra strings |
+| [PERF162](#perf162) | `lib-intersperse-and-reverse-literal` | info | memory | yes | `lib.intersperse` or `lib.reverseList` on a small literal list runs pure-Nix `genList` |

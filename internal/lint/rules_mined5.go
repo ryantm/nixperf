@@ -441,6 +441,17 @@ func (a *analyzer) checkTrivialFilterTrue(app *nixparse.AppExpr, predArg, listAr
 				Safe:  true,
 				Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
 			})
+		return
+	}
+	if isIdentNamed(lam.Body, "false") {
+		a.emit("PERF076", app.Span,
+			"`filter (_: false) xs` scans every element only to return `[ ]`.",
+			"Replace with `[ ]`.",
+			&Fix{
+				Title: "Replace constant-false `filter` with `[ ]`",
+				Safe:  true,
+				Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: "[ ]"}},
+			})
 	}
 }
 
@@ -458,6 +469,17 @@ func (a *analyzer) checkTrivialFilterAttrsTrue(app *nixparse.AppExpr, predArg, s
 				Title: "Remove no-op `filterAttrs (_: _: true)`",
 				Safe:  true,
 				Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+			})
+		return
+	}
+	if isIdentNamed(body, "false") {
+		a.emit("PERF076", app.Span,
+			"`filterAttrs (_: _: false) s` walks every attribute only to return `{ }`.",
+			"Replace with `{ }`.",
+			&Fix{
+				Title: "Replace constant-false `filterAttrs` with `{ }`",
+				Safe:  true,
+				Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: "{ }"}},
 			})
 	}
 }

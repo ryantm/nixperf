@@ -355,6 +355,18 @@ func isProvablyNonAttrSetExpr(e nixparse.Expr) bool {
 
 // PERF085: `lib.recursiveUpdate lhs { shallow_non_attrset_rhs }` -> `lhs // { ... }` (or `lhs` when RHS is `{}`).
 func (a *analyzer) checkRecursiveUpdateShallowRHS(app *nixparse.AppExpr, lhs, rhs nixparse.Expr) {
+	if isEmptyAttrSet(lhs) {
+		repl := a.maybeWrapExpr(strings.TrimSpace(a.file.Slice(rhs.GetSpan())))
+		a.emit("PERF085", app.Span,
+			"`lib.recursiveUpdate { } rhs` performs a pure-Nix recursive merge with an empty left attrset.",
+			fmt.Sprintf("Replace with `%s`.", repl),
+			&Fix{
+				Title: "Remove no-op `lib.recursiveUpdate { } ...`",
+				Safe:  true,
+				Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+			})
+		return
+	}
 	as, ok := nixparse.UnwrapParen(rhs).(*nixparse.AttrSetExpr)
 	if !ok || as.Rec || as.Legacy {
 		return
