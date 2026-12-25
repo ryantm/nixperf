@@ -857,6 +857,28 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 	if len(args) == 2 && (fnName == "lib.makeSearchPath" || fnName == "lib.strings.makeSearchPath" || fnName == "makeSearchPath") {
 		a.checkEmptyStringBuilderHelper(app, fnName, "makeSearchPath", args[1])
 	}
+	if len(args) == 3 && (fnName == "lib.makeSearchPathOutput" || fnName == "lib.strings.makeSearchPathOutput" || fnName == "makeSearchPathOutput") {
+		a.checkEmptyStringBuilderHelper(app, fnName, "makeSearchPathOutput", args[2])
+	}
+	// PERF219: empty recursive attrset helpers
+	if len(args) == 2 && (fnName == "lib.updateManyAttrsByPath" || fnName == "lib.attrsets.updateManyAttrsByPath" || fnName == "attrsets.updateManyAttrsByPath" || fnName == "updateManyAttrsByPath" ||
+		fnName == "lib.filterAttrsRecursive" || fnName == "lib.attrsets.filterAttrsRecursive" || fnName == "attrsets.filterAttrsRecursive" || fnName == "filterAttrsRecursive" ||
+		fnName == "lib.mapAttrsRecursive" || fnName == "lib.attrsets.mapAttrsRecursive" || fnName == "attrsets.mapAttrsRecursive" || fnName == "mapAttrsRecursive") {
+		a.checkEmptyRecursiveAttrsetOps(app, fnName, shortFnName(fnName), args)
+	}
+	if len(args) == 3 && (fnName == "lib.mapAttrsRecursiveCond" || fnName == "lib.attrsets.mapAttrsRecursiveCond" || fnName == "attrsets.mapAttrsRecursiveCond" || fnName == "mapAttrsRecursiveCond") {
+		a.checkEmptyRecursiveAttrsetOps(app, fnName, "mapAttrsRecursiveCond", args)
+	}
+	// PERF220: static `escapeShellArg`, `escapeNixIdentifier`, `escapeNixString`
+	if len(args) == 1 && (fnName == "lib.escapeShellArg" || fnName == "lib.strings.escapeShellArg" || fnName == "strings.escapeShellArg" || fnName == "escapeShellArg" ||
+		fnName == "lib.escapeNixIdentifier" || fnName == "lib.strings.escapeNixIdentifier" || fnName == "strings.escapeNixIdentifier" || fnName == "escapeNixIdentifier" ||
+		fnName == "lib.escapeNixString" || fnName == "lib.strings.escapeNixString" || fnName == "strings.escapeNixString" || fnName == "escapeNixString") {
+		a.checkStaticEscapeHelpers(app, fnName, shortFnName(fnName), args[0])
+	}
+	// PERF221: static `sanitizeDerivationName`
+	if len(args) == 1 && (fnName == "lib.sanitizeDerivationName" || fnName == "lib.strings.sanitizeDerivationName" || fnName == "strings.sanitizeDerivationName" || fnName == "sanitizeDerivationName") {
+		a.checkStaticSanitizeDerivationName(app, fnName, args[0])
+	}
 	// PERF057 upgrade: `lib.nameValuePair k v` inside any traversal loop
 	if len(args) == 2 && (fnName == "lib.nameValuePair" || fnName == "lib.attrsets.nameValuePair" || fnName == "attrsets.nameValuePair" || fnName == "nameValuePair") {
 		a.checkNameValuePairInLoop(app, fnName, args[0], args[1])

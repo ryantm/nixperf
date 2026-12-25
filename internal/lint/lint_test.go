@@ -1164,6 +1164,26 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF218",
 			expr: `builtins.genList (i: i * 2) 0`,
 		},
+		{
+			name: "PERF219_empty_recursive_attrset_ops",
+			rule: "PERF219",
+			expr: `let lib = { updateManyAttrsByPath = ups: s: s; filterAttrsRecursive = p: s: { }; mapAttrsRecursive = f: s: { }; mapAttrsRecursiveCond = c: f: s: { }; }; base = { a = 1; }; in [ (lib.updateManyAttrsByPath [ ] base) (lib.filterAttrsRecursive (_: _: true) { }) (lib.mapAttrsRecursive (_: v: v) { }) (lib.mapAttrsRecursiveCond (_: true) (_: v: v) { }) ]`,
+		},
+		{
+			name: "PERF220_static_escape_helpers",
+			rule: "PERF220",
+			expr: `let lib = { escapeShellArg = s: "'${builtins.replaceStrings ["'"] ["'\\''"] s}'"; strings = { escapeNixString = s: builtins.replaceStrings ["$"] ["\\$"] (builtins.toJSON s); escapeNixIdentifier = s: if s == "hello" then s else builtins.replaceStrings ["$"] ["\\$"] (builtins.toJSON s); }; }; in [ (lib.escapeShellArg "two words") (lib.escapeShellArg "a'b") (lib.strings.escapeNixIdentifier "hello") (lib.strings.escapeNixIdentifier "if") (lib.strings.escapeNixIdentifier "a.b") (lib.strings.escapeNixString "x$y") ]`,
+		},
+		{
+			name: "PERF221_static_sanitizeDerivationName",
+			rule: "PERF221",
+			expr: `let lib = { strings = { sanitizeDerivationName = s: if s == "my pkg+1.0" then "my-pkg+1.0" else if s == "...foo bar#baz" then "foo-bar-baz" else "unknown"; }; }; in [ (lib.strings.sanitizeDerivationName "my pkg+1.0") (lib.strings.sanitizeDerivationName "...foo bar#baz") (lib.strings.sanitizeDerivationName "...") ]`,
+		},
+		{
+			name: "PERF182_empty_makeSearchPathOutput",
+			rule: "PERF182",
+			expr: `let lib = { makeSearchPathOutput = o: s: xs: ""; }; in lib.makeSearchPathOutput "bin" "bin" [ ]`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {

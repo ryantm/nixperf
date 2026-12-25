@@ -222,3 +222,6 @@
 | [PERF216](#perf216) | `static-attr-values-literal` | info | memory | yes | `builtins.attrValues` on a plain static attrset literal allocates a throwaway attrset |
 | [PERF217](#perf217) | `static-has-attr-literal-set` | info | memory | yes | `?` or `builtins.hasAttr` on a plain static attrset literal allocates a throwaway attrset |
 | [PERF218](#perf218) | `empty-gen-list-zero` | info | memory | yes | `builtins.genList f 0` invokes a primop only to return `[ ]` |
+| [PERF219](#perf219) | `empty-recursive-attrset-ops` | info | memory | yes | Recursive attrset helpers on empty literals (`updateManyAttrsByPath [ ]`, `filterAttrsRecursive`/`mapAttrsRecursive` on `{ }`) |
+| [PERF220](#perf220) | `static-escape-shell-arg-and-nix-id` | info | memory | yes | `lib.escapeShellArg` / `escapeNixIdentifier` / `escapeNixString` on a constant string literal |
+| [PERF221](#perf221) | `static-sanitize-derivation-name` | info | memory | yes | `lib.strings.sanitizeDerivationName` on a constant string literal runs regex splitting at eval time |

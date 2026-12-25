@@ -393,6 +393,14 @@ func (a *analyzer) checkStrictAttrsOf(app *nixparse.AppExpr, fnName string, elem
 			"`types.attrsOf (types.submodule ...)` strictly evaluates every submodule entry whenever any single key is accessed.",
 			"Consider `lib.types.lazyAttrsOf (lib.types.submodule ...)` when entries do not rely on cross-module `mkIf` conditions.",
 			nil)
+		return
+	}
+	if innerFn, innerArgs, ok := matchCall(elemTypeArg, "submoduleWith"); ok && len(innerArgs) >= 1 &&
+		(innerFn == "types.submoduleWith" || innerFn == "lib.types.submoduleWith" || innerFn == "submoduleWith") {
+		a.emit("PERF070", app.Span,
+			"`types.attrsOf (types.submoduleWith ...)` strictly evaluates every submodule entry whenever any single key is accessed.",
+			"Consider `lib.types.lazyAttrsOf (lib.types.submoduleWith ...)` when entries do not rely on cross-module `mkIf` conditions.",
+			nil)
 	}
 }
 
