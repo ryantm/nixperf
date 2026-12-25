@@ -187,3 +187,6 @@
 | [PERF181](#perf181) | `map-attrs-to-list-filter-attrs-unused-value` | warning | memory | yes | `mapAttrsToList (k: _: ...) (filterAttrs (k: _: ...) s)` allocates two throwaway attrsets |
 | [PERF182](#perf182) | `static-trim-and-empty-string-builders` | info | memory | yes | Static `lib.trim` literal or empty `makeBinPath`/`makeLibraryPath`/`makeSearchPath`/`escapeShellArgs [ ]` |
 | [PERF183](#perf183) | `filter-attrs-key-only-of-map-attrs` | warning | memory | yes | `filterAttrs (k: _: pred) (mapAttrs f s)` maps discarded entries before filtering by key |
+| [PERF184](#perf184) | `filter-attrs-empty-check` | warning | memory | yes | `filterAttrs ... s == { }` allocates a filtered attrset just to test emptiness instead of `builtins.any` |
+| [PERF185](#perf185) | `attr-path-dynamic-literal-list` | warning | evaluation | yes | `attrByPath`/`hasAttrByPath`/`getAttrFromPath`/`setAttrByPath` with a dynamic literal path list |
+| [PERF186](#perf186) | `filter-attr-names-over-intersect` | warning | complexity | yes | `filter (k: hasAttr k o) (attrNames s)` filters keys in Nix closures instead of C++ `intersectAttrs` |

@@ -998,6 +998,21 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF183",
 			expr: `let lib = { filterAttrs = p: s: builtins.removeAttrs s (builtins.filter (k: !p k s.${k}) (builtins.attrNames s)); }; s = { a = 1; b = 2; c = 3; }; in lib.filterAttrs (k: _: k != "b") (builtins.mapAttrs (k: v: v * 10) s)`,
 		},
+		{
+			name: "PERF184_filterAttrs_empty_check",
+			rule: "PERF184",
+			expr: `let lib = { filterAttrs = p: s: builtins.removeAttrs s (builtins.filter (k: !p k s.${k}) (builtins.attrNames s)); }; s = { a = 1; b = 2; }; in [ (lib.filterAttrs (k: _: k == "a") s == { }) (lib.filterAttrs (k: _: k == "z") s != { }) (lib.filterAttrs (_: v: v > 1) s == { }) ({ } != lib.filterAttrs (_: v: v > 1) s) ]`,
+		},
+		{
+			name: "PERF185_attr_path_dynamic_literal_list",
+			rule: "PERF185",
+			expr: `let lib = { attrByPath = p: d: s: if p == [] then s else let k = builtins.head p; in if builtins.isAttrs s && builtins.hasAttr k s then lib.attrByPath (builtins.tail p) d s.${k} else d; hasAttrByPath = p: s: if p == [] then true else let k = builtins.head p; in builtins.isAttrs s && builtins.hasAttr k s && lib.hasAttrByPath (builtins.tail p) s.${k}; getAttrFromPath = p: s: if p == [] then s else lib.getAttrFromPath (builtins.tail p) s.${builtins.head p}; setAttrByPath = p: v: if p == [] then v else { ${builtins.head p} = lib.setAttrByPath (builtins.tail p) v; }; }; k = "a"; m = "missing"; s = { a = { b = 42; }; }; in [ (lib.attrByPath [ k "b" ] 0 s) (lib.attrByPath [ m ] 9 s) (lib.hasAttrByPath [ k "b" ] s) (lib.getAttrFromPath [ k "b" ] s) (lib.setAttrByPath [ k "b" ] 7) ]`,
+		},
+		{
+			name: "PERF186_filter_attr_names_over_intersect",
+			rule: "PERF186",
+			expr: `let s = { a = 1; b = 2; c = 3; }; o = { b = 10; c = 20; d = 30; }; in [ (builtins.filter (k: builtins.hasAttr k o) (builtins.attrNames s)) (builtins.filter (k: o ? ${k}) (builtins.attrNames s)) (builtins.filter (k: builtins.elem k (builtins.attrNames o)) (builtins.attrNames s)) ]`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {
@@ -1886,6 +1901,24 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 	// PERF183: value-dependent filterAttrs must NOT trigger PERF183
 	if diags := lintString(t, `lib.filterAttrs (k: v: v > 0) (builtins.mapAttrs (k: v: v * 2) s)`); hasRule(diags, "PERF183") {
 		t.Errorf("unexpected PERF183 when value is used: %+v", diags)
+	}
+
+	// PERF184: predicate using both k and v must NOT trigger PERF184
+	if diags := lintString(t, `lib.filterAttrs (k: v: k == v) s == { }`); hasRule(diags, "PERF184") {
+		t.Errorf("unexpected PERF184 when both k and v are used: %+v", diags)
+	}
+
+	// PERF185: all-static path belongs to PERF045, NOT PERF185; null segment must NOT trigger PERF185
+	if diags := lintString(t, `lib.attrByPath [ "a" "b" ] 0 s`); hasRule(diags, "PERF185") {
+		t.Errorf("unexpected PERF185 on all-static path: %+v", diags)
+	}
+	if diags := lintString(t, `lib.setAttrByPath [ null ] 1`); hasRule(diags, "PERF185") {
+		t.Errorf("unexpected PERF185 on null segment: %+v", diags)
+	}
+
+	// PERF186: other expr capturing k must NOT trigger PERF186
+	if diags := lintString(t, `builtins.filter (k: builtins.hasAttr k (f k)) (builtins.attrNames s)`); hasRule(diags, "PERF186") {
+		t.Errorf("unexpected PERF186 when other captures k: %+v", diags)
 	}
 }
 

@@ -200,6 +200,7 @@ func (a *analyzer) visit(e nixparse.Expr) {
 
 	case *nixparse.BinaryExpr:
 		a.checkBinary(n)
+		a.checkFilterAttrsEmptyCheck(n)
 		a.checkChainedStringPlus(n)
 		a.checkChainedSameCondOptionalStringLit(n)
 		a.checkComplementaryOptionalPair(n)
@@ -494,8 +495,9 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkFoldlAttrsUnusedValue(app, args[0], args[1], args[2])
 	}
 
-	// PERF045: static string-literal path passed to attrByPath/hasAttrByPath/getAttrFromPath/setAttrByPath
+	// PERF045 & PERF185: static/dynamic literal path passed to attrByPath/hasAttrByPath/getAttrFromPath/setAttrByPath
 	a.checkStaticAttrPathHelper(app, fnName, args)
+	a.checkDynamicAttrPathHelper(app, fnName, args)
 
 	// PERF047 & PERF097: `lib.concatMapAttrsStringSep` unused key / unused value
 	if len(args) == 3 && (fnName == "concatMapAttrsStringSep" || fnName == "lib.concatMapAttrsStringSep" || fnName == "lib.strings.concatMapAttrsStringSep") {
@@ -1040,16 +1042,18 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkConcatStringsLiteralList(app, nil, args[0])
 	}
 
-	// PERF043, PERF060, PERF075, PERF076, PERF086, PERF094 & PERF136: `filter` checks
+	// PERF043, PERF060, PERF075, PERF076, PERF086, PERF094, PERF136 & PERF186: `filter` checks
 	if len(args) == 2 && isBuiltinOrLib(fnName, "filter") {
 		a.checkTrivialFilterTrue(app, args[0], args[1])
-		if !a.checkNestedFilter(app, args[0], args[1]) {
-			a.checkFilterOfFilter(app, args[0], args[1])
+		if !a.checkFilterAttrNamesOverIntersect(app, args[0], args[1]) {
+			if !a.checkNestedFilter(app, args[0], args[1]) {
+				a.checkFilterOfFilter(app, args[0], args[1])
+			}
+			a.checkFilterOfUnique(app, args[0], args[1])
+			a.checkFilterNonNullOfMapIf(app, args[0], args[1])
+			a.checkLoopDirectLargeStaticElem(app, fnName, args[0], args[1])
+			a.checkEtaReducibleLoopCallback(app, fnName, args[0], args[1])
 		}
-		a.checkFilterOfUnique(app, args[0], args[1])
-		a.checkFilterNonNullOfMapIf(app, args[0], args[1])
-		a.checkLoopDirectLargeStaticElem(app, fnName, args[0], args[1])
-		a.checkEtaReducibleLoopCallback(app, fnName, args[0], args[1])
 	}
 
 	// PERF044: `listFilesRecursive ./.`
