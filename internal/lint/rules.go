@@ -879,6 +879,10 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 	if len(args) == 1 && (fnName == "lib.sanitizeDerivationName" || fnName == "lib.strings.sanitizeDerivationName" || fnName == "strings.sanitizeDerivationName" || fnName == "sanitizeDerivationName") {
 		a.checkStaticSanitizeDerivationName(app, fnName, args[0])
 	}
+	// PERF224: static `normalizePath`
+	if len(args) == 1 && (fnName == "lib.normalizePath" || fnName == "lib.strings.normalizePath" || fnName == "strings.normalizePath" || fnName == "normalizePath") {
+		a.checkStaticNormalizePath(app, fnName, args[0])
+	}
 	// PERF057 upgrade: `lib.nameValuePair k v` inside any traversal loop
 	if len(args) == 2 && (fnName == "lib.nameValuePair" || fnName == "lib.attrsets.nameValuePair" || fnName == "attrsets.nameValuePair" || fnName == "nameValuePair") {
 		a.checkNameValuePairInLoop(app, fnName, args[0], args[1])
@@ -937,12 +941,13 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkStaticAttrNamesLiteral(app, args[0])
 	}
 
-	// PERF031, PERF032, PERF067, PERF076, PERF166 & PERF183: `filterAttrs` checks
+	// PERF031, PERF032, PERF067, PERF076, PERF166, PERF183 & PERF222: `filterAttrs` checks
 	if len(args) == 2 && (fnName == "filterAttrs" || fnName == "lib.filterAttrs" || fnName == "lib.attrsets.filterAttrs") {
 		a.checkTrivialFilterAttrsTrue(app, args[0], args[1])
 		if !a.checkFilterAttrsOfFilterAttrs(app, fnName, args[0], args[1]) &&
 			!a.checkFilterAttrsHasAttrOther(app, args[0], args[1]) &&
-			!a.checkFilterAttrsKeyOnlyOfMapAttrs(app, fnName, args[0], args[1]) {
+			!a.checkFilterAttrsKeyOnlyOfMapAttrs(app, fnName, args[0], args[1]) &&
+			!a.checkFilterAttrsSingleKeyEq(app, args[0], args[1]) {
 			a.checkFilterAttrsBuiltins(app, args[0], args[1])
 		}
 	}
@@ -1140,9 +1145,10 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkLibConcatLinesSmallLiteral(app, fnName, args[0])
 	}
 
-	// PERF036, PERF037, PERF063, PERF076, PERF086, PERF094, PERF102, PERF134 & PERF190: `any`/`all` checks
+	// PERF036, PERF037, PERF063, PERF076, PERF086, PERF094, PERF102, PERF134, PERF190 & PERF223: `any`/`all` checks
 	if len(args) == 2 && (isBuiltinOrLib(fnName, "any") || isBuiltinOrLib(fnName, "all")) {
-		if !a.checkConstantPredicateListQuantifier(app, fnName, shortFnName(fnName), args[0], args[1]) {
+		if !a.checkConstantPredicateListQuantifier(app, fnName, shortFnName(fnName), args[0], args[1]) &&
+			!a.checkAnyAllOfFilter(app, shortFnName(fnName), args[0], args[1]) {
 			a.checkAnyAllPatterns(app, shortFnName(fnName), args[0], args[1])
 			if !a.hasOverlappingFix(app.Span) {
 				a.checkAnyEqOrAllNeqOverElem(app, shortFnName(fnName), args[0], args[1])
@@ -1422,6 +1428,10 @@ func extractTwoArgLambda(e nixparse.Expr) (p1, p2 string, body nixparse.Expr, ok
 }
 
 func (a *analyzer) checkFold(app *nixparse.AppExpr, fnName string, stepFn, initExpr, listExpr nixparse.Expr) {
+	// PERF224: pure-Nix `foldr`/`foldl`/`fold` on empty list `[ ]` -> `init`
+	if a.checkEmptyPureNixFold(app, fnName, initExpr, listExpr) {
+		return
+	}
 	// PERF026: pure-Nix lazy `foldl` or legacy `lib.fold` (not `foldl'`)
 	if shortFnName(fnName) == "foldl" || shortFnName(fnName) == "fold" {
 		a.emit("PERF026", app.Span,

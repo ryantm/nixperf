@@ -1184,6 +1184,21 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF182",
 			expr: `let lib = { makeSearchPathOutput = o: s: xs: ""; }; in lib.makeSearchPathOutput "bin" "bin" [ ]`,
 		},
+		{
+			name: "PERF222_filterAttrs_single_key_eq",
+			rule: "PERF222",
+			expr: `let lib = { filterAttrs = pred: set: builtins.listToAttrs (builtins.concatMap (n: if pred n set.${n} then [ { name = n; value = set.${n}; } ] else [ ]) (builtins.attrNames set)); }; s = { a = 1; "x.y" = 2; b = 3; }; in [ (lib.filterAttrs (k: _: k == "a") s) (lib.filterAttrs (k: _: "missing" == k) s) (lib.filterAttrs (k: _: k == "x.y") s) ]`,
+		},
+		{
+			name: "PERF223_any_all_of_filter",
+			rule: "PERF223",
+			expr: `let xs = [ 1 2 3 10 20 ]; isEven = x: x == 10 || x == 20; in [ (builtins.any (x: x > 15) (builtins.filter (x: x > 5) xs)) (builtins.all (x: x > 5) (builtins.filter (x: x > 2) xs)) (builtins.all isEven (builtins.filter (x: x >= 10) xs)) ]`,
+		},
+		{
+			name: "PERF224_static_normalizePath_and_empty_foldr",
+			rule: "PERF224",
+			expr: `let lib = { strings = { normalizePath = s: if s == "/a//b///c/" then "/a/b/c/" else s; }; foldr = f: init: xs: init; foldl = f: init: xs: init; }; in [ (lib.strings.normalizePath "/a//b///c/") (lib.foldr (a: b: a + b) 42 [ ]) (lib.foldl (a: b: a + b) "ok" [ ]) ]`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {

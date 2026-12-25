@@ -225,3 +225,6 @@
 | [PERF219](#perf219) | `empty-recursive-attrset-ops` | info | memory | yes | Recursive attrset helpers on empty literals (`updateManyAttrsByPath [ ]`, `filterAttrsRecursive`/`mapAttrsRecursive` on `{ }`) |
 | [PERF220](#perf220) | `static-escape-shell-arg-and-nix-id` | info | memory | yes | `lib.escapeShellArg` / `escapeNixIdentifier` / `escapeNixString` on a constant string literal |
 | [PERF221](#perf221) | `static-sanitize-derivation-name` | info | memory | yes | `lib.strings.sanitizeDerivationName` on a constant string literal runs regex splitting at eval time |
+| [PERF222](#perf222) | `filter-attrs-single-key-eq` | warning | algorithmic | yes | `lib.filterAttrs (k: _: k == "key") s` scans all keys in O(n) instead of O(log n) lookup |
+| [PERF223](#perf223) | `any-all-of-filter` | warning | evaluation | yes | `any`/`all` over `filter` allocates an intermediate list instead of fusing into short-circuiting `builtins.any`/`builtins.all` |
+| [PERF224](#perf224) | `static-normalize-path-and-empty-foldr` | info | memory | yes | `lib.strings.normalizePath` on a constant string or pure-Nix `foldr`/`foldl` on `[ ]` |
