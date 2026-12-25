@@ -486,6 +486,65 @@ func DetectAnomalies(r *ProfileResult) []Anomaly {
 		}
 	}
 
+	// RT023: Heavy string serialization / joining churn (`toJSON`, `concatStringsSep`, `toString`)
+	if s != nil {
+		jsonOps := s.PrimOps["toJSON"]
+		catOps := s.PrimOps["concatStringsSep"]
+		tsOps := s.PrimOps["toString"]
+		if jsonOps >= 1_000 || catOps >= 10_000 || tsOps >= 20_000 {
+			sev := "medium"
+			if jsonOps >= 5_000 || catOps >= 50_000 || tsOps >= 100_000 {
+				sev = "high"
+			}
+			out = append(out, Anomaly{
+				Code:       "RT023",
+				Severity:   sev,
+				Title:      "High string-serialization / joining primop volume (`toJSON`/`concatStringsSep`/`toString`)",
+				Evidence:   fmt.Sprintf("toJSON=%d, concatStringsSep=%d, toString=%d", jsonOps, catOps, tsOps),
+				Suggestion: "Avoid repeated `toJSON`/`toString` inside loops, replace small literal `concatStringsSep` calls with string interpolation (`PERF099`), and batch string assembly at outer boundaries.",
+			})
+		}
+	}
+
+	// RT024: Heavy store-path copying / hashing volume (`path`, `filterSource`, `hashFile`, `hashString`)
+	if s != nil {
+		copyOps := s.PrimOps["path"] + s.PrimOps["filterSource"] + s.PrimOps["hashFile"]
+		hashStrOps := s.PrimOps["hashString"]
+		if copyOps >= 50 || hashStrOps >= 5_000 {
+			sev := "medium"
+			if copyOps >= 200 || hashStrOps >= 25_000 {
+				sev = "high"
+			}
+			out = append(out, Anomaly{
+				Code:       "RT024",
+				Severity:   sev,
+				Title:      "High store-copying or cryptographic hashing volume during evaluation",
+				Evidence:   fmt.Sprintf("path=%d, filterSource=%d, hashFile=%d, hashString=%d", s.PrimOps["path"], s.PrimOps["filterSource"], s.PrimOps["hashFile"], hashStrOps),
+				Suggestion: "Consolidate source filtering into a single `lib.fileset.toSource` root, hoist `builtins.path`/`filterSource` out of loops, and avoid re-hashing unchanged inputs.",
+			})
+		}
+	}
+
+	// RT025: Uncached `builtins.scopedImport` or impure `builtins.getFlake` / `builtins.exec`
+	if s != nil {
+		scopedOps := s.PrimOps["scopedImport"]
+		flakeOps := s.PrimOps["getFlake"]
+		execOps := s.PrimOps["exec"]
+		if scopedOps >= 5 || flakeOps >= 1 || execOps >= 1 {
+			sev := "medium"
+			if scopedOps >= 50 || flakeOps >= 3 || execOps >= 1 {
+				sev = "high"
+			}
+			out = append(out, Anomaly{
+				Code:       "RT025",
+				Severity:   sev,
+				Title:      "Uncached `scopedImport` or impure `getFlake`/`exec` primop executed at eval time",
+				Evidence:   fmt.Sprintf("scopedImport=%d, getFlake=%d, exec=%d", scopedOps, flakeOps, execOps),
+				Suggestion: "Replace `builtins.scopedImport` with standard cached `import` (`PERF108`), move `builtins.getFlake` into pinned `flake.nix` inputs (`PERF210`), and eliminate `builtins.exec` subprocesses during eval.",
+			})
+		}
+	}
+
 	for i := range out {
 		if out[i].DocsURL == "" && out[i].Code != "" {
 			out[i].DocsURL = AnomalyDocURL(out[i].Code)

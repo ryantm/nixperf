@@ -110,4 +110,28 @@ in e`
 			t.Errorf("expected %s in profile-guided findings, got %+v", want, pg2)
 		}
 	}
+
+	// Test PG011-PG012 detectors
+	expr3 := `let
+  a = lib.fileset.toSource { root = ./.; fileset = ./src; };
+  b = lib.generators.toINI { } cfg;
+in [ a b ]`
+	prof3 := &profile.ProfileResult{
+		Flamegraph: &profile.FlamegraphSummary{
+			UserHotspots: []profile.HotspotEntry{
+				{File: "<expr>", Line: 2, Scope: "expr", InclPct: 18.0, Display: "<expr>:2"},
+				{File: "<expr>", Line: 3, Scope: "expr", InclPct: 14.0, Display: "<expr>:3"},
+			},
+		},
+	}
+	pg3 := analyzeProfileGuidedHotspots(prof3, expr3, nil)
+	got3 := make(map[string]bool)
+	for _, f := range pg3 {
+		got3[f.Code] = true
+	}
+	for _, want := range []string{"PG011", "PG012"} {
+		if !got3[want] {
+			t.Errorf("expected %s in profile-guided findings, got %+v", want, pg3)
+		}
+	}
 }

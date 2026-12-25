@@ -12,9 +12,9 @@ nixperf optimize -save-baseline /tmp/nixperf-before.json <target>
 
 The Markdown output fits in ~1–3K tokens and gives the LLM:
 
-1. **Priority 1: Confirmed-Hot Pathological Patterns** — static lint rules ([`PERF001`–`PERF214`](#rules)) directly matched to lines active in the runtime flamegraph, plus **Priority 1b: Profile-Guided Dynamic Hotspots (`PG001`–`PG010`)** for scale-dependent patterns (`lib.unique`, dynamic `elem`, `mkMerge`/`evalModules`, `deepSeq`/`callPackage`, `recursiveUpdate`, regex/string parsing, legacy source filters, JSON/TOML I/O, O(n^2) `lib` helpers, and hot `//`/`++`/`==`/`with` operators) confirmed hot at ≥2% runtime share.
+1. **Priority 1: Confirmed-Hot Pathological Patterns** — static lint rules ([`PERF001`–`PERF214`](#rules)) directly matched to lines active in the runtime flamegraph, plus **Priority 1b: Profile-Guided Dynamic Hotspots (`PG001`–`PG012`)** for scale-dependent patterns (`lib.unique`, dynamic `elem`, `mkMerge`/`evalModules`, `deepSeq`/`callPackage`, `recursiveUpdate`, regex/string parsing, legacy source filters, JSON/TOML I/O, O(n^2) `lib` helpers, hot `//`/`++`/`==`/`with` operators, fileset/store-path traversals, and pure-Nix config generators) confirmed hot at ≥2% runtime share.
 2. **Headline Metrics** — wall time, user/sys CPU, GC time & fraction, peak RSS, GC total allocated bytes (churn vs live retention), thunks, function/primop calls, `//` value copies, and `++` list concats.
-3. **Runtime Anomalies ([`RT001`–`RT022`](#anomalies))** — automatic diagnoses of quadratic `//`, heavy `++`, GC thrashing, repeated `pkgs.extend`/`import nixpkgs`, IFD, excessive I/O primops, deep recursion, parallel fiber contention, heavy derivation/sort churn, and dominant hotspots.
+3. **Runtime Anomalies ([`RT001`–`RT025`](#anomalies))** — automatic diagnoses of quadratic `//`, heavy `++`, GC thrashing, repeated `pkgs.extend`/`import nixpkgs`, IFD, excessive I/O primops, deep recursion, parallel fiber contention, heavy derivation/sort/serialization/store-copy churn, uncached `scopedImport`/`getFlake`, and dominant hotspots.
 4. **User-Code Boundary Attribution** — time spent deep inside `<nixpkgs>/lib/...` attributed back to the deepest caller in your repo, with inline source lines.
 5. **Recursion-Collapsed Hot Call Paths** — compact stacks with `[xN]` cycle collapsing.
 

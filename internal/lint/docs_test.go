@@ -71,7 +71,7 @@ func TestDocsCoverAllRulesAndAnomalies(t *testing.T) {
 		}
 	}
 
-	for i := 1; i <= 22; i++ {
+	for i := 1; i <= 25; i++ {
 		code := fmt.Sprintf("rt%03d", i)
 		if !strings.Contains(toc, "(#"+code+")") {
 			t.Errorf("docs/toc.md missing entry for %s (#%s)", strings.ToUpper(code), code)

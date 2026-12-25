@@ -209,3 +209,30 @@ func TestDetectAnomaliesRT021AndRT022(t *testing.T) {
 		t.Errorf("expected medium RT022 on sort=3000/compareVersions=6000, got %+v", anomalies)
 	}
 }
+
+func TestDetectAnomaliesRT023ToRT025(t *testing.T) {
+	res := &ProfileResult{
+		NixStats: &NixStats{
+			PrimOps: map[string]int64{
+				"toJSON":       1500,
+				"path":         60,
+				"filterSource": 10,
+				"scopedImport": 8,
+				"getFlake":     1,
+			},
+		},
+	}
+	anomalies := DetectAnomalies(res)
+	got := make(map[string]Anomaly)
+	for _, a := range anomalies {
+		got[a.Code] = a
+		if a.DocsURL != AnomalyDocURL(a.Code) {
+			t.Errorf("anomaly %s missing expected DocsURL, got %q", a.Code, a.DocsURL)
+		}
+	}
+	for _, code := range []string{"RT023", "RT024", "RT025"} {
+		if _, ok := got[code]; !ok {
+			t.Errorf("expected %s to trigger, got %+v", code, anomalies)
+		}
+	}
+}

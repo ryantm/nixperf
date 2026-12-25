@@ -202,6 +202,16 @@ func analyzeProfileGuidedHotspots(profRes *profile.ProfileResult, inlineExpr str
 					title = "Hot O(n^2) or high-allocation `lib` collection helper"
 					msg = fmt.Sprintf("Confirmed hot `lib.%s` at %.1f%% runtime share runs pure-Nix recursion, lazy folding, or multi-pass collection rebuilding.", short, site.pct)
 					sugg = "Replace with native C++ builtins where possible (`builtins.sort builtins.lessThan`, `builtins.groupBy`, `builtins.zipAttrsWith`, `builtins.foldl'`, `builtins.listToAttrs`)."
+				case "toSource", "fileFilter", "gitTracked", "gitTrackedWith", "unions", "listFilesRecursive", "path":
+					code = "PG011"
+					title = "Hot fileset or store-path traversal site"
+					msg = fmt.Sprintf("Confirmed hot `%s` at %.1f%% runtime share walks directory trees or constructs filesets repeatedly.", fnPath, site.pct)
+					sugg = "Narrow the `root` directory, hoist `lib.fileset.toSource` / `builtins.path` out of per-package lambdas, and avoid `listFilesRecursive` on broad trees."
+				case "toINI", "toINIWithGlobalSection", "toYAML", "toLua", "toKeyValue", "toPretty", "toDhall", "toGitINI", "toPlist", "toDconfINI", "toShellVars":
+					code = "PG012"
+					title = "Hot pure-Nix config generator serialization"
+					msg = fmt.Sprintf("Confirmed hot `%s` at %.1f%% runtime share serializes structured data in pure Nix.", fnPath, site.pct)
+					sugg = "Use `builtins.toJSON` where JSON/YAML is accepted, hoist constant rendered configs, or offload large serialization to a build-time `pkgs.formats.*` generator."
 				default:
 					return true
 				}

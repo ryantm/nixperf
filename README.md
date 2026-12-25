@@ -4,17 +4,17 @@
 
 - **Documentation & Rule Reference**: https://ryantm.github.io/nixperf/ (built with [mmdoc](https://github.com/ryantm/mmdoc) — also available as agent-friendly [`llms.txt`](https://ryantm.github.io/nixperf/llms.txt) and [`llms-full.txt`](https://ryantm.github.io/nixperf/llms-full.txt))
 - **Rule Explanations**: https://ryantm.github.io/nixperf/rules/ (`PERF001`–`PERF214`)
-- **Runtime Anomalies**: https://ryantm.github.io/nixperf/anomalies/ (`RT001`–`RT022`)
+- **Runtime Anomalies**: https://ryantm.github.io/nixperf/anomalies/ (`RT001`–`RT025`)
 
 ## Key Capabilities
 
 1. **LLM-Digestible Evaluation Traces (`nixperf profile`)**
    - Combines OS-level `getrusage` (**wall time, user/sys CPU, peak RSS**), Nix evaluator stats (`NIX_SHOW_STATS`, `NIX_COUNT_CALLS`: **GC time/fraction, GC total allocated bytes, values/sets/lists/envs/symbols breakdown, thunks, `//` copy counts, `++` concats, primop & function counts**), **folded flamegraph call stacks**, optional **nanosecond `--trace-function-calls`**, and **Import From Derivation (IFD)** detection.
-   - Normalizes `/nix/store/<hash>-<name>/...` store paths, collapses recursive stack cycles (`[x200]`), attributes nixpkgs/library time back to **user-code boundary callers**, embeds inline source snippets, and automatically flags runtime anomalies (`RT001`–`RT022`).
+   - Normalizes `/nix/store/<hash>-<name>/...` store paths, collapses recursive stack cycles (`[x200]`), attributes nixpkgs/library time back to **user-code boundary callers**, embeds inline source snippets, and automatically flags runtime anomalies (`RT001`–`RT025`).
    - Supports multi-run median benchmarking (`-runs N -warmup W`) and automatic exact-call resampling (`freq=0`) for fast sub-350ms evaluations without biasing wall/RSS numbers.
 
 2. **Combined Static + Dynamic Optimization Dossier (`nixperf optimize`)**
-   - Profiles your Nix evaluation, automatically discovers user-code `.nix` files in the hot call paths, lints them, **cross-references static pathological patterns directly with measured runtime hotspots**, and emits **profile-guided dynamic hotspot diagnostics (`PG001`–`PG010`)** for scale-dependent patterns confirmed hot at ≥2% runtime share.
+   - Profiles your Nix evaluation, automatically discovers user-code `.nix` files in the hot call paths, lints them, **cross-references static pathological patterns directly with measured runtime hotspots**, and emits **profile-guided dynamic hotspot diagnostics (`PG001`–`PG012`)** for scale-dependent patterns confirmed hot at ≥2% runtime share.
 
 3. **Before/After Verification & CI Regression Gating (`nixperf compare`)**
    - Diffs two profile JSON snapshots across wall time, CPU, GC, peak RSS, GC allocations, thunks, `//` copies, `++` concats, resolved/new anomalies, and flamegraph hotspot shifts.
