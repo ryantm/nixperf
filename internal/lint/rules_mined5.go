@@ -139,6 +139,9 @@ func (a *analyzer) checkFindFirstNullCheck(b *nixparse.BinaryExpr) bool {
 
 // PERF074: `builtins.elem x [ a ]` -> `x == a`, `builtins.elem x [ ]` -> `false`.
 func (a *analyzer) checkElemSingletonOrEmpty(app *nixparse.AppExpr, needle, haystack nixparse.Expr) bool {
+	if a.hasOverlappingFix(app.Span) {
+		return false
+	}
 	lst, ok := nixparse.UnwrapParen(haystack).(*nixparse.ListExpr)
 	if !ok || len(lst.Elems) > 1 {
 		return false

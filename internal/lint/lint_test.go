@@ -1,6 +1,7 @@
 package lint
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2389,4 +2390,58 @@ func TestParallelLintSpeedRealCorpus(t *testing.T) {
 	if res.ParseErrors > 0 {
 		t.Errorf("expected 0 parse errors on nixarchy-eval-perf, got %d", res.ParseErrors)
 	}
+}
+
+func TestCatalogIntegrityAndCrossRuleDedup(t *testing.T) {
+	rules := Catalog()
+	if len(rules) < 218 {
+		t.Fatalf("expected at least 218 rules, got %d", len(rules))
+	}
+	seenID := make(map[string]bool, len(rules))
+	seenName := make(map[string]bool, len(rules))
+	for i, r := range rules {
+		wantID := fmt.Sprintf("PERF%03d", i+1)
+		if r.ID != wantID {
+			t.Errorf("rule index %d: expected sequential ID %s, got %s", i, wantID, r.ID)
+		}
+		if seenID[r.ID] {
+			t.Errorf("duplicate rule ID %s", r.ID)
+		}
+		seenID[r.ID] = true
+		if seenName[r.Name] {
+			t.Errorf("duplicate rule slug %q (%s)", r.Name, r.ID)
+		}
+		seenName[r.Name] = true
+		if r.ID == "PERF078" && r.AutoFixable {
+			t.Errorf("PERF078 (nixpkgs.follows) MUST remain advisory-only (AutoFixable=false)")
+		}
+	}
+
+	// Cross-rule overlap deduplication regression checks from full-nixpkgs 218-rule audit:
+	// 1. PERF036 / PERF134 must not emit overlapping fixes on `all (x: x != "q") (attrValues s)`
+	if diags := lintString(t, `builtins.all (x: x != "quit") (builtins.attrValues s)`); hasRule(diags, "PERF036") && hasRule(diags, "PERF134") {
+		t.Errorf("overlapping PERF036 and PERF134 on same span: %+v", diags)
+	}
+	// 2. PERF037 / PERF135 must not emit overlapping fixes on `elem v (map (x: x.k) xs)`
+	if diags := lintString(t, `builtins.elem v (builtins.map (x: x.k) xs)`); hasRule(diags, "PERF037") && hasRule(diags, "PERF135") {
+		t.Errorf("overlapping PERF037 and PERF135 on same span: %+v", diags)
+	}
+	// 3. PERF032 / PERF074 must not emit overlapping fixes on `filterAttrs (k: _: !(elem k [ "a" ])) s`
+	if diags := lintString(t, `lib.filterAttrs (k: _: !(builtins.elem k [ "a" ])) s`); hasRule(diags, "PERF032") && hasRule(diags, "PERF074") {
+		t.Errorf("overlapping PERF032 and PERF074 on same span: %+v", diags)
+	}
+	// 4. Nested PERF068 inside loop must not emit overlapping fixes
+	if diags := lintString(t, `builtins.map (x: lib.optionalString x.a (lib.optionalString x.b "hi")) xs`); countRule(diags, "PERF068") > 1 {
+		t.Errorf("nested overlapping PERF068 edits emitted: %+v", diags)
+	}
+}
+
+func countRule(diags []Diagnostic, id string) int {
+	n := 0
+	for _, d := range diags {
+		if d.RuleID == id {
+			n++
+		}
+	}
+	return n
 }

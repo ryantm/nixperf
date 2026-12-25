@@ -39,8 +39,8 @@
 | [PERF033](#perf033) | `attr-values-or-names-of-filter-attrs` | warning | memory | yes | `attrValues`/`attrNames` over `filterAttrs` allocates a throwaway intermediate attrset |
 | [PERF034](#perf034) | `map-attrs-prime-same-key` | warning | evaluation | yes | `lib.mapAttrs'` keeping the same attribute name instead of native `builtins.mapAttrs` |
 | [PERF035](#perf035) | `gen-attrs-of-attr-names` | warning | evaluation | yes | `lib.genAttrs (attrNames s) ...` rebuilds attrset via `listToAttrs` instead of `builtins.mapAttrs` |
-| [PERF036](#perf036) | `any-eq-or-all-neq-over-elem` | warning | evaluation | yes | `any (x: x == target)` / `all (x: x != target)` invokes Nix lambdas instead of native `builtins.elem` |
-| [PERF037](#perf037) | `elem-any-all-of-map` | warning | evaluation | yes | `elem`/`any`/`all` over `map` allocates an intermediate list instead of fusing into `builtins.any`/`builtins.all` |
+| [PERF036](#perf036) | `any-eq-or-all-neq-over-elem` | warning | evaluation | yes | `any (x: x == target)` invokes Nix lambdas instead of native `builtins.elem` |
+| [PERF037](#perf037) | `elem-any-all-of-map` | warning | evaluation | yes | `any`/`all` over `map` allocates an intermediate list instead of fusing into `builtins.any`/`builtins.all` |
 | [PERF038](#perf038) | `chained-list-concat` | warning | complexity | yes | Long chained list concatenation (`++`) copies intermediate arrays repeatedly |
 | [PERF039](#perf039) | `subtract-or-intersect-lists-attr-names` | warning | complexity | yes | `subtractLists`/`intersectLists` with `attrNames s` scans linearly in O(n * m) instead of O(n log m) `hasAttr` |
 | [PERF040](#perf040) | `map-of-range` | info | memory | yes | `map f (lib.range 0 (n - 1))` allocates an intermediate integer list instead of `builtins.genList` |
@@ -137,7 +137,7 @@
 | [PERF131](#perf131) | `lib-is-derivation-in-loop` | info | evaluation | yes | `lib.isDerivation` inside a traversal loop adds per-element function call overhead |
 | [PERF132](#perf132) | `lib-drop-one-over-tail` | info | memory | no | `lib.drop 1 xs` runs pure-Nix `genList` + `elemAt` instead of C++ `builtins.tail` |
 | [PERF133](#perf133) | `map-attrs-of-gen-attrs` | warning | memory | yes | `mapAttrs` / `mapAttrs'` over `lib.genAttrs` allocates and sorts an intermediate attrset twice |
-| [PERF134](#perf134) | `any-eq-or-all-neq-over-elem` | warning | evaluation | yes | `any (x: x == val) xs` / `all (x: x != val) xs` dispatches a Nix closure per element instead of C++ `builtins.elem` |
+| [PERF134](#perf134) | `all-neq-over-not-elem` | warning | evaluation | yes | `all (x: x != val) xs` dispatches a Nix closure per element instead of negated C++ `builtins.elem` |
 | [PERF135](#perf135) | `elem-of-map-over-any` | warning | memory | yes | `elem val (map f xs)` allocates the entire mapped list before scanning instead of short-circuiting `builtins.any` |
 | [PERF136](#perf136) | `nested-filter-over-and` | warning | memory | yes | Nested `filter (x: p) (filter (x: q) xs)` allocates an intermediate list instead of fusing with `&&` |
 | [PERF137](#perf137) | `nested-remove-attrs` | warning | memory | yes | Nested `builtins.removeAttrs (builtins.removeAttrs s a) b` copies the attrset multiple times |

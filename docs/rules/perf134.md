@@ -1,9 +1,9 @@
-# PERF134: `any (x: x == val) xs` / `all (x: x != val) xs` dispatches a Nix closure per element instead of C++ `builtins.elem` {#perf134}
+# PERF134: `all (x: x != val) xs` dispatches a Nix closure per element instead of negated C++ `builtins.elem` {#perf134}
 
 | Field | Value |
 | --- | --- |
 | **Rule ID** | `PERF134` |
-| **Slug** | `any-eq-or-all-neq-over-elem` |
+| **Slug** | `all-neq-over-not-elem` |
 | **Severity** | `warning` |
 | **Category** | `evaluation` |
 | **Auto-Fixable** | Yes |
@@ -11,30 +11,30 @@
 
 ## Overview
 
-Checking whether a value appears in a list via `builtins.any (x: x == val) xs` (or does not appear via `builtins.all (x: x != val) xs`) allocates a closure `Env` and dispatches a Nix lambda on every list item.
+Checking that a value does not appear in a list via `builtins.all (x: x != val) xs` allocates a closure `Env` and dispatches a Nix lambda on every list item. (See [PERF036](#perf036) for `builtins.any (x: x == val) xs`.)
 
 ## Why this is slow
 
-C++ `builtins.elem val xs` iterates the list pointer array directly in native code with **zero Nix function calls** and **zero closure `Env` allocations**, cutting **up to 100% of GC allocations** and **100% of Nix calls/Envs** while preserving identical laziness on empty lists (`builtins.elem val [ ] == false`).
+Negated C++ `!(builtins.elem val xs)` iterates the list pointer array directly in native code with **zero Nix function calls** and **zero closure `Env` allocations**, cutting **up to 100% of GC allocations** and **100% of Nix calls/Envs** while preserving identical laziness on empty lists (`!(builtins.elem val [ ]) == true`). On `builtins.attrNames s`, it rewrites directly to O(log n) `!(builtins.hasAttr val s)`.
 
 ## Bad
 
 ```nix
-builtins.any (role: role == "master") machine.roles
 builtins.all (cmd: cmd != "quit") commands
+builtins.all (k: k != "debug") (builtins.attrNames cfg)
 ```
 
 ## Good
 
 ```nix
-builtins.elem "master" machine.roles
 !(builtins.elem "quit" commands)
+!(builtins.hasAttr "debug" cfg)
 ```
 
 ## How to fix
 
-Run `nixperf lint -fix` or replace with `builtins.elem val xs` / `!(builtins.elem val xs)`.
+Run `nixperf lint -fix` or replace with `!(builtins.elem val xs)` (or `!(builtins.hasAttr val s)` on `attrNames`).
 
 ## Related
 
-[PERF005](#perf005), [PERF074](#perf074), [PERF135](#perf135)
+[PERF005](#perf005), [PERF036](#perf036), [PERF074](#perf074), [PERF135](#perf135)

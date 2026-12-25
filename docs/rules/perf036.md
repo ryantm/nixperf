@@ -1,4 +1,4 @@
-# PERF036: `any (x: x == target)` / `all (x: x != target)` invokes Nix lambdas instead of native `builtins.elem` {#perf036}
+# PERF036: `any (x: x == target)` invokes Nix lambdas instead of native `builtins.elem` {#perf036}
 
 | Field | Value |
 | --- | --- |
@@ -11,7 +11,7 @@
 
 ## Overview
 
-Testing membership with `builtins.any (x: x == target) xs` or non-membership with `builtins.all (x: x != target) xs` dispatches a Nix lambda closure on every element instead of running C++ `builtins.elem`.
+Testing membership with `builtins.any (x: x == target) xs` dispatches a Nix lambda closure on every element instead of running C++ `builtins.elem` (or `builtins.hasAttr` on `builtins.attrNames s`). See [PERF134](#perf134) for `builtins.all (x: x != target) xs`.
 
 ## Why this is slow
 
@@ -23,19 +23,19 @@ Testing membership with `builtins.any (x: x == target) xs` or non-membership wit
 
 ```nix
 builtins.any (x: x == target) items
-builtins.all (x: x != "quit") commands
+builtins.any (k: k == "debug") (builtins.attrNames cfg)
 ```
 
 ## Good
 
 ```nix
 builtins.elem target items
-!(builtins.elem "quit" commands)
+builtins.hasAttr "debug" cfg
 ```
 
 ## How to fix
 
-Replace with `builtins.elem target xs` or `!(builtins.elem target xs)`. Safe deterministic rewrite via `nixperf lint -fix`.
+Replace with `builtins.elem target xs` (or `builtins.hasAttr target s` on `attrNames`). Safe deterministic rewrite via `nixperf lint -fix`.
 
 ## Caveats
 
@@ -43,4 +43,4 @@ Exact same Nix equality semantics and short-circuiting behavior.
 
 ## Related
 
-[PERF006](#perf006), [PERF028](#perf028), [PERF037](#perf037)
+[PERF006](#perf006), [PERF028](#perf028), [PERF037](#perf037), [PERF134](#perf134)

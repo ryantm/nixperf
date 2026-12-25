@@ -55,21 +55,18 @@ func formatAttrBindingKey(name string) string {
 	return b.String()
 }
 
-// PERF134: `builtins.any (x: x == val) xs` -> `builtins.elem val xs`,
-// `builtins.all (x: x != val) xs` -> `!(builtins.elem val xs)`.
+// PERF134: `builtins.all (x: x != val) xs` -> `!(builtins.elem val xs)` (or `!(builtins.hasAttr val s)` on `attrNames`).
+// (`builtins.any (x: x == val) xs` is handled by PERF036.)
 func (a *analyzer) checkAnyEqOrAllNeqOverElem(app *nixparse.AppExpr, kind string, predArg, listArg nixparse.Expr) {
+	if kind != "all" {
+		return
+	}
 	lam, ok := nixparse.UnwrapParen(predArg).(*nixparse.LambdaExpr)
 	if !ok || lam.HasFormals || lam.Param == "" || lam.Param == "_" {
 		return
 	}
 	bin, ok := nixparse.UnwrapParen(lam.Body).(*nixparse.BinaryExpr)
-	if !ok {
-		return
-	}
-	if kind == "any" && bin.Op != nixparse.TokEq {
-		return
-	}
-	if kind == "all" && bin.Op != nixparse.TokNeq {
+	if !ok || bin.Op != nixparse.TokNeq {
 		return
 	}
 	var valExpr nixparse.Expr
@@ -80,19 +77,20 @@ func (a *analyzer) checkAnyEqOrAllNeqOverElem(app *nixparse.AppExpr, kind string
 	} else {
 		return
 	}
-	elemCall := fmt.Sprintf("builtins.elem %s %s", formatAsArg(a.file, valExpr), formatAsArg(a.file, listArg))
-	if kind == "any" {
-		repl := a.maybeWrapExpr(elemCall)
+	if _, anArgs, ok := matchCall(listArg, "attrNames"); ok && len(anArgs) == 1 {
+		repl := fmt.Sprintf("!(builtins.hasAttr %s %s)",
+			formatAsArg(a.file, valExpr), formatAsArg(a.file, anArgs[0]))
 		a.emit("PERF134", app.Span,
-			"`any (x: x == val) xs` dispatches a Nix closure and allocates an `Env` per element instead of C++ `builtins.elem`.",
+			"`all (k: k != val) (attrNames s)` allocates all keys and scans linearly instead of O(log n) `builtins.hasAttr`.",
 			fmt.Sprintf("Replace with `%s`.", repl),
 			&Fix{
-				Title: "Replace `any (x: x == val) xs` with `builtins.elem val xs`",
+				Title: "Replace `all (k: k != val) (attrNames s)` with `!(builtins.hasAttr ...)`",
 				Safe:  true,
 				Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
 			})
 		return
 	}
+	elemCall := fmt.Sprintf("builtins.elem %s %s", formatAsArg(a.file, valExpr), formatAsArg(a.file, listArg))
 	repl := "!(" + elemCall + ")"
 	a.emit("PERF134", app.Span,
 		"`all (x: x != val) xs` dispatches a Nix closure and allocates an `Env` per element instead of negated C++ `builtins.elem`.",
@@ -110,8 +108,11 @@ func (a *analyzer) checkElemOfMapOverAny(app *nixparse.AppExpr, valArg, listArg 
 	if !ok || len(mapArgs) != 2 {
 		return
 	}
-	// Let PERF076 handle identity `map (x: x)` or `map lib.id`.
+	// Let PERF076 handle identity `map (x: x)` or `map lib.id`, and PERF029 handle `map (k: s.${k}) (attrNames s)`.
 	if isIdentityFnExpr(mapArgs[0]) {
+		return
+	}
+	if _, anArgs, ok := matchCall(mapArgs[1], "attrNames"); ok && len(anArgs) == 1 {
 		return
 	}
 	if !isCheapExprForAny(valArg) {

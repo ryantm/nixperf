@@ -611,17 +611,18 @@ func applyRelativeEdits(src string, edits []TextEdit) string {
 
 // PERF036 & PERF037: `any`/`all` patterns.
 func (a *analyzer) checkAnyAllPatterns(app *nixparse.AppExpr, fnShort string, predArg, listArg nixparse.Expr) {
-	// PERF036: `any (x: x == target) xs` -> `builtins.elem target xs`, `all (x: x != target) xs` -> `!(builtins.elem target xs)`
-	if lam, ok := nixparse.UnwrapParen(predArg).(*nixparse.LambdaExpr); ok && !lam.HasFormals && lam.Param != "" && lam.Param != "_" {
-		if b, ok := nixparse.UnwrapParen(lam.Body).(*nixparse.BinaryExpr); ok {
-			var target nixparse.Expr
-			if isIdentNamed(b.Left, lam.Param) && !usesIdent(b.Right, lam.Param) {
-				target = b.Right
-			} else if isIdentNamed(b.Right, lam.Param) && !usesIdent(b.Left, lam.Param) {
-				target = b.Left
-			}
-			if target != nil {
-				if fnShort == "any" && b.Op == nixparse.TokEq {
+	// PERF036: `any (x: x == target) xs` -> `builtins.elem target xs` (or `builtins.hasAttr` on `attrNames`).
+	// (`all (x: x != target) xs` is handled separately by PERF134 to avoid duplicate diagnostics.)
+	if fnShort == "any" {
+		if lam, ok := nixparse.UnwrapParen(predArg).(*nixparse.LambdaExpr); ok && !lam.HasFormals && lam.Param != "" && lam.Param != "_" {
+			if b, ok := nixparse.UnwrapParen(lam.Body).(*nixparse.BinaryExpr); ok && b.Op == nixparse.TokEq {
+				var target nixparse.Expr
+				if isIdentNamed(b.Left, lam.Param) && !usesIdent(b.Right, lam.Param) {
+					target = b.Right
+				} else if isIdentNamed(b.Right, lam.Param) && !usesIdent(b.Left, lam.Param) {
+					target = b.Left
+				}
+				if target != nil {
 					// Fuse directly to `builtins.hasAttr target s` when listArg is `attrNames s`!
 					if _, anArgs, ok := matchCall(listArg, "attrNames"); ok && len(anArgs) == 1 {
 						repl := a.maybeWrapExpr(fmt.Sprintf("builtins.hasAttr %s %s",
@@ -643,32 +644,6 @@ func (a *analyzer) checkAnyAllPatterns(app *nixparse.AppExpr, fnShort string, pr
 						fmt.Sprintf("Replace with `%s`.", repl),
 						&Fix{
 							Title: "Replace `any (x: x == target)` with `builtins.elem`",
-							Safe:  true,
-							Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
-						})
-					return
-				}
-				if fnShort == "all" && b.Op == nixparse.TokNeq {
-					if _, anArgs, ok := matchCall(listArg, "attrNames"); ok && len(anArgs) == 1 {
-						repl := fmt.Sprintf("!(builtins.hasAttr %s %s)",
-							formatAsArg(a.file, target), formatAsArg(a.file, anArgs[0]))
-						a.emit("PERF036", app.Span,
-							"`all (k: k != target) (attrNames s)` allocates all keys and scans linearly instead of O(log n) `builtins.hasAttr`.",
-							fmt.Sprintf("Replace with `%s`.", repl),
-							&Fix{
-								Title: "Replace `all (k: k != target) (attrNames s)` with `!(builtins.hasAttr ...)`",
-								Safe:  true,
-								Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
-							})
-						return
-					}
-					repl := fmt.Sprintf("!(builtins.elem %s %s)",
-						formatAsArg(a.file, target), formatAsArg(a.file, listArg))
-					a.emit("PERF036", app.Span,
-						"`all (x: x != target)` invokes a Nix lambda on every element instead of negated C++ `builtins.elem`.",
-						fmt.Sprintf("Replace with `%s`.", repl),
-						&Fix{
-							Title: "Replace `all (x: x != target)` with `!(builtins.elem ...)`",
 							Safe:  true,
 							Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
 						})
@@ -723,51 +698,7 @@ func (a *analyzer) checkAnyAllPatterns(app *nixparse.AppExpr, fnShort string, pr
 	}
 }
 
-// PERF037: `elem target (map f xs)` -> `builtins.any (x: f x == target) xs`
-func (a *analyzer) checkElemOfMap(app *nixparse.AppExpr, targetArg, listArg nixparse.Expr) {
-	_, mapArgs, ok := matchCall(listArg, "map")
-	if !ok || len(mapArgs) != 2 {
-		return
-	}
-	mapFn, innerList := mapArgs[0], mapArgs[1]
-	// Avoid overlapping with PERF029 (`map (k: s.${k}) (attrNames s)`)
-	if _, anArgs, ok := matchCall(innerList, "attrNames"); ok && len(anArgs) == 1 {
-		return
-	}
-	var repl string
-	var fix *Fix
-	if lam, ok := nixparse.UnwrapParen(mapFn).(*nixparse.LambdaExpr); ok && !lam.HasFormals && lam.Param != "" {
-		if !usesIdent(targetArg, lam.Param) {
-			repl = a.maybeWrapExpr(fmt.Sprintf("builtins.any (%s: %s == %s) %s",
-				lam.Param, formatAsEqOperand(a.file, lam.Body), formatAsEqOperand(a.file, targetArg), formatAsArg(a.file, innerList)))
-			fix = &Fix{
-				Title: "Fuse `elem target (map ...)` into `builtins.any`",
-				Safe:  true,
-				Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
-			}
-		}
-	} else if _, ok := nixparse.StaticCallPath(mapFn); ok {
-		fv := freeVars(targetArg)
-		for k := range freeVars(mapFn) {
-			fv[k] = true
-		}
-		p := freshParam("x", fv)
-		repl = a.maybeWrapExpr(fmt.Sprintf("builtins.any (%s: %s %s == %s) %s",
-			p, formatAsArg(a.file, mapFn), p, formatAsEqOperand(a.file, targetArg), formatAsArg(a.file, innerList)))
-		fix = &Fix{
-			Title: "Fuse `elem target (map ...)` into `builtins.any`",
-			Safe:  true,
-			Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
-		}
-	}
-	if repl == "" {
-		return
-	}
-	a.emit("PERF037", app.Span,
-		"`elem target (map f xs)` allocates an entire mapped list before scanning.",
-		fmt.Sprintf("Replace with short-circuiting `%s`.", repl),
-		fix)
-}
+// (`elem target (map f xs)` is handled by PERF135 with `isCheapExprForAny` guards.)
 
 // PERF038: long chained list concat `a ++ b ++ c ++ d ++ e ++ f ++ g` (6+ `++` ops).
 func (a *analyzer) checkChainedListConcat(b *nixparse.BinaryExpr) bool {

@@ -1122,7 +1122,9 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 	if len(args) == 2 && (isBuiltinOrLib(fnName, "any") || isBuiltinOrLib(fnName, "all")) {
 		if !a.checkConstantPredicateListQuantifier(app, fnName, shortFnName(fnName), args[0], args[1]) {
 			a.checkAnyAllPatterns(app, shortFnName(fnName), args[0], args[1])
-			a.checkAnyEqOrAllNeqOverElem(app, shortFnName(fnName), args[0], args[1])
+			if !a.hasOverlappingFix(app.Span) {
+				a.checkAnyEqOrAllNeqOverElem(app, shortFnName(fnName), args[0], args[1])
+			}
 			a.checkOrderInvariantConsumer(app, shortFnName(fnName), args[0], args[1])
 			if shortFnName(fnName) == "any" {
 				a.checkAnyElemOverAttrNames(app, args[0], args[1])
@@ -1228,14 +1230,13 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkRootListFilesRecursive(app, args[0])
 	}
 
-	// PERF005, PERF009, PERF037, PERF074, PERF076, PERF086, PERF102 & PERF180: `elem` checks
+	// PERF005, PERF009, PERF074, PERF076, PERF086, PERF102, PERF135 & PERF180: `elem` checks
 	if len(args) == 2 && (fnName == "builtins.elem" || fnName == "lib.elem" || fnName == "lib.lists.elem" || fnName == "elem") {
 		a.checkElemOfReverseList(app, args[0], args[1])
 		a.checkOrderInvariantConsumer(app, "elem", args[0], args[1])
 		a.checkListConcatInConsumer(app, "elem", args)
 		if !a.checkElemSingletonOrEmpty(app, args[0], args[1]) && !a.checkElemTinyLiteralInLoop(app, args[0], args[1]) {
 			a.checkElem(app, args[0], args[1])
-			a.checkElemOfMap(app, args[0], args[1])
 			a.checkElemLargeStaticListInLoop(app, args[1])
 		}
 	}
@@ -1368,7 +1369,7 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 	}
 
 	// PERF135: `builtins.elem val (builtins.map f xs)` -> `builtins.any`
-	if len(args) == 2 && isBuiltinOrLib(fnName, "elem") {
+	if len(args) == 2 && isBuiltinOrLib(fnName, "elem") && !a.hasOverlappingFix(app.Span) {
 		a.checkElemOfMapOverAny(app, args[0], args[1])
 	}
 }

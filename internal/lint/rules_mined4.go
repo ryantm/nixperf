@@ -110,7 +110,7 @@ func (a *analyzer) checkFilterAttrsOfFilterAttrs(app *nixparse.AppExpr, fnName s
 
 // PERF068: `lib.optional` / `lib.optionals` / `lib.optionalAttrs` / `lib.optionalString` inside a traversal loop.
 func (a *analyzer) checkOptionalHelperInLoop(app *nixparse.AppExpr, fnName string, args []nixparse.Expr) {
-	if a.loopDepth == 0 || len(args) != 2 {
+	if a.loopDepth == 0 || len(args) != 2 || a.hasOverlappingFix(app.Span) {
 		return
 	}
 	short := shortFnName(fnName)
