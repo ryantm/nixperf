@@ -1,6 +1,6 @@
 # Static Lint Rules {#rules}
 
-`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **124 pathological Nix performance rules** (`PERF001`–`PERF124`), 79 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
+`nixperf lint` checks Nix files in a single parallel AST pass (>140 MiB/s) plus cross-file import and `flake.lock` analysis against **133 pathological Nix performance rules** (`PERF001`–`PERF133`), 87 of which support semantics-preserving deterministic auto-fixes via `nixperf lint -fix`.
 
 | Rule | Slug | Severity | Category | Auto-Fix | Summary |
 | --- | --- | --- | --- | --- | --- |
@@ -128,3 +128,12 @@
 | [PERF122](#perf122) | `legacy-regex-source-filter` | warning | io | no | Legacy `sourceByRegex`/`sourceByGlobs`/`sourceFilesBySuffices` or stacked `filterSource` |
 | [PERF123](#perf123) | `wrap-program-repeated-prefix` | warning | build | no | `wrapProgram`/`makeWrapper` repeats `--prefix`/`--suffix` on the same env var |
 | [PERF124](#perf124) | `string-as-chars-char-subst` | warning | memory | no | `lib.stringAsChars` allocates N single-character substrings and thunks |
+| [PERF125](#perf125) | `concat-map-attrs-over-map-or-filter` | warning | memory | yes | `lib.concatMapAttrs` returning single `{ ${k} = ...; }` instead of `builtins.mapAttrs` / `lib.filterAttrs` |
+| [PERF126](#perf126) | `lib-bool-to-string-over-if` | info | evaluation | yes | `lib.boolToString` wraps a trivial `if` expression in a pure-Nix function call |
+| [PERF127](#perf127) | `lib-default-to-over-if` | info | evaluation | yes | `lib.defaultTo` wraps a null check in a curried pure-Nix closure |
+| [PERF128](#perf128) | `length-split-string-infix-check` | warning | memory | yes | `length (lib.splitString sep s) > 1` runs double-pass regex splitting instead of `lib.hasInfix` |
+| [PERF129](#perf129) | `list-to-attrs-of-map-attrs-to-list` | warning | memory | yes | `builtins.listToAttrs (lib.mapAttrsToList ...)` rebuilds an attrset through an intermediate list |
+| [PERF130](#perf130) | `compare-lists-with-compare` | warning | complexity | yes | `lib.compareLists lib.compare` runs O(n^2) pure-Nix `tail` recursion instead of native list comparison |
+| [PERF131](#perf131) | `lib-is-derivation-in-loop` | info | evaluation | yes | `lib.isDerivation` inside a traversal loop adds per-element function call overhead |
+| [PERF132](#perf132) | `lib-drop-one-over-tail` | info | memory | no | `lib.drop 1 xs` runs pure-Nix `genList` + `elemAt` instead of C++ `builtins.tail` |
+| [PERF133](#perf133) | `map-attrs-of-gen-attrs` | warning | memory | yes | `mapAttrs` / `mapAttrs'` over `lib.genAttrs` allocates and sorts an intermediate attrset twice |

@@ -633,6 +633,56 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF120",
 			expr: `let lib = { singleton = x: [ x ]; }; in [ (lib.singleton 1) (lib.singleton (1 + 2)) ]`,
 		},
+		{
+			name: "PERF033_attrNames_filterAttrs_fn_and_curried",
+			rule: "PERF033",
+			expr: `let lib = { filterAttrs = p: s: builtins.removeAttrs s (builtins.filter (k: !p k s.${k}) (builtins.attrNames s)); }; cond = k: v: v > 1; s = { a = 1; b = 2; c = 3; }; in [ (builtins.attrNames (lib.filterAttrs cond s)) (builtins.attrNames (lib.filterAttrs (_: v: v >= 2) s)) (builtins.attrNames (lib.filterAttrs (_: builtins.elem 2) { x = [ 1 ]; y = [ 2 ]; })) ]`,
+		},
+		{
+			name: "PERF076_mapAttrs_keys_stringToCharacters_toString",
+			rule: "PERF076",
+			expr: `let lib = { stringToCharacters = s: builtins.genList (i: builtins.substring i 1 s) (builtins.stringLength s); }; s = { a = 1; b = 2; }; in [ (builtins.attrNames (builtins.mapAttrs (_: v: v + 1) s)) (builtins.hasAttr "a" (builtins.mapAttrs (_: v: v + 1) s)) ((builtins.mapAttrs (_: v: v + 1) s) ? b) (builtins.length (lib.stringToCharacters "hello")) (builtins.toString "world") (builtins.toString "hi-${toString 1}") ]`,
+		},
+		{
+			name: "PERF125_concatMapAttrs_to_map_or_filter",
+			rule: "PERF125",
+			expr: `let lib = { concatMapAttrs = f: s: builtins.zipAttrsWith (_: xs: builtins.elemAt xs (builtins.length xs - 1)) (builtins.attrValues (builtins.mapAttrs f s)); optionalAttrs = c: x: if c then x else { }; filterAttrs = p: s: builtins.removeAttrs s (builtins.filter (k: !p k s.${k}) (builtins.attrNames s)); }; s = { a = 1; b = 2; c = 3; }; in [ (lib.concatMapAttrs (k: v: { ${k} = v + 10; }) s) (lib.concatMapAttrs (k: v: lib.optionalAttrs (v > 1) { ${k} = v; }) s) (lib.concatMapAttrs (k: v: if v > 1 then { ${k} = v * 2; } else { }) s) ]`,
+		},
+		{
+			name: "PERF126_lib_boolToString_over_if",
+			rule: "PERF126",
+			expr: `let lib = { boolToString = b: if b then "true" else "false"; }; in [ (lib.boolToString true) (lib.boolToString (1 == 2)) ]`,
+		},
+		{
+			name: "PERF127_lib_defaultTo_over_if",
+			rule: "PERF127",
+			expr: `let lib = { defaultTo = d: e: if e == null then d else e; }; cfg = { host = null; port = 8080; }; in [ (lib.defaultTo "localhost" cfg.host) (lib.defaultTo 80 cfg.port) ]`,
+		},
+		{
+			name: "PERF128_length_splitString_infix_check",
+			rule: "PERF128",
+			expr: `let lib = { splitString = sep: s: builtins.filter builtins.isString (builtins.split sep s); hasInfix = inf: s: builtins.match ".*${inf}.*" s != null; }; in [ (builtins.length (lib.splitString "/" "a/b") > 1) (builtins.length (lib.splitString "/" "ab") == 1) (builtins.length (lib.splitString "/" "a/b") >= 2) (builtins.length (lib.splitString "/" "ab") < 2) (1 < builtins.length (lib.splitString "/" "a/b")) ]`,
+		},
+		{
+			name: "PERF129_listToAttrs_mapAttrsToList",
+			rule: "PERF129",
+			expr: `let lib = { mapAttrsToList = f: s: builtins.attrValues (builtins.mapAttrs f s); nameValuePair = name: value: { inherit name value; }; }; s = { a = 1; b = 2; }; in [ (builtins.listToAttrs (lib.mapAttrsToList (k: v: { name = k; value = v + 1; }) s)) (builtins.listToAttrs (lib.mapAttrsToList (k: v: lib.nameValuePair "p-${k}" (v * 2)) s)) ]`,
+		},
+		{
+			name: "PERF130_compareLists_with_compare",
+			rule: "PERF130",
+			expr: `let lib = { compare = a: b: if a < b then -1 else if a > b then 1 else 0; compareLists = cmp: a: b: if a == [ ] then (if b == [ ] then 0 else -1) else if b == [ ] then 1 else let r = cmp (builtins.head a) (builtins.head b); in if r == 0 then lib.compareLists cmp (builtins.tail a) (builtins.tail b) else r; }; in [ (lib.compareLists lib.compare [ 1 2 ] [ 1 3 ] < 0) (lib.compareLists lib.compare [ 1 2 ] [ 1 2 ] == 0) (lib.compareLists lib.compare [ 2 ] [ 1 9 ] > 0) (0 > lib.compareLists lib.compare [ 1 ] [ 2 ]) ]`,
+		},
+		{
+			name: "PERF131_lib_isDerivation_in_loop",
+			rule: "PERF131",
+			expr: `let lib = { isDerivation = x: x.type or null == "derivation"; }; xs = [ { type = "derivation"; name = "a"; } { a = 1; } 42 null ]; in builtins.filter (x: lib.isDerivation x) xs`,
+		},
+		{
+			name: "PERF133_mapAttrs_of_genAttrs",
+			rule: "PERF133",
+			expr: `let lib = { genAttrs = names: f: builtins.listToAttrs (builtins.map (n: { name = n; value = f n; }) names); mapAttrs' = f: s: builtins.listToAttrs (builtins.map (k: f k s.${k}) (builtins.attrNames s)); nameValuePair = name: value: { inherit name value; }; }; hosts = [ "alpha" "beta" ]; mkHost = h: "host-${h}"; in [ (builtins.mapAttrs (k: v: "${k}:${v}") (lib.genAttrs hosts mkHost)) (lib.mapAttrs' (n: lib.nameValuePair "nixos-${n}") (lib.genAttrs hosts mkHost)) ]`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {
@@ -1217,6 +1267,53 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 	// PERF124: lib.stringAsChars
 	if diags := lintString(t, `lib.stringAsChars (c: c) s`); !hasRule(diags, "PERF124") {
 		t.Errorf("expected PERF124 on lib.stringAsChars")
+	}
+
+	// PERF125: concatMapAttrs emitting multiple keys must NOT trigger
+	if diags := lintString(t, `lib.concatMapAttrs (k: v: { ${k} = v; "${k}_extra" = v; }) s`); hasRule(diags, "PERF125") {
+		t.Errorf("unexpected PERF125 on multi-key concatMapAttrs: %+v", diags)
+	}
+
+	// PERF127: non-atomic second arg to defaultTo must NOT trigger (avoid duplicate eval)
+	if diags := lintString(t, `lib.defaultTo "fallback" (expensiveCall x)`); hasRule(diags, "PERF127") {
+		t.Errorf("unexpected PERF127 on non-atomic expression: %+v", diags)
+	}
+
+	// PERF128: empty separator or > 2 check must NOT trigger
+	if diags := lintString(t, `builtins.length (lib.splitString "" s) > 1`); hasRule(diags, "PERF128") {
+		t.Errorf("unexpected PERF128 on empty separator: %+v", diags)
+	}
+	if diags := lintString(t, `builtins.length (lib.splitString ":" ip) > 2`); hasRule(diags, "PERF128") {
+		t.Errorf("unexpected PERF128 on > 2 separator count: %+v", diags)
+	}
+
+	// PERF130: bare lib.compareLists lib.compare emits advisory; custom comparator must NOT trigger
+	if diags := lintString(t, `lib.compareLists lib.compare a b`); !hasRule(diags, "PERF130") {
+		t.Errorf("expected PERF130 advisory on bare compareLists lib.compare")
+	}
+	if diags := lintString(t, `lib.compareLists customCmp a b < 0`); hasRule(diags, "PERF130") {
+		t.Errorf("unexpected PERF130 on custom comparator: %+v", diags)
+	}
+
+	// PERF131: lib.isDerivation outside loop must NOT trigger
+	if diags := lintString(t, `lib.isDerivation pkg`); hasRule(diags, "PERF131") {
+		t.Errorf("unexpected PERF131 outside traversal loop: %+v", diags)
+	}
+
+	// PERF132: lib.drop 1 triggers advisory; lib.drop 2 and head (drop 1) do NOT trigger PERF132
+	if diags := lintString(t, `lib.drop 1 parts`); !hasRule(diags, "PERF132") {
+		t.Errorf("expected PERF132 on lib.drop 1 parts")
+	}
+	if diags := lintString(t, `lib.drop 2 parts`); hasRule(diags, "PERF132") {
+		t.Errorf("unexpected PERF132 on lib.drop 2: %+v", diags)
+	}
+	if diags := lintString(t, `builtins.head (lib.drop 1 parts)`); !hasRule(diags, "PERF059") || hasRule(diags, "PERF132") {
+		t.Errorf("expected PERF059 without PERF132 on head (drop 1 parts), got %+v", diags)
+	}
+
+	// PERF076 upgrade: multi-segment `? a.b` on mapAttrs must NOT trigger
+	if diags := lintString(t, `(builtins.mapAttrs (_: v: { sub = v; }) s) ? a.sub`); hasRule(diags, "PERF076") {
+		t.Errorf("unexpected PERF076 on multi-segment ? a.sub over mapAttrs: %+v", diags)
 	}
 }
 

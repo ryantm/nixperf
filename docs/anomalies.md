@@ -1,6 +1,6 @@
 # Runtime Anomalies {#anomalies}
 
-`nixperf profile` and `nixperf optimize` automatically analyze OS `getrusage` metrics, Nix evaluator counters (`NIX_SHOW_STATS`, `NIX_COUNT_CALLS`), flamegraph samples, and IFD events to surface **18 runtime performance anomalies** (`RT001`–`RT018`).
+`nixperf profile` and `nixperf optimize` automatically analyze OS `getrusage` metrics, Nix evaluator counters (`NIX_SHOW_STATS`, `NIX_COUNT_CALLS`), flamegraph samples, and IFD events to surface **20 runtime performance anomalies** (`RT001`–`RT020`).
 
 | Code | Anomaly | Related Static Rules |
 | --- | --- | --- |
@@ -22,3 +22,5 @@
 | [RT016](#rt016) | High closure `Env` allocation or pure-Nix function dispatch overhead | [PERF094](#perf094), [PERF101](#perf101), [PERF103](#perf103), [PERF115](#perf115) |
 | [RT017](#rt017) | Evaluation I/O stall, high kernel Sys CPU, or eval-time fetching | [PERF016](#perf016), [PERF077](#perf077), [PERF100](#perf100), [PERF110](#perf110), [PERF122](#perf122) |
 | [RT018](#rt018) | Concentrated single-site attribute lookup hotspot | [RT008](#rt008), [PERF018](#perf018), [PERF112](#perf112) |
+| [RT019](#rt019) | Deep pure-Nix recursion stack detected in flamegraph | [RT009](#rt009), [PERF013](#perf013), [PERF025](#perf025), [PERF130](#perf130) |
+| [RT020](#rt020) | Parallel-eval fiber thunk contention detected | [RT005](#rt005), [RT010](#rt010), [RT017](#rt017) |

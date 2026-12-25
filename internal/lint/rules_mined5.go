@@ -307,6 +307,17 @@ func (a *analyzer) checkLengthOfLengthPreserving(app *nixparse.AppExpr, arg nixp
 		kind, innerList = "sort", sArgs[1]
 	} else if _, rArgs, ok := matchCall(arg, "reverseList"); ok && len(rArgs) == 1 {
 		kind, innerList = "reverseList", rArgs[0]
+	} else if _, scArgs, ok := matchCall(arg, "stringToCharacters"); ok && len(scArgs) == 1 {
+		repl := a.maybeWrapExpr("builtins.stringLength " + formatAsArg(a.file, scArgs[0]))
+		a.emit("PERF076", app.Span,
+			"`length (lib.stringToCharacters s)` allocates N 1-byte substrings in pure Nix just to measure string length.",
+			fmt.Sprintf("Replace with `%s`.", repl),
+			&Fix{
+				Title: "Replace `length (stringToCharacters s)` with `builtins.stringLength s`",
+				Safe:  true,
+				Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+			})
+		return
 	} else {
 		return
 	}
@@ -435,6 +446,75 @@ func (a *analyzer) checkTrivialFilterAttrsTrue(app *nixparse.AppExpr, predArg, s
 				Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
 			})
 	}
+}
+
+func (a *analyzer) checkAttrNamesOfMapAttrs(app *nixparse.AppExpr, arg nixparse.Expr) {
+	_, maArgs, ok := matchCall(arg, "mapAttrs")
+	if !ok || len(maArgs) != 2 {
+		return
+	}
+	repl := a.maybeWrapExpr("builtins.attrNames " + formatAsArg(a.file, maArgs[1]))
+	a.emit("PERF076", app.Span,
+		"`attrNames (mapAttrs f s)` allocates a mapped attrset whose keys are identical to `s`.",
+		fmt.Sprintf("Replace with `%s`.", repl),
+		&Fix{
+			Title: "Remove redundant `mapAttrs` inside `attrNames`",
+			Safe:  true,
+			Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+		})
+}
+
+func (a *analyzer) checkHasAttrOfMapAttrs(app *nixparse.AppExpr, keyArg, setArg nixparse.Expr) {
+	_, maArgs, ok := matchCall(setArg, "mapAttrs")
+	if !ok || len(maArgs) != 2 {
+		return
+	}
+	repl := a.maybeWrapExpr(fmt.Sprintf("builtins.hasAttr %s %s",
+		formatAsArg(a.file, keyArg), formatAsArg(a.file, maArgs[1])))
+	a.emit("PERF076", app.Span,
+		"`hasAttr k (mapAttrs f s)` allocates a mapped attrset just to check whether key `k` exists.",
+		fmt.Sprintf("Replace with `%s`.", repl),
+		&Fix{
+			Title: "Remove redundant `mapAttrs` inside `hasAttr`",
+			Safe:  true,
+			Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+		})
+}
+
+func (a *analyzer) checkHasAttrOpOfMapAttrs(h *nixparse.HasAttrExpr) {
+	// Only single-segment `? k` is guaranteed independent of `mapAttrs`'s value transform.
+	if len(h.Path) != 1 {
+		return
+	}
+	_, maArgs, ok := matchCall(h.Target, "mapAttrs")
+	if !ok || len(maArgs) != 2 {
+		return
+	}
+	segSrc := strings.TrimSpace(a.file.Slice(h.Path[0].Span))
+	repl := a.maybeWrapExpr(fmt.Sprintf("%s ? %s", formatAsSelectTarget(a.file, maArgs[1]), segSrc))
+	a.emit("PERF076", h.Span,
+		"`(mapAttrs f s) ? k` allocates a mapped attrset just to check whether top-level key `k` exists.",
+		fmt.Sprintf("Replace with `%s`.", repl),
+		&Fix{
+			Title: "Remove redundant `mapAttrs` before `?`",
+			Safe:  true,
+			Edits: []TextEdit{{Start: h.Span.Start, End: h.Span.End, Replacement: repl}},
+		})
+}
+
+func (a *analyzer) checkToStringOnStringLiteral(app *nixparse.AppExpr, arg nixparse.Expr) {
+	if _, ok := nixparse.UnwrapParen(arg).(*nixparse.StringExpr); !ok {
+		return
+	}
+	repl := strings.TrimSpace(a.file.Slice(nixparse.UnwrapParen(arg).GetSpan()))
+	a.emit("PERF076", app.Span,
+		"`builtins.toString` on a string literal or string interpolation is a no-op.",
+		fmt.Sprintf("Replace with `%s`.", repl),
+		&Fix{
+			Title: "Remove redundant `builtins.toString` on string expression",
+			Safe:  true,
+			Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
+		})
 }
 
 // PERF077: `builtins.fetchTarball` without `sha256` / `hash`.

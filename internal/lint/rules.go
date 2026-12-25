@@ -339,6 +339,7 @@ func (a *analyzer) visit(e nixparse.Expr) {
 		return
 
 	case *nixparse.HasAttrExpr:
+		a.checkHasAttrOpOfMapAttrs(n)
 		a.parents = append(a.parents, n)
 		a.visit(n.Target)
 		for _, seg := range n.Path {
@@ -510,9 +511,12 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkDoubleReverseList(app, args[0])
 	}
 
-	// PERF076: `lib.take 0 xs` / `lib.drop 0 xs`
+	// PERF076 & PERF132: `lib.take 0 xs` / `lib.drop 0 xs` / `lib.drop 1 xs`
 	if len(args) == 2 && (isBuiltinOrLib(fnName, "take") || isBuiltinOrLib(fnName, "drop")) {
 		a.checkZeroTakeOrDrop(app, shortFnName(fnName), args[0], args[1])
+		if shortFnName(fnName) == "drop" {
+			a.checkLibDropOne(app, fnName, args[0], args[1])
+		}
 	}
 
 	// PERF098: `lib.forEach xs f` -> `builtins.map f xs`
@@ -543,15 +547,25 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkEtaReducibleLoopCallback(app, fnName, args[0], args[1])
 	}
 
-	// PERF076: identity `mapAttrs (_: v: v) s`
+	// PERF076 & PERF133: `mapAttrs` checks
 	if len(args) == 2 && isBuiltinOrLib(fnName, "mapAttrs") {
-		a.checkIdentityMapAttrs(app, args[0], args[1])
+		if !a.checkMapAttrsOfGenAttrs(app, false, args[0], args[1]) {
+			a.checkIdentityMapAttrs(app, args[0], args[1])
+		}
 	}
 
 	// PERF076 & PERF102: `length` checks
 	if len(args) == 1 && isBuiltinOrLib(fnName, "length") {
 		a.checkLengthOfLengthPreserving(app, args[0])
 		a.checkListConcatInConsumer(app, "length", args)
+	}
+
+	// PERF076: `builtins.toString "literal"` and `builtins.hasAttr k (builtins.mapAttrs f s)`
+	if len(args) == 1 && (fnName == "builtins.toString" || fnName == "toString") {
+		a.checkToStringOnStringLiteral(app, args[0])
+	}
+	if len(args) == 2 && isBuiltinOrLib(fnName, "hasAttr") {
+		a.checkHasAttrOfMapAttrs(app, args[0], args[1])
 	}
 
 	// PERF101: `sort (a: b: a < b)` bypasses `prim_lessThan` fast path (works for 1- or 2-arg applications)
@@ -596,8 +610,14 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 
 	// PERF030 & PERF097: `lib.mapAttrsToList` unused key / unused value
 	if len(args) == 2 && (fnName == "mapAttrsToList" || fnName == "lib.mapAttrsToList" || fnName == "lib.attrsets.mapAttrsToList") {
-		a.checkMapAttrsToListUnusedKey(app, args[0], args[1])
-		a.checkMapAttrsToListUnusedValue(app, args[0], args[1])
+		if !a.isParentListToAttrsOfMapAttrsToList(app) {
+			a.checkMapAttrsToListUnusedKey(app, args[0], args[1])
+			a.checkMapAttrsToListUnusedValue(app, args[0], args[1])
+		}
+	}
+	// PERF129: `builtins.listToAttrs (lib.mapAttrsToList ...)`
+	if len(args) == 1 && isBuiltinOrLib(fnName, "listToAttrs") {
+		a.checkListToAttrsOfMapAttrsToList(app, args[0])
 	}
 	if len(args) == 1 && isBuiltinOrLib(fnName, "attrValues") {
 		if _, maArgs, ok := matchCall(args[0], "mapAttrs"); ok && len(maArgs) == 2 {
@@ -609,11 +629,12 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		}
 	}
 
-	// PERF033: `attrNames (filterAttrs (k: _: pred) s)`
+	// PERF033 & PERF076: `attrNames` checks
 	if len(args) == 1 && isBuiltinOrLib(fnName, "attrNames") {
 		if _, faArgs, ok := matchCall(args[0], "filterAttrs"); ok && len(faArgs) == 2 {
 			a.checkAttrNamesOfFilterAttrs(app, faArgs[0], faArgs[1])
 		}
+		a.checkAttrNamesOfMapAttrs(app, args[0])
 	}
 
 	// PERF031, PERF032, PERF067 & PERF076: `filterAttrs` checks
@@ -680,6 +701,31 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkLibStringAsChars(app, fnName)
 	}
 
+	// PERF125: `lib.concatMapAttrs` single-key `{ ${k} = ...; }` / `optionalAttrs` / `if ... else {}`
+	if len(args) == 2 && (fnName == "concatMapAttrs" || fnName == "lib.concatMapAttrs" || fnName == "lib.attrsets.concatMapAttrs" || fnName == "attrsets.concatMapAttrs") {
+		a.checkConcatMapAttrsSingleKey(app, fnName, args[0], args[1])
+	}
+
+	// PERF126: `lib.boolToString b` -> `if b then "true" else "false"`
+	if len(args) == 1 && (fnName == "lib.boolToString" || fnName == "lib.strings.boolToString" || fnName == "strings.boolToString" || fnName == "boolToString") {
+		a.checkLibBoolToString(app, fnName, args[0])
+	}
+
+	// PERF127: `lib.defaultTo d x` -> `if x == null then d else x`
+	if len(args) == 2 && (fnName == "lib.defaultTo" || fnName == "lib.trivial.defaultTo" || fnName == "trivial.defaultTo" || fnName == "defaultTo") {
+		a.checkLibDefaultTo(app, fnName, args[0], args[1])
+	}
+
+	// PERF130: `lib.compareLists lib.compare`
+	if len(args) >= 1 && (fnName == "lib.compareLists" || fnName == "lib.lists.compareLists" || fnName == "lists.compareLists" || (fnName == "compareLists" && a.withDepth > 0)) {
+		a.checkCompareListsCall(app, args[0])
+	}
+
+	// PERF131: `lib.isDerivation x` inside a traversal loop
+	if len(args) == 1 && (fnName == "lib.isDerivation" || fnName == "lib.attrsets.isDerivation" || fnName == "attrsets.isDerivation" || fnName == "isDerivation") {
+		a.checkLibIsDerivationInLoop(app, fnName, args[0])
+	}
+
 	// PERF069: redundant 0-1 stage `lib.pipe` or fusable adjacent stages inside `lib.pipe`
 	if len(args) == 2 && (fnName == "pipe" || fnName == "lib.pipe" || fnName == "lib.trivial.pipe") {
 		a.checkPipePatterns(app, args[0], args[1])
@@ -730,9 +776,9 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkFetchSubmodulesOrDotGit(app, fnName, args[0])
 	}
 
-	// PERF034 & PERF113: `lib.mapAttrs'` checks
+	// PERF034, PERF113 & PERF133: `lib.mapAttrs'` checks
 	if len(args) == 2 && (fnName == "mapAttrs'" || fnName == "lib.mapAttrs'" || fnName == "lib.attrsets.mapAttrs'") {
-		if !a.checkMapAttrsPrimeOfFilterAttrs(app, args[0], args[1]) {
+		if !a.checkMapAttrsOfGenAttrs(app, true, args[0], args[1]) && !a.checkMapAttrsPrimeOfFilterAttrs(app, args[0], args[1]) {
 			a.checkMapAttrsPrimeSameKey(app, args[0], args[1])
 		}
 	}
@@ -1481,6 +1527,12 @@ func (a *analyzer) checkBinary(b *nixparse.BinaryExpr) {
 			return
 		}
 		if a.checkFindFirstNullCheck(b) {
+			return
+		}
+		if a.checkLengthSplitStringInfix(b) {
+			return
+		}
+		if a.checkCompareListsZeroCmp(b) {
 			return
 		}
 		a.checkLengthEmptyList(b)

@@ -141,3 +141,45 @@ func TestDetectAnomaliesRT011ToRT018(t *testing.T) {
 		}
 	}
 }
+
+func TestDetectAnomaliesRT019AndRT020(t *testing.T) {
+	res := &ProfileResult{
+		NixStats: &NixStats{
+			Time:            NixTimeStats{CPU: 0.5},
+			NrFibersSpawned: 8,
+			MaxLiveFibers:   8,
+			NrThunksAwaited: 2400,
+			WaitingTime:     0.35,
+		},
+		Flamegraph: &FlamegraphSummary{
+			TotalSamples: 100,
+			TopCallPaths: []CallPathEntry{
+				{
+					Path:    "flake.nix:10:5:go -> <nixpkgs>/lib/lists.nix:42:3:foldr [x128]",
+					Samples: 40,
+					Pct:     40.0,
+				},
+			},
+		},
+	}
+	anomalies := DetectAnomalies(res)
+	got := make(map[string]Anomaly)
+	for _, a := range anomalies {
+		got[a.Code] = a
+		if a.DocsURL != AnomalyDocURL(a.Code) {
+			t.Errorf("anomaly %s missing expected DocsURL, got %q", a.Code, a.DocsURL)
+		}
+	}
+	if _, ok := got["RT019"]; !ok {
+		t.Errorf("expected RT019 to trigger on deep recursion [x128], got %+v", anomalies)
+	}
+	if got["RT019"].Severity != "high" {
+		t.Errorf("expected RT019 severity high for [x128] at 40%%, got %q", got["RT019"].Severity)
+	}
+	if _, ok := got["RT020"]; !ok {
+		t.Errorf("expected RT020 to trigger on fiber thunk contention, got %+v", anomalies)
+	}
+	if got["RT020"].Severity != "high" {
+		t.Errorf("expected RT020 severity high for waitRatio 70%%, got %q", got["RT020"].Severity)
+	}
+}

@@ -17,6 +17,10 @@ Applying redundant or identity collection transformations allocates unnecessary 
 - `builtins.mapAttrs (_: v: v) s` → `s`
 - `builtins.concatLists [ xs ]` → `xs`
 - `builtins.length (builtins.map f xs)` / `length (sort cmp xs)` / `length (reverseList xs)` → `builtins.length xs`
+- `builtins.length (lib.stringToCharacters s)` → `builtins.stringLength s`
+- `builtins.attrNames (builtins.mapAttrs f s)` → `builtins.attrNames s`
+- `builtins.hasAttr k (builtins.mapAttrs f s)` / `(builtins.mapAttrs f s) ? k` → `builtins.hasAttr k s` / `s ? k`
+- `builtins.toString "literal"` (or interpolated string) → `"literal"`
 - `lib.attrVals (builtins.attrNames s) s` → `builtins.attrValues s`
 
 ## Why this is slow

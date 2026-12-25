@@ -2,8 +2,12 @@ package profile
 
 import (
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 )
+
+var reRecursionDepth = regexp.MustCompile(`\[x(\d+)\]`)
 
 // DocsBaseURL is the published documentation root for nixperf (generated with mmdoc).
 const DocsBaseURL = "https://ryantm.github.io/nixperf"
@@ -386,6 +390,62 @@ func DetectAnomalies(r *ProfileResult) []Anomaly {
 				Title:      "Concentrated single-site attribute lookup hotspot",
 				Evidence:   fmt.Sprintf("`%s` executed %d lookups (%.1f%% of all `nrLookups`)", top.Display, top.Count, share*100),
 				Suggestion: "Hoist repeated `lib.*` or `with`-scoped attribute accesses at this location into an enclosing `let inherit (...) ...; in` binding.",
+			})
+		}
+	}
+
+	// RT019: Deep pure-Nix recursion detected in flamegraph call paths (`[xN]`)
+	if r.Flamegraph != nil && r.Flamegraph.TotalSamples >= 20 {
+		maxDepth := 0
+		var worstPath CallPathEntry
+		for _, cp := range r.Flamegraph.TopCallPaths {
+			if cp.Pct < 5.0 {
+				continue
+			}
+			for _, m := range reRecursionDepth.FindAllStringSubmatch(cp.Path, -1) {
+				if depth, err := strconv.Atoi(m[1]); err == nil && depth > maxDepth {
+					maxDepth = depth
+					worstPath = cp
+				}
+			}
+		}
+		if maxDepth >= 32 {
+			sev := "medium"
+			if maxDepth >= 200 || (worstPath.Pct >= 25.0 && maxDepth >= 64) {
+				sev = "high"
+			}
+			out = append(out, Anomaly{
+				Code:       "RT019",
+				Severity:   sev,
+				Title:      "Deep pure-Nix recursion stack detected in flamegraph",
+				Evidence:   fmt.Sprintf("recursive call depth `[x%d]` accounted for %.1f%% of samples (%s)", maxDepth, worstPath.Pct, worstPath.Path),
+				Suggestion: "Replace deep pure-Nix recursion (`lib.foldr`, recursive `tail`/`init`/`drop`, `lib.flatten`) with native C++ builtins (`builtins.foldl'`, `builtins.genList`, `builtins.concatMap`) or index-based iteration.",
+			})
+		}
+	}
+
+	// RT020: Parallel-eval fiber thunk contention (`waitingTime` / `nrThunksAwaited`)
+	if s != nil && s.NrFibersSpawned > 0 && s.WaitingTime >= 0.1 {
+		cpuSec := s.Time.CPU
+		if cpuSec <= 0 && s.CPUTime > 0 {
+			cpuSec = s.CPUTime
+		}
+		denom := cpuSec
+		if denom < 0.001 {
+			denom = 0.001
+		}
+		waitRatio := s.WaitingTime / denom
+		if waitRatio >= 0.20 || s.NrThunksAwaited >= 1_000 {
+			sev := "medium"
+			if waitRatio >= 0.50 || s.WaitingTime >= 1.0 {
+				sev = "high"
+			}
+			out = append(out, Anomaly{
+				Code:       "RT020",
+				Severity:   sev,
+				Title:      "Parallel-eval fiber thunk contention detected",
+				Evidence:   fmt.Sprintf("%.0f ms spent waiting on %d blackholed thunks across %d fibers (max %d live; wait/CPU %.0f%%)", s.WaitingTime*1000.0, s.NrThunksAwaited, s.NrFibersSpawned, s.MaxLiveFibers, waitRatio*100.0),
+				Suggestion: "Decouple shared hot thunks (monolithic `pkgs` imports, shared module option merges) so parallel evaluation fibers (`eval-cores > 1`) do not serialize on a single thunk.",
 			})
 		}
 	}
