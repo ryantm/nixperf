@@ -202,3 +202,7 @@
 | [PERF196](#perf196) | `lib-trivial-inline-helpers` | warning | evaluation | yes | Pure-Nix `lib.boolToYesNo`/`lib.mapNullable`/`lib.concat` wrapper overhead |
 | [PERF197](#perf197) | `static-hex-and-end-slice-trivial` | info | memory | yes | Static `lib.toHexString`/`fromHexString` or zero-count `lib.takeEnd`/`dropEnd` |
 | [PERF198](#perf198) | `trivial-unique-and-unique-strings` | info | memory | yes | Redundant `lib.unique` on 0–1 element literals or `lib.uniqueStrings` on already-unique lists |
+| [PERF199](#perf199) | `identity-concat-map` | warning | memory | yes | Identity `concatMap (x: x)` / `concatMap lib.id` invokes closures instead of `builtins.concatLists` |
+| [PERF200](#perf200) | `empty-collection-combinator` | info | memory | yes | Collection combinator on literal empty `[ ]` or `{ }` allocates scaffolding for a constant result |
+| [PERF201](#perf201) | `singleton-string-concat-strings-sep` | info | memory | yes | `concatStringsSep`/`concatStrings` on a single-element string list allocates a list unnecessarily |
+| [PERF202](#perf202) | `deprecated-override-derivation` | warning | nixpkgs | no | Deprecated `lib.overrideDerivation` or no-op `.override { }` / `.overrideAttrs { }` duplicates derivation evaluation |

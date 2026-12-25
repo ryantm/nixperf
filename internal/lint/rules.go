@@ -481,6 +481,18 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		return
 	}
 
+	// PERF202: deprecated `lib.overrideDerivation` and no-op `.override { }` / `.overrideAttrs { }`
+	a.checkDeprecatedOverrideDerivationOrNoop(app, fn, fnName, args)
+
+	// PERF200: empty-collection combinators (`genAttrs [ ]`, `filterAttrs _ { }`, `mapAttrsToList _ { }`, `foldl' _ init [ ]`, etc.)
+	if a.checkEmptyCollectionCombinator(app, fnName, shortFnName(fnName), args) {
+		return
+	}
+	// PERF199: identity `concatMap` / `concatMapStrings` / `concatMapStringsSep`
+	if a.checkIdentityConcatMap(app, fnName, shortFnName(fnName), args) {
+		return
+	}
+
 	// PERF001, PERF002, PERF003, PERF004, PERF013, PERF026, PERF028, PERF053, PERF055, PERF115 & PERF176: Fold rules
 	if len(args) == 3 && isFoldFn(fnName) {
 		a.checkFold(app, fnName, args[0], args[1], args[2])
@@ -581,10 +593,12 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkLibForEach(app, args[0], args[1])
 	}
 
-	// PERF099 & PERF177: `builtins.concatStringsSep` checks
+	// PERF099, PERF177 & PERF201: `builtins.concatStringsSep` checks
 	if len(args) == 2 && isBuiltinOrLib(fnName, "concatStringsSep") {
-		a.checkConcatStringsLiteralList(app, args[0], args[1])
-		a.checkConcatStringsSepOfOptional(app, args[1])
+		if !a.checkSingletonStringConcatStringsSep(app, fnName, args[1]) {
+			a.checkConcatStringsLiteralList(app, args[0], args[1])
+			a.checkConcatStringsSepOfOptional(app, args[1])
+		}
 	}
 	// PERF178: `lib.findFirst (x: x == "lit") def xs`
 	if len(args) == 3 && (fnName == "lib.findFirst" || fnName == "lib.lists.findFirst" || fnName == "lists.findFirst" || fnName == "findFirst") {
@@ -1109,10 +1123,12 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 		a.checkMapOfRange(app, args[0], args[1])
 	}
 
-	// PERF042 & PERF099: `concatStrings` checks
+	// PERF042, PERF099 & PERF201: `concatStrings` checks
 	if len(args) == 1 && isBuiltinOrLib(fnName, "concatStrings") {
-		a.checkConcatStringsIntersperse(app, args[0])
-		a.checkConcatStringsLiteralList(app, nil, args[0])
+		if !a.checkSingletonStringConcatStringsSep(app, fnName, args[0]) {
+			a.checkConcatStringsIntersperse(app, args[0])
+			a.checkConcatStringsLiteralList(app, nil, args[0])
+		}
 	}
 
 	// PERF043, PERF060, PERF075, PERF076, PERF086, PERF094, PERF136 & PERF186: `filter` checks

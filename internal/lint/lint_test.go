@@ -1073,6 +1073,21 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 			rule: "PERF198",
 			expr: `let lib = { unique = xs: xs; uniqueStrings = xs: xs; }; s = { a = 1; b = 2; }; in [ (lib.unique [ ]) (lib.unique [ 42 ]) (lib.uniqueStrings [ "a" ]) (lib.uniqueStrings (builtins.attrNames s)) ]`,
 		},
+		{
+			name: "PERF199_identity_concatMap",
+			rule: "PERF199",
+			expr: `let lib = { id = x: x; }; xss = [ [ 1 2 ] [ 3 ] ]; in [ (builtins.concatMap (x: x) xss) (builtins.concatMap lib.id xss) ]`,
+		},
+		{
+			name: "PERF200_empty_collection_combinators",
+			rule: "PERF200",
+			expr: `let lib = { genAttrs = xs: f: { }; filterAttrs = p: s: { }; mapAttrsToList = f: s: [ ]; mapAttrs' = f: s: { }; concatMapAttrs = f: s: { }; concatMapStrings = f: xs: ""; concatMapStringsSep = sep: f: xs: ""; foldr = f: init: xs: init; }; in [ (lib.genAttrs [ ] (k: k)) (lib.filterAttrs (k: v: true) { }) (lib.mapAttrsToList (k: v: k) { }) (lib.mapAttrs' (k: v: { name = k; value = v; }) { }) (lib.concatMapAttrs (k: v: { }) { }) (lib.concatMapStrings (x: x) [ ]) (lib.concatMapStringsSep "," (x: x) [ ]) (builtins.foldl' (a: b: a + b) 42 [ ]) (lib.foldr (a: b: a + b) 7 [ ]) (builtins.concatMap (x: [ x ]) [ ]) (builtins.filter (x: x > 0) [ ]) (builtins.any (x: x > 0) [ ]) (builtins.all (x: x > 0) [ ]) ]`,
+		},
+		{
+			name: "PERF201_singleton_string_concatStringsSep",
+			rule: "PERF201",
+			expr: `let lib = { concatStrings = builtins.concatStringsSep ""; }; name = "world"; in [ (builtins.concatStringsSep "," [ "hello-${name}" ]) (lib.concatStrings [ "plain" ]) ]`,
+		},
 	}
 
 	evalJSON := func(t *testing.T, expr string) string {
@@ -2045,6 +2060,30 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 	// PERF198: multi-element unique must NOT trigger PERF198
 	if diags := lintString(t, `lib.unique [ 1 2 ]`); hasRule(diags, "PERF198") {
 		t.Errorf("unexpected PERF198 on 2-element list: %+v", diags)
+	}
+
+	// PERF199: non-identity callback must NOT trigger PERF199
+	if diags := lintString(t, `builtins.concatMap (x: [ x x ]) xs`); hasRule(diags, "PERF199") {
+		t.Errorf("unexpected PERF199 on non-identity concatMap: %+v", diags)
+	}
+
+	// PERF201: non-string singleton element must NOT trigger PERF201
+	if diags := lintString(t, `builtins.concatStringsSep "," [ x ]`); hasRule(diags, "PERF201") {
+		t.Errorf("unexpected PERF201 on non-string ident: %+v", diags)
+	}
+
+	// PERF202: deprecated overrideDerivation and no-op overrides are advisory-only
+	if diags := lintString(t, `lib.overrideDerivation pkg (old: { a = 1; })`); !hasRule(diags, "PERF202") {
+		t.Errorf("expected PERF202 on lib.overrideDerivation, got %+v", diags)
+	}
+	if diags := lintString(t, `pkg.override { }`); !hasRule(diags, "PERF202") {
+		t.Errorf("expected PERF202 on pkg.override { }, got %+v", diags)
+	}
+	if diags := lintString(t, `pkg.overrideAttrs (_: { })`); !hasRule(diags, "PERF202") {
+		t.Errorf("expected PERF202 on pkg.overrideAttrs (_: { }), got %+v", diags)
+	}
+	if diags := lintString(t, `pkg.overrideAttrs (old: { doCheck = false; })`); hasRule(diags, "PERF202") {
+		t.Errorf("unexpected PERF202 on non-empty overrideAttrs: %+v", diags)
 	}
 }
 
