@@ -7,12 +7,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ryantm/nixperf/internal/absint"
+	"github.com/ryantm/nixperf/internal/closure"
 	"github.com/ryantm/nixperf/internal/compare"
 	"github.com/ryantm/nixperf/internal/complexity"
 	"github.com/ryantm/nixperf/internal/graph"
 	"github.com/ryantm/nixperf/internal/lint"
 	"github.com/ryantm/nixperf/internal/nixparse"
 	"github.com/ryantm/nixperf/internal/profile"
+	"github.com/ryantm/nixperf/internal/refactor"
 	"github.com/ryantm/nixperf/internal/superopt"
 )
 
@@ -315,6 +318,137 @@ func (s *Server) registerDefaultTools() {
 			"required": []string{"query"},
 		},
 	}, handleLookupRule)
+
+	s.registerTool(ToolDefinition{
+		Name:        "static_cost",
+		Description: "Run nixperf's fast static symbolic cost and strictness abstract interpreter on an inline Nix expression or filesystem paths (zero evaluator required), detecting O(N^2)/O(N^3)/O(2^N) complexity and WHNF thunk towers.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"expr": map[string]any{
+					"type":        "string",
+					"description": "Inline Nix expression to analyze statically.",
+				},
+				"paths": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
+					"description": "Nix file or directory paths to scan statically.",
+				},
+				"exclude": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
+					"description": "Optional directory or glob patterns to exclude.",
+				},
+				"format": map[string]any{
+					"type":        "string",
+					"enum":        []string{"llm", "json"},
+					"description": "Output format: llm or json (default: llm).",
+				},
+			},
+		},
+	}, handleStaticCost)
+
+	s.registerTool(ToolDefinition{
+		Name:        "drv_closure",
+		Description: "Inspect Nix derivation (.drv) closures via nix, iets (--dump-drvs), or pre-existing .drv files/dump directories to surface oversized drv.env bloat, duplicate content, critical-path depth, high fan-in choke points, and rebuild blast-radius simulations.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"expr": map[string]any{
+					"type":        "string",
+					"description": "Nix expression evaluating to a derivation.",
+				},
+				"file": map[string]any{
+					"type":        "string",
+					"description": "Nix file path evaluating to a derivation.",
+				},
+				"attr": map[string]any{
+					"type":        "string",
+					"description": "Optional attribute path inside file.",
+				},
+				"installable": map[string]any{
+					"type":        "string",
+					"description": "Flake installable (e.g. .#default).",
+				},
+				"evaluator": map[string]any{
+					"type":        "string",
+					"enum":        []string{"nix", "iets"},
+					"description": "Nix evaluator backend: nix or iets (default: nix).",
+				},
+				"drv_paths": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
+					"description": "Pre-existing .drv paths to inspect directly (skips evaluation).",
+				},
+				"dump_dir": map[string]any{
+					"type":        "string",
+					"description": "Pre-existing directory of dumped .drv files (skips evaluation).",
+				},
+				"blast_radius": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
+					"description": "Optional inputSrc patterns to simulate rebuild blast radius.",
+				},
+				"bloat_kb": map[string]any{
+					"type":        "integer",
+					"minimum":     1,
+					"description": "Threshold in KiB for flagging oversized drv.env values (default: 32).",
+				},
+				"top": map[string]any{
+					"type":        "integer",
+					"minimum":     1,
+					"description": "Maximum ranked items per summary table (default: 15).",
+				},
+				"max_nodes": map[string]any{
+					"type":        "integer",
+					"minimum":     1,
+					"description": "Maximum derivation nodes to render in mermaid format (default: 40).",
+				},
+				"impure": map[string]any{
+					"type":        "boolean",
+					"description": "Pass --impure to the evaluator.",
+				},
+				"format": map[string]any{
+					"type":        "string",
+					"enum":        []string{"llm", "json", "mermaid", "html"},
+					"description": "Output format: llm, json, mermaid, or html (default: llm).",
+				},
+			},
+		},
+	}, handleDrvClosure)
+
+	s.registerTool(ToolDefinition{
+		Name:        "structural_refactor",
+		Description: "Preview whole-file structural Nix refactors (capture-avoiding loop-invariant hoisting PERF112/PERF228 and parse consolidation PERF229) plus strictly advisory flake.lock .follows impact simulation (PERF078). Strictly dry-run and read-only — never writes files or modifies flake.nix.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"expr": map[string]any{
+					"type":        "string",
+					"description": "Inline Nix expression to preview structural refactors on.",
+				},
+				"paths": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
+					"description": "Nix file, directory, or flake.lock paths to analyze (strictly dry-run).",
+				},
+				"exclude": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
+					"description": "Optional directory or glob patterns to exclude.",
+				},
+				"flake_audit": map[string]any{
+					"type":        "boolean",
+					"description": "Include strictly advisory flake.lock .follows impact simulation (default: true).",
+				},
+				"format": map[string]any{
+					"type":        "string",
+					"enum":        []string{"llm", "json", "text"},
+					"description": "Output format: llm, json, or text (default: llm).",
+				},
+			},
+		},
+	}, handleStructuralRefactor)
 }
 
 // --- Tool 1: lint_code ---
@@ -829,6 +963,224 @@ func handleLookupRule(_ context.Context, raw json.RawMessage) (string, error) {
 		return b.String(), nil
 	default:
 		return "", fmt.Errorf("invalid format %q (expected llm or json)", args.Format)
+	}
+}
+
+// --- Tool 9: static_cost ---
+
+type staticCostArgs struct {
+	Expr    string   `json:"expr"`
+	Paths   []string `json:"paths"`
+	Exclude []string `json:"exclude"`
+	Format  string   `json:"format"`
+}
+
+func handleStaticCost(_ context.Context, raw json.RawMessage) (string, error) {
+	var args staticCostArgs
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return "", fmt.Errorf("invalid static_cost arguments: %w", err)
+	}
+	if strings.TrimSpace(args.Expr) == "" && len(args.Paths) == 0 {
+		return "", fmt.Errorf("static_cost requires either `expr` or `paths`")
+	}
+
+	var rep *absint.Report
+	if strings.TrimSpace(args.Expr) != "" {
+		start := time.Now()
+		fr, err := absint.AnalyzeExpr(args.Expr)
+		if err != nil {
+			return "", err
+		}
+		rep = &absint.Report{
+			FilesScanned: 1,
+			BytesScanned: int64(len(args.Expr)),
+			ParseErrors:  fr.ParseErrors,
+			Duration:     time.Since(start),
+			Files:        []absint.FileCostReport{*fr},
+			Findings:     fr.Findings,
+		}
+	} else {
+		var err error
+		rep, err = absint.AnalyzePaths(args.Paths, args.Exclude)
+		if err != nil {
+			return "", err
+		}
+	}
+
+	switch normalizeFormat(args.Format, "llm") {
+	case "llm":
+		return absint.FormatLLM(rep), nil
+	case "json":
+		return absint.FormatJSON(rep)
+	default:
+		return "", fmt.Errorf("invalid format %q (expected llm or json)", args.Format)
+	}
+}
+
+// --- Tool 10: drv_closure ---
+
+type drvClosureArgs struct {
+	Expr        string   `json:"expr"`
+	File        string   `json:"file"`
+	Attr        string   `json:"attr"`
+	Installable string   `json:"installable"`
+	Evaluator   string   `json:"evaluator"`
+	DrvPaths    []string `json:"drv_paths"`
+	DumpDir     string   `json:"dump_dir"`
+	BlastRadius []string `json:"blast_radius"`
+	BloatKB     int      `json:"bloat_kb"`
+	Top         int      `json:"top"`
+	MaxNodes    int      `json:"max_nodes"`
+	Impure      bool     `json:"impure"`
+	Format      string   `json:"format"`
+}
+
+func handleDrvClosure(ctx context.Context, raw json.RawMessage) (string, error) {
+	var args drvClosureArgs
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return "", fmt.Errorf("invalid drv_closure arguments: %w", err)
+	}
+	if strings.TrimSpace(args.Expr) == "" &&
+		strings.TrimSpace(args.File) == "" &&
+		strings.TrimSpace(args.Installable) == "" &&
+		len(args.DrvPaths) == 0 &&
+		strings.TrimSpace(args.DumpDir) == "" {
+		return "", fmt.Errorf("drv_closure requires one of `expr`, `file`, `installable`, `drv_paths`, or `dump_dir`")
+	}
+
+	evalKind := strings.ToLower(strings.TrimSpace(args.Evaluator))
+	if evalKind == "" {
+		evalKind = "nix"
+	}
+	if evalKind != "nix" && evalKind != "iets" {
+		return "", fmt.Errorf("invalid evaluator %q (expected nix or iets)", args.Evaluator)
+	}
+	if args.BloatKB < 0 {
+		return "", fmt.Errorf("bloat_kb must be non-negative (got %d)", args.BloatKB)
+	}
+	if args.Top < 0 {
+		return "", fmt.Errorf("top must be non-negative (got %d)", args.Top)
+	}
+	if args.MaxNodes < 0 {
+		return "", fmt.Errorf("max_nodes must be non-negative (got %d)", args.MaxNodes)
+	}
+
+	var changedSources []string
+	for _, pat := range args.BlastRadius {
+		pat = strings.TrimSpace(pat)
+		if pat != "" {
+			changedSources = append(changedSources, pat)
+		}
+	}
+
+	rep, err := closure.Inspect(ctx, closure.Options{
+		Evaluator:         evalKind,
+		Expr:              args.Expr,
+		File:              args.File,
+		Attr:              args.Attr,
+		Installable:       args.Installable,
+		DrvPaths:          args.DrvPaths,
+		DumpDir:           args.DumpDir,
+		Impure:            args.Impure,
+		OversizedEnvBytes: args.BloatKB * 1024,
+		TopN:              args.Top,
+		ChangedSources:    changedSources,
+	})
+	if err != nil {
+		return "", err
+	}
+	if len(changedSources) > 0 && rep.Simulation == nil && rep.Graph != nil {
+		rep.Simulation = closure.SimulateBlastRadius(rep.Graph, changedSources)
+	}
+
+	switch normalizeFormat(args.Format, "llm") {
+	case "llm":
+		return closure.FormatLLM(rep), nil
+	case "json":
+		return closure.FormatJSON(rep)
+	case "mermaid", "mmd":
+		return closure.FormatMermaid(rep, args.MaxNodes), nil
+	case "html":
+		return closure.FormatHTML(rep), nil
+	default:
+		return "", fmt.Errorf("invalid format %q (expected llm, json, mermaid, or html)", args.Format)
+	}
+}
+
+// --- Tool 11: structural_refactor ---
+
+type structuralRefactorArgs struct {
+	Expr       string   `json:"expr"`
+	Paths      []string `json:"paths"`
+	Exclude    []string `json:"exclude"`
+	FlakeAudit *bool    `json:"flake_audit"`
+	Format     string   `json:"format"`
+}
+
+func handleStructuralRefactor(_ context.Context, raw json.RawMessage) (string, error) {
+	var args structuralRefactorArgs
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return "", fmt.Errorf("invalid structural_refactor arguments: %w", err)
+	}
+	if strings.TrimSpace(args.Expr) == "" && len(args.Paths) == 0 {
+		return "", fmt.Errorf("structural_refactor requires either `expr` or `paths`")
+	}
+
+	var rep *refactor.Report
+	if strings.TrimSpace(args.Expr) != "" {
+		start := time.Now()
+		src := []byte(args.Expr)
+		newSrc, changes, err := refactor.RefactorSource("<expr>", src)
+		if err != nil {
+			return "", err
+		}
+		rep = &refactor.Report{
+			FilesScanned: 1,
+			Applied:      false,
+			DryRun:       true,
+			DurationMs:   float64(time.Since(start).Microseconds()) / 1000.0,
+			Files:        []refactor.FileRefactor{},
+		}
+		if len(changes) > 0 && string(newSrc) != string(src) {
+			rep.FilesChanged = 1
+			rep.TotalChanges = len(changes)
+			rep.Files = append(rep.Files, refactor.FileRefactor{
+				Path:       "<expr>",
+				Changes:    changes,
+				Diff:       lint.UnifiedDiff("<expr>", src, newSrc),
+				Applied:    false,
+				Original:   string(src),
+				Refactored: string(newSrc),
+			})
+		}
+	} else {
+		flakeAudit := true
+		if args.FlakeAudit != nil {
+			flakeAudit = *args.FlakeAudit
+		}
+		var err error
+		// Strictly dry-run and advisory-only: NEVER writes files or mutates flake.nix.
+		rep, err = refactor.Run(refactor.Options{
+			Paths:             args.Paths,
+			Excludes:          args.Exclude,
+			Apply:             false,
+			DryRun:            true,
+			IncludeFlakeAudit: flakeAudit,
+		})
+		if err != nil {
+			return "", err
+		}
+	}
+
+	switch normalizeFormat(args.Format, "llm") {
+	case "llm":
+		return refactor.FormatLLM(rep), nil
+	case "json":
+		return refactor.FormatJSON(rep)
+	case "text":
+		return refactor.FormatText(rep), nil
+	default:
+		return "", fmt.Errorf("invalid format %q (expected llm, json, or text)", args.Format)
 	}
 }
 

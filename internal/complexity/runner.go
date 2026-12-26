@@ -1,13 +1,10 @@
 package complexity
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -15,21 +12,22 @@ import (
 
 	"github.com/ryantm/nixperf/internal/lint"
 	"github.com/ryantm/nixperf/internal/profile"
+	"github.com/ryantm/nixperf/internal/report"
 )
 
 // Options configures a deterministic empirical asymptotic complexity sweep.
 type Options struct {
-	Expr         string // Nix function of N: e.g. `n: ...`
-	File         string // Nix file evaluating to a function of N (or attrset if Attr is set)
-	Attr         string // optional attribute inside File
-	Installable  string // optional flake installable evaluating to a function of N
-	Evaluator    string // "nix" (default) or "iets"
-	Sizes        []int  // input sizes to sweep (default [20, 40, 80, 160])
-	Strict       bool   // pass --strict to nix-instantiate / iets eval (default true)
-	Impure       bool
-	TopN         int
-	WorkDir      string
-	Timeout      time.Duration
+	Expr        string // Nix function of N: e.g. `n: ...`
+	File        string // Nix file evaluating to a function of N (or attrset if Attr is set)
+	Attr        string // optional attribute inside File
+	Installable string // optional flake installable evaluating to a function of N
+	Evaluator   string // "nix" (default) or "iets"
+	Sizes       []int  // input sizes to sweep (default [20, 40, 80, 160])
+	Strict      bool   // pass --strict to nix-instantiate / iets eval (default true)
+	Impure      bool
+	TopN        int
+	WorkDir     string
+	Timeout     time.Duration
 }
 
 // MetricScaling holds scaling analysis for a single global Nix evaluator metric.
@@ -60,16 +58,16 @@ type PrimOpScaling struct {
 
 // Report is the complete empirical asymptotic complexity analysis output.
 type Report struct {
-	Target              string            `json:"target"`
-	Evaluator           string            `json:"evaluator,omitempty"`
-	Sizes               []int             `json:"sizes"`
-	OverallBigO         string            `json:"overall_big_o"`
-	HasSuperlinear      bool              `json:"has_superlinear"`
-	GlobalMetrics       []MetricScaling   `json:"global_metrics"`
-	SuperlinearFuncs    []FunctionScaling `json:"superlinear_functions"`
-	TopFunctions        []FunctionScaling `json:"top_functions"`
-	SuperlinearPrimOps  []PrimOpScaling   `json:"superlinear_primops,omitempty"`
-	DurationMs          float64           `json:"duration_ms"`
+	Target             string            `json:"target"`
+	Evaluator          string            `json:"evaluator,omitempty"`
+	Sizes              []int             `json:"sizes"`
+	OverallBigO        string            `json:"overall_big_o"`
+	HasSuperlinear     bool              `json:"has_superlinear"`
+	GlobalMetrics      []MetricScaling   `json:"global_metrics"`
+	SuperlinearFuncs   []FunctionScaling `json:"superlinear_functions"`
+	TopFunctions       []FunctionScaling `json:"top_functions"`
+	SuperlinearPrimOps []PrimOpScaling   `json:"superlinear_primops,omitempty"`
+	DurationMs         float64           `json:"duration_ms"`
 }
 
 // Run executes the Nix target across all Sizes, collects exact NIX_SHOW_STATS + NIX_COUNT_CALLS
@@ -101,10 +99,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		defer cancel()
 	}
 
-	evalKind := strings.ToLower(strings.TrimSpace(opts.Evaluator))
-	if evalKind != "iets" {
-		evalKind = "nix"
-	}
+	evalKind := profile.NormalizeEvaluator(opts.Evaluator)
 
 	statsPerSize := make([]*profile.NixStats, len(sizes))
 	ietsPerSize := make([]*profile.IetsStats, len(sizes))
@@ -226,6 +221,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	}
 
 	var allFuncs []FunctionScaling
+	lineCache := make(map[string][]string)
 	for _, fs := range fnMap {
 		maxC := int64(fs.counts[len(fs.counts)-1])
 		if maxC < 5 {
@@ -250,7 +246,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			Name:     fs.name,
 			MaxCount: maxC,
 			Fit:      fit,
-			Snippet:  readSourceLine(fs.file, fs.line),
+			Snippet:  report.TruncateLine(report.ReadSourceLine(lineCache, fs.file, fs.line), 120),
 		}
 		allFuncs = append(allFuncs, entry)
 		if fit.Superlinear {
@@ -321,79 +317,22 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 }
 
 func evalAtSize(ctx context.Context, opts Options, evalKind string, n int) (*profile.NixStats, *profile.IetsStats, float64, error) {
-	if evalKind == "iets" {
-		return evalAtSizeIets(ctx, opts, n)
+	eo := profile.EvalStatsOptions{
+		Evaluator:  evalKind,
+		Strict:     opts.Strict,
+		Impure:     opts.Impure,
+		CountCalls: true,
+		WorkDir:    opts.WorkDir,
 	}
-	tmpDir, err := os.MkdirTemp("", "nixperf-complexity-*")
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	defer os.RemoveAll(tmpDir)
-	statsPath := filepath.Join(tmpDir, "stats.json")
 
-	var cmd *exec.Cmd
 	if opts.Installable != "" {
-		args := []string{"eval", "--no-eval-cache", "--apply", fmt.Sprintf("f: f %d", n)}
-		if opts.Impure {
-			args = append(args, "--impure")
+		if evalKind == "iets" {
+			return nil, nil, 0, fmt.Errorf("iets complexity currently supports -expr or -file (installable --apply is Nix-only)")
 		}
-		args = append(args, opts.Installable)
-		cmd = exec.CommandContext(ctx, "nix", args...)
-	} else {
-		var evalExpr string
-		if opts.Expr != "" {
-			evalExpr = fmt.Sprintf("(%s) %d", opts.Expr, n)
-		} else if opts.File != "" {
-			abs, err := filepath.Abs(opts.File)
-			if err != nil {
-				abs = opts.File
-			}
-			base := fmt.Sprintf("(import %s)", abs)
-			if opts.Attr != "" {
-				base = fmt.Sprintf("(%s.%s)", base, opts.Attr)
-			}
-			evalExpr = fmt.Sprintf("(%s) %d", base, n)
-		} else {
-			return nil, nil, 0, fmt.Errorf("provide -expr, -file, or an installable")
-		}
-		args := []string{"--eval", "--option", "eval-cache", "false"}
-		if opts.Strict {
-			args = append(args, "--strict")
-		}
-		args = append(args, "-E", evalExpr)
-		cmd = exec.CommandContext(ctx, "nix-instantiate", args...)
-	}
-
-	cmd.Dir = opts.WorkDir
-	cmd.Env = append(os.Environ(),
-		"NIX_SHOW_STATS=1",
-		"NIX_COUNT_CALLS=1",
-		"NIX_SHOW_STATS_PATH="+statsPath,
-	)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-
-	t0 := time.Now()
-	if err := cmd.Run(); err != nil {
-		return nil, nil, 0, fmt.Errorf("%v: %s", err, strings.TrimSpace(stderr.String()))
-	}
-	wallMs := float64(time.Since(t0).Microseconds()) / 1000.0
-
-	raw, err := os.ReadFile(statsPath)
-	if err != nil {
-		return nil, nil, wallMs, err
-	}
-	st, err := profile.ParseNixStats(raw)
-	if err != nil {
-		return nil, nil, wallMs, err
-	}
-	return st, nil, wallMs, nil
-}
-
-func evalAtSizeIets(ctx context.Context, opts Options, n int) (*profile.NixStats, *profile.IetsStats, float64, error) {
-	var evalExpr string
-	if opts.Expr != "" {
-		evalExpr = fmt.Sprintf("(%s) %d", opts.Expr, n)
+		eo.Installable = opts.Installable
+		eo.Apply = fmt.Sprintf("f: f %d", n)
+	} else if opts.Expr != "" {
+		eo.Expr = fmt.Sprintf("(%s) %d", opts.Expr, n)
 	} else if opts.File != "" {
 		abs, err := filepath.Abs(opts.File)
 		if err != nil {
@@ -403,39 +342,20 @@ func evalAtSizeIets(ctx context.Context, opts Options, n int) (*profile.NixStats
 		if opts.Attr != "" {
 			base = fmt.Sprintf("(%s.%s)", base, opts.Attr)
 		}
-		evalExpr = fmt.Sprintf("(%s) %d", base, n)
-	} else if opts.Installable != "" {
-		return nil, nil, 0, fmt.Errorf("iets complexity currently supports -expr or -file (installable --apply is Nix-only)")
+		eo.Expr = fmt.Sprintf("(%s) %d", base, n)
 	} else {
-		return nil, nil, 0, fmt.Errorf("provide -expr or -file")
+		return nil, nil, 0, fmt.Errorf("provide -expr, -file, or an installable")
 	}
 
-	args := []string{"eval", "--no-cache", "--workers", "1"}
-	if opts.Strict {
-		args = append(args, "--strict")
+	res, err := profile.EvalStats(ctx, eo)
+	if err != nil {
+		wallMs := 0.0
+		if res != nil {
+			wallMs = res.WallMs
+		}
+		return nil, nil, wallMs, err
 	}
-	if opts.Impure {
-		args = append(args, "--impure")
-	}
-	args = append(args, "-E", evalExpr)
-
-	cmd := exec.CommandContext(ctx, "iets", args...)
-	cmd.Dir = opts.WorkDir
-	cmd.Env = append(os.Environ(), "IETS_STATS=1", "IETS_PROGRESS=0")
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-
-	t0 := time.Now()
-	if err := cmd.Run(); err != nil {
-		return nil, nil, 0, fmt.Errorf("%v: %s", err, strings.TrimSpace(stderr.String()))
-	}
-	wallMs := float64(time.Since(t0).Microseconds()) / 1000.0
-
-	ist, synth := profile.ParseIetsStats(stderr.Bytes())
-	if ist == nil {
-		return nil, nil, wallMs, fmt.Errorf("failed to parse IETS_STATS output")
-	}
-	return synth, ist, wallMs, nil
+	return res.NixStats, res.IetsStats, res.WallMs, nil
 }
 
 func attachStaticLintHints(funcs []FunctionScaling) {
@@ -459,25 +379,6 @@ func attachStaticLintHints(funcs []FunctionScaling) {
 			}
 		}
 	}
-}
-
-func readSourceLine(file string, line int) string {
-	if file == "" || line <= 0 || strings.HasPrefix(file, "«") {
-		return ""
-	}
-	raw, err := os.ReadFile(file)
-	if err != nil {
-		return ""
-	}
-	lines := strings.Split(string(raw), "\n")
-	if line > len(lines) {
-		return ""
-	}
-	s := strings.TrimSpace(lines[line-1])
-	if len(s) > 120 {
-		s = s[:117] + "..."
-	}
-	return s
 }
 
 func describeTarget(opts Options) string {
@@ -589,9 +490,5 @@ func formatForecast(v float64) string {
 
 // FormatJSON renders Report as indented JSON.
 func FormatJSON(rep *Report) (string, error) {
-	raw, err := json.MarshalIndent(rep, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	return string(raw) + "\n", nil
+	return report.MarshalJSON(rep)
 }

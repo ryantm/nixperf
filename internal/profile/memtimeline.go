@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -35,6 +36,7 @@ type memSampler struct {
 	stopOnce sync.Once
 	stopCh   chan struct{}
 	doneCh   chan struct{}
+	live     *liveMonitor
 
 	// Written only by the sampler goroutine before closing doneCh; read only after <-doneCh.
 	samples []MemSample
@@ -42,6 +44,10 @@ type memSampler struct {
 }
 
 func startMemSampler(pid int, start time.Time, interval time.Duration) *memSampler {
+	return startMemSamplerWithLive(pid, start, interval, nil)
+}
+
+func startMemSamplerWithLive(pid int, start time.Time, interval time.Duration, liveWriter io.Writer) *memSampler {
 	if interval <= 0 {
 		interval = defaultMemSampleInterval
 	}
@@ -52,6 +58,7 @@ func startMemSampler(pid int, start time.Time, interval time.Duration) *memSampl
 		procPath: fmt.Sprintf("/proc/%d/status", pid),
 		stopCh:   make(chan struct{}),
 		doneCh:   make(chan struct{}),
+		live:     startLiveMonitor(liveWriter, defaultLiveEmitInterval),
 	}
 	if pid <= 0 {
 		close(s.doneCh)
@@ -110,6 +117,10 @@ func (s *memSampler) sampleOnce() bool {
 		ElapsedMs: elapsedMs,
 		RSSBytes:  vmRSS,
 	})
+	if s.live != nil {
+		rate := memoryGrowthRateMiBPerSec(s.samples)
+		s.live.Publish(time.Since(s.start), vmRSS, s.peakRSS, rate)
+	}
 	return true
 }
 
@@ -137,6 +148,9 @@ func (s *memSampler) Stop() ([]MemSample, int64) {
 		close(s.stopCh)
 	})
 	<-s.doneCh
+	if s.live != nil {
+		s.live.Stop()
+	}
 	if len(s.samples) == 0 {
 		return nil, s.peakRSS
 	}

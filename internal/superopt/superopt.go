@@ -1,13 +1,10 @@
 package superopt
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -16,6 +13,7 @@ import (
 	"github.com/ryantm/nixperf/internal/lint"
 	"github.com/ryantm/nixperf/internal/nixparse"
 	"github.com/ryantm/nixperf/internal/profile"
+	"github.com/ryantm/nixperf/internal/report"
 )
 
 // Options configures E-Graph superoptimization over expressions or files.
@@ -456,11 +454,16 @@ func verifyAndBenchmark(ctx context.Context, prelude, orig, opt, target string) 
 		if ietsErr != nil {
 			bc.IetsEquivalenceErr = "iets not found on PATH"
 		} else {
-			out, err := exec.CommandContext(ctx, "iets", "eval", "--strict", "-E", eqExpr).Output()
+			res, err := profile.EvalStats(ctx, profile.EvalStatsOptions{
+				Evaluator: "iets",
+				Expr:      eqExpr,
+				Strict:    true,
+				NoStats:   true,
+			})
 			if err != nil {
 				bc.IetsEquivalenceErr = fmt.Sprintf("iets eval failed: %v", err)
-			} else if strings.TrimSpace(string(out)) != "true" {
-				bc.IetsEquivalenceErr = fmt.Sprintf("iets semantic mismatch: orig == opt evaluated to %q", strings.TrimSpace(string(out)))
+			} else if strings.TrimSpace(string(res.Stdout)) != "true" {
+				bc.IetsEquivalenceErr = fmt.Sprintf("iets semantic mismatch: orig == opt evaluated to %q", strings.TrimSpace(string(res.Stdout)))
 			} else {
 				bc.IetsVerified = true
 			}
@@ -477,13 +480,18 @@ func verifyAndBenchmark(ctx context.Context, prelude, orig, opt, target string) 
 	}
 
 	// 1. Differential semantic equality check on Nix
-	out, err := exec.CommandContext(ctx, "nix-instantiate", "--eval", "--strict", "-E", eqExpr).Output()
+	eqRes, err := profile.EvalStats(ctx, profile.EvalStatsOptions{
+		Evaluator: "nix",
+		Expr:      eqExpr,
+		Strict:    true,
+		NoStats:   true,
+	})
 	if err != nil {
 		bc.EquivalenceErr = fmt.Sprintf("eval failed: %v", err)
 		return bc
 	}
-	if strings.TrimSpace(string(out)) != "true" {
-		bc.EquivalenceErr = fmt.Sprintf("semantic mismatch: orig == opt evaluated to %q", strings.TrimSpace(string(out)))
+	if strings.TrimSpace(string(eqRes.Stdout)) != "true" {
+		bc.EquivalenceErr = fmt.Sprintf("semantic mismatch: orig == opt evaluated to %q", strings.TrimSpace(string(eqRes.Stdout)))
 		return bc
 	}
 	if target == egraph.TargetIets && ietsErr == nil && !bc.IetsVerified {
@@ -497,51 +505,31 @@ func verifyAndBenchmark(ctx context.Context, prelude, orig, opt, target string) 
 	bc.Verified = true
 
 	// 2. Measure NIX_SHOW_STATS for orig vs opt
-	stOrig, err1 := runNixStats(ctx, wrap(orig))
-	stOpt, err2 := runNixStats(ctx, wrap(opt))
-	if err1 != nil || err2 != nil || stOrig == nil || stOpt == nil {
+	origRes, err1 := profile.EvalStats(ctx, profile.EvalStatsOptions{
+		Evaluator: "nix",
+		Expr:      wrap(orig),
+		Strict:    true,
+	})
+	optRes, err2 := profile.EvalStats(ctx, profile.EvalStatsOptions{
+		Evaluator: "nix",
+		Expr:      wrap(opt),
+		Strict:    true,
+	})
+	if err1 != nil || err2 != nil || origRes.NixStats == nil || optRes.NixStats == nil {
 		return bc
 	}
+	stOrig, stOpt := origRes.NixStats, optRes.NixStats
 	bc.OrigValues, bc.OptValues = stOrig.Values.Number, stOpt.Values.Number
-	bc.ValuesDeltaPct = pctDelta(bc.OrigValues, bc.OptValues)
+	bc.ValuesDeltaPct = report.PctDelta(float64(bc.OrigValues), float64(bc.OptValues))
 	bc.OrigEnvs, bc.OptEnvs = stOrig.Envs.Number, stOpt.Envs.Number
-	bc.EnvsDeltaPct = pctDelta(bc.OrigEnvs, bc.OptEnvs)
+	bc.EnvsDeltaPct = report.PctDelta(float64(bc.OrigEnvs), float64(bc.OptEnvs))
 	bc.OrigCalls, bc.OptCalls = stOrig.NrFunctionCalls, stOpt.NrFunctionCalls
-	bc.CallsDeltaPct = pctDelta(bc.OrigCalls, bc.OptCalls)
+	bc.CallsDeltaPct = report.PctDelta(float64(bc.OrigCalls), float64(bc.OptCalls))
 	bc.OrigListElems, bc.OptListElems = stOrig.List.Elements, stOpt.List.Elements
-	bc.ListDeltaPct = pctDelta(bc.OrigListElems, bc.OptListElems)
+	bc.ListDeltaPct = report.PctDelta(float64(bc.OrigListElems), float64(bc.OptListElems))
 	bc.OrigGCBytes, bc.OptGCBytes = stOrig.GC.TotalBytes, stOpt.GC.TotalBytes
-	bc.GCDeltaPct = pctDelta(bc.OrigGCBytes, bc.OptGCBytes)
+	bc.GCDeltaPct = report.PctDelta(float64(bc.OrigGCBytes), float64(bc.OptGCBytes))
 	return bc
-}
-
-func runNixStats(ctx context.Context, expr string) (*profile.NixStats, error) {
-	tmpDir, err := os.MkdirTemp("", "nixperf-superopt-*")
-	if err != nil {
-		return nil, err
-	}
-	defer os.RemoveAll(tmpDir)
-	statsPath := filepath.Join(tmpDir, "stats.json")
-
-	cmd := exec.CommandContext(ctx, "nix-instantiate", "--eval", "--strict", "-E", expr)
-	cmd.Env = append(os.Environ(), "NIX_SHOW_STATS=1", "NIX_SHOW_STATS_PATH="+statsPath)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return nil, err
-	}
-	raw, err := os.ReadFile(statsPath)
-	if err != nil {
-		return nil, err
-	}
-	return profile.ParseNixStats(raw)
-}
-
-func pctDelta(before, after int64) float64 {
-	if before == 0 {
-		return 0
-	}
-	return 100.0 * float64(after-before) / float64(before)
 }
 
 // FormatLLM renders a concise, structured Markdown report for LLMs and developers.
@@ -644,9 +632,5 @@ func FormatText(rep *Report, explain bool) string {
 
 // FormatJSON renders Report as indented JSON.
 func FormatJSON(rep *Report) (string, error) {
-	raw, err := json.MarshalIndent(rep, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	return string(raw) + "\n", nil
+	return report.MarshalJSON(rep)
 }

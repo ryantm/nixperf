@@ -1,10 +1,11 @@
 package graph
 
 import (
-	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
+
+	"github.com/ryantm/nixperf/internal/report"
 )
 
 // FormatJSON returns a pretty-printed JSON representation of Report.
@@ -12,11 +13,7 @@ func FormatJSON(rep *Report) (string, error) {
 	if rep == nil {
 		return "{}\n", nil
 	}
-	raw, err := json.MarshalIndent(rep, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	return string(raw) + "\n", nil
+	return report.MarshalJSON(rep)
 }
 
 // FormatLLM renders a crisp, token-efficient Markdown report tailored for LLM consumption.

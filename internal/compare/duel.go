@@ -2,12 +2,12 @@ package compare
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/ryantm/nixperf/internal/profile"
+	"github.com/ryantm/nixperf/internal/report"
 	"github.com/ryantm/nixperf/internal/stats"
 )
 
@@ -428,11 +428,7 @@ func FormatDuelLLM(d *DuelResult) string {
 
 // FormatDuelJSON serializes DuelResult as indented JSON.
 func FormatDuelJSON(d *DuelResult) (string, error) {
-	raw, err := json.MarshalIndent(d, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	return string(raw) + "\n", nil
+	return report.MarshalJSON(d)
 }
 
 func filterOutFlag(args []string, flag string) []string {

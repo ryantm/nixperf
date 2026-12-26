@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,29 +15,32 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ryantm/nixperf/internal/stats"
 )
 
 // Options configures a Nix evaluation profiling session.
 type Options struct {
-	Expr          string   // --expr
-	File          string   // --file
-	Installable   string   // e.g. .#packages.x86_64-linux.default
-	ExtraNixArgs  []string // extra flags passed to `nix eval` / `nix-instantiate` / `iets eval`
-	Evaluator     string   // "nix" (default) or "iets"
-	ProfileMode   string   // for iets: "eval" (default) or "alloc"
-	Instantiate   bool     // use `nix-instantiate` instead of `nix eval`
-	UseEvalCache  bool     // default false (passes --no-eval-cache)
-	Impure        bool     // pass --impure
-	Freq          int      // sampling frequency Hz (default 99; 0 = every call)
-	AutoResample  bool     // if fast eval yields < 10 samples at Freq>0, resample at Freq=0 for attribution
-	TraceCalls    bool     // pass --trace-function-calls for exact nanosecond call timing
-	TraceIFD      bool     // pass --option trace-import-from-derivation true (default true)
-	Runs          int      // number of measured runs (default 1)
-	Warmup        int      // number of warmup runs (default 0)
-	TopN          int      // number of hotspots to include (default 15)
-	WorkDir       string   // working directory (default cwd)
-	SaveRawDir    string   // optional directory to save raw stats.json / profile.folded / stderr.log
-	Timeout       time.Duration
+	Expr         string   // --expr
+	File         string   // --file
+	Installable  string   // e.g. .#packages.x86_64-linux.default
+	ExtraNixArgs []string // extra flags passed to `nix eval` / `nix-instantiate` / `iets eval`
+	Evaluator    string   // "nix" (default) or "iets"
+	ProfileMode  string   // for iets: "eval" (default) or "alloc"
+	Instantiate  bool     // use `nix-instantiate` instead of `nix eval`
+	UseEvalCache bool     // default false (passes --no-eval-cache)
+	Impure       bool     // pass --impure
+	Freq         int      // sampling frequency Hz (default 99; 0 = every call)
+	AutoResample bool     // if fast eval yields < 10 samples at Freq>0, resample at Freq=0 for attribution
+	TraceCalls   bool     // pass --trace-function-calls for exact nanosecond call timing
+	TraceIFD     bool     // pass --option trace-import-from-derivation true (default true)
+	Runs         int      // number of measured runs (default 1)
+	Warmup       int      // number of warmup runs (default 0)
+	TopN         int      // number of hotspots to include (default 15)
+	WorkDir      string   // working directory (default cwd)
+	SaveRawDir   string   // optional directory to save raw stats.json / profile.folded / stderr.log
+	Timeout      time.Duration
+	LiveWriter   io.Writer `json:"-"` // optional writer for ~10 Hz ANSI live RSS/elapsed progress updates
 }
 
 // RunSummary captures headline numbers for one measured run (used when Runs > 1).
@@ -64,18 +68,18 @@ type MultiRunStats struct {
 
 // ProfileResult is the complete structured profiling output (serializable to JSON for LLM loops & `compare`).
 type ProfileResult struct {
-	SchemaVersion string             `json:"schema_version"`
-	Timestamp     string             `json:"timestamp"`
-	Evaluator     string             `json:"evaluator,omitempty"`
-	NixVersion    string             `json:"nix_version"`
-	Command       []string           `json:"command"`
-	WorkDir       string             `json:"work_dir"`
-	ExitCode      int                `json:"exit_code"`
-	WallMs        float64            `json:"wall_ms"`
-	Process       ProcessMetrics     `json:"process"`
-	NixStats      *NixStats          `json:"nix_stats,omitempty"`
-	IetsStats     *IetsStats         `json:"iets_stats,omitempty"`
-	Derived       DerivedStats       `json:"derived"`
+	SchemaVersion  string              `json:"schema_version"`
+	Timestamp      string              `json:"timestamp"`
+	Evaluator      string              `json:"evaluator,omitempty"`
+	NixVersion     string              `json:"nix_version"`
+	Command        []string            `json:"command"`
+	WorkDir        string              `json:"work_dir"`
+	ExitCode       int                 `json:"exit_code"`
+	WallMs         float64             `json:"wall_ms"`
+	Process        ProcessMetrics      `json:"process"`
+	NixStats       *NixStats           `json:"nix_stats,omitempty"`
+	IetsStats      *IetsStats          `json:"iets_stats,omitempty"`
+	Derived        DerivedStats        `json:"derived"`
 	Flamegraph     *FlamegraphSummary  `json:"flamegraph,omitempty"`
 	CallTrace      *CallTraceSummary   `json:"call_trace,omitempty"`
 	NixOSModules   *NixOSModuleSummary `json:"nixos_modules,omitempty"`
@@ -84,9 +88,9 @@ type ProfileResult struct {
 	Anomalies      []Anomaly           `json:"anomalies"`
 	MemoCandidates []MemoCandidate     `json:"memo_candidates,omitempty"`
 	MultiRun       *MultiRunStats      `json:"multi_run,omitempty"`
-	StdoutPreview string             `json:"stdout_preview,omitempty"`
-	StdoutHash    string             `json:"stdout_hash,omitempty"`
-	StderrPreview string             `json:"stderr_preview,omitempty"`
+	StdoutPreview  string              `json:"stdout_preview,omitempty"`
+	StdoutHash     string              `json:"stdout_hash,omitempty"`
+	StderrPreview  string              `json:"stderr_preview,omitempty"`
 }
 
 // Run executes the Nix evaluation under instrumentation and produces a ProfileResult.
@@ -112,7 +116,7 @@ func Run(ctx context.Context, opts Options) (*ProfileResult, error) {
 		defer cancel()
 	}
 
-	evalKind := normalizeEvaluator(opts.Evaluator)
+	evalKind := NormalizeEvaluator(opts.Evaluator)
 	var nixVer string
 	if evalKind == "iets" {
 		nixVer = detectIetsVersion(ctx)
@@ -128,8 +132,10 @@ func Run(ctx context.Context, opts Options) (*ProfileResult, error) {
 	}
 
 	// Warmup runs (discarded)
+	warmupOpts := opts
+	warmupOpts.LiveWriter = nil
 	for i := 0; i < opts.Warmup; i++ {
-		if _, err := execSingle(opts, opts.Freq, false); err != nil {
+		if _, err := execSingle(warmupOpts, opts.Freq, false); err != nil {
 			return nil, fmt.Errorf("warmup run %d failed: %w", i+1, err)
 		}
 	}
@@ -154,13 +160,12 @@ func Run(ctx context.Context, opts Options) (*ProfileResult, error) {
 		sort.Slice(sorted, func(i, j int) bool { return sorted[i].WallMs < sorted[j].WallMs })
 		chosen = sorted[len(sorted)/2]
 
-		var walls, cpus []float64
-		var rsses []int64
+		var walls, cpus, rsses []float64
 		var indiv []RunSummary
 		for _, r := range results {
 			walls = append(walls, r.WallMs)
 			cpus = append(cpus, r.Derived.EvalCPUMs)
-			rsses = append(rsses, r.Process.PeakRSSBytes)
+			rsses = append(rsses, float64(r.Process.PeakRSSBytes))
 			indiv = append(indiv, RunSummary{
 				WallMs:       r.WallMs,
 				UserCPUMs:    r.Process.UserCPUMs,
@@ -170,18 +175,18 @@ func Run(ctx context.Context, opts Options) (*ProfileResult, error) {
 				EvalCPUMs:    r.Derived.EvalCPUMs,
 			})
 		}
-		sort.Float64s(walls)
-		sort.Float64s(cpus)
-		sort.Slice(rsses, func(i, j int) bool { return rsses[i] < rsses[j] })
+		wallSummary := stats.Summary(walls)
+		cpuSummary := stats.Summary(cpus)
+		rssSummary := stats.Summary(rsses)
 		chosen.MultiRun = &MultiRunStats{
 			Runs:           len(results),
-			MedianWallMs:   medianFloat(walls),
-			MinWallMs:      walls[0],
-			MaxWallMs:      walls[len(walls)-1],
-			MedianPeakRSS:  medianInt64(rsses),
-			MinPeakRSS:     rsses[0],
-			MaxPeakRSS:     rsses[len(rsses)-1],
-			MedianEvalCPU:  medianFloat(cpus),
+			MedianWallMs:   wallSummary.Median,
+			MinWallMs:      wallSummary.Min,
+			MaxWallMs:      wallSummary.Max,
+			MedianPeakRSS:  int64(rssSummary.Median),
+			MinPeakRSS:     int64(rssSummary.Min),
+			MaxPeakRSS:     int64(rssSummary.Max),
+			MedianEvalCPU:  cpuSummary.Median,
 			IndividualRuns: indiv,
 		}
 		chosen.WallMs = chosen.MultiRun.MedianWallMs
@@ -194,6 +199,7 @@ func Run(ctx context.Context, opts Options) (*ProfileResult, error) {
 		(chosen.Flamegraph == nil || chosen.Flamegraph.TotalSamples < 10) {
 		exactOpts := opts
 		exactOpts.TraceCalls = false
+		exactOpts.LiveWriter = nil
 		resampleFreq := 0
 		if evalKind == "iets" {
 			resampleFreq = 1000
@@ -295,7 +301,7 @@ func runSingle(ctx context.Context, opts Options, freq int, saveRaw bool) (*Prof
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("failed to execute %s: %w", bin, err)
 	}
-	sampler := startMemSampler(cmd.Process.Pid, start, defaultMemSampleInterval)
+	sampler := startMemSamplerWithLive(cmd.Process.Pid, start, defaultMemSampleInterval, opts.LiveWriter)
 	runErr := cmd.Wait()
 	timeline, sampledPeakRSS := sampler.Stop()
 	wall := time.Since(start)
@@ -424,26 +430,4 @@ func hashNormalizedOutput(raw []byte) string {
 	}
 	sum := sha256.Sum256(trimmed)
 	return hex.EncodeToString(sum[:])
-}
-
-func medianFloat(sorted []float64) float64 {
-	n := len(sorted)
-	if n == 0 {
-		return 0
-	}
-	if n%2 == 1 {
-		return sorted[n/2]
-	}
-	return (sorted[n/2-1] + sorted[n/2]) / 2.0
-}
-
-func medianInt64(sorted []int64) int64 {
-	n := len(sorted)
-	if n == 0 {
-		return 0
-	}
-	if n%2 == 1 {
-		return sorted[n/2]
-	}
-	return (sorted[n/2-1] + sorted[n/2]) / 2
 }

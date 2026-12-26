@@ -7,7 +7,6 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/ryantm/nixperf/internal/egraph"
 	"github.com/ryantm/nixperf/internal/superopt"
 )
 
@@ -26,19 +25,6 @@ type lineHeatEntry struct {
 	line int
 	pct  float64
 	disp string
-}
-
-// resolveSuperoptTarget chooses the E-Graph cost model target ("nix", "iets", or "both").
-func resolveSuperoptTarget(requested, evaluator string) string {
-	t := strings.ToLower(strings.TrimSpace(requested))
-	if t == "" {
-		if strings.ToLower(strings.TrimSpace(evaluator)) == egraph.TargetIets {
-			t = egraph.TargetIets
-		} else {
-			t = egraph.TargetNix
-		}
-	}
-	return egraph.CostModelForTarget(t).Target
 }
 
 // analyzeProfileGuidedSuperopt runs E-Graph superoptimization over hot user files and/or

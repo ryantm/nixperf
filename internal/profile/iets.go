@@ -120,7 +120,7 @@ func runSingleIets(ctx context.Context, opts Options, freq int, saveRaw bool) (*
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("failed to execute %s: %w", bin, err)
 	}
-	sampler := startMemSampler(cmd.Process.Pid, start, defaultMemSampleInterval)
+	sampler := startMemSamplerWithLive(cmd.Process.Pid, start, defaultMemSampleInterval, opts.LiveWriter)
 	runErr := cmd.Wait()
 	timeline, sampledPeakRSS := sampler.Stop()
 	wall := time.Since(start)
@@ -397,13 +397,4 @@ func normalizeIetsFrameName(name string) string {
 		}
 	}
 	return name
-}
-
-func normalizeEvaluator(ev string) string {
-	switch strings.ToLower(strings.TrimSpace(ev)) {
-	case "iets":
-		return "iets"
-	default:
-		return "nix"
-	}
 }

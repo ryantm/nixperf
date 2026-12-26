@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -13,6 +12,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ryantm/nixperf/internal/report"
+	"github.com/ryantm/nixperf/internal/stats"
 )
 
 // IetsParStats captures scheduler and contention telemetry emitted by `IETS_PAR_STATS=1`.
@@ -90,9 +92,9 @@ type ScalingResult struct {
 }
 
 var (
-	reParKV       = regexp.MustCompile(`([a-zA-Z0-9_-]+)=([^\s]+)`)
-	reNumUnit     = regexp.MustCompile(`^([0-9]+(?:\.[0-9]+)?)(ns|µs|us|ms|s)$`)
-	reSizeUnit    = regexp.MustCompile(`^([0-9]+(?:\.[0-9]+)?)([KMGT]?i?B|[KMGT])$`)
+	reParKV    = regexp.MustCompile(`([a-zA-Z0-9_-]+)=([^\s]+)`)
+	reNumUnit  = regexp.MustCompile(`^([0-9]+(?:\.[0-9]+)?)(ns|µs|us|ms|s)$`)
+	reSizeUnit = regexp.MustCompile(`^([0-9]+(?:\.[0-9]+)?)([KMGT]?i?B|[KMGT])$`)
 )
 
 // ParseIetsParStats parses the `parallel: ...` telemetry line emitted by `IETS_PAR_STATS=1`.
@@ -341,22 +343,23 @@ func aggregateScalingRuns(workers int, runs []singleScalingRun) WorkerScalingPoi
 	med := sorted[len(sorted)/2]
 
 	walls := make([]float64, len(sorted))
-	rsses := make([]int64, len(sorted))
+	rsses := make([]float64, len(sorted))
 	for i, r := range sorted {
 		walls[i] = r.wallMs
-		rsses[i] = r.peakRSSBytes
+		rsses[i] = float64(r.peakRSSBytes)
 	}
-	sort.Slice(rsses, func(i, j int) bool { return rsses[i] < rsses[j] })
+	wallSummary := stats.Summary(walls)
+	rssSummary := stats.Summary(rsses)
 
 	pt := WorkerScalingPoint{
 		Workers:       workers,
 		ExitCode:      med.exitCode,
-		MedianWallMs:  medianFloat(walls),
-		MinWallMs:     walls[0],
-		MaxWallMs:     walls[len(walls)-1],
+		MedianWallMs:  wallSummary.Median,
+		MinWallMs:     wallSummary.Min,
+		MaxWallMs:     wallSummary.Max,
 		UserCPUMs:     med.userCPUMs,
 		SysCPUMs:      med.sysCPUMs,
-		PeakRSSBytes:  medianInt64(rsses),
+		PeakRSSBytes:  int64(rssSummary.Median),
 		ParStats:      med.parStats,
 		StderrPreview: med.stderrPreview,
 	}
@@ -529,11 +532,7 @@ func FormatScalingLLM(r *ScalingResult) string {
 
 // FormatScalingJSON formats ScalingResult as indented JSON.
 func FormatScalingJSON(r *ScalingResult) (string, error) {
-	raw, err := json.MarshalIndent(r, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	return string(raw) + "\n", nil
+	return report.MarshalJSON(r)
 }
 
 func normalizeWorkerList(in []int) []int {

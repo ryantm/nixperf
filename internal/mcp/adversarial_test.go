@@ -81,6 +81,13 @@ func TestAdversarialUnknownToolsWrongTypesAndMissingArgs(t *testing.T) {
 		{"repo_graph wrong max_nodes type", "repo_graph", `{"path":".","max_nodes":"many"}`},
 		{"lookup_rule wrong query type", "lookup_rule", `{"query":{"nested":true}}`},
 		{"lookup_rule bad format", "lookup_rule", `{"query":"PERF001","format":"csv"}`},
+		{"static_cost wrong expr type", "static_cost", `{"expr":123}`},
+		{"static_cost bad format", "static_cost", `{"expr":"1 + 1","format":"xml"}`},
+		{"drv_closure bad evaluator", "drv_closure", `{"expr":"1","evaluator":"python"}`},
+		{"drv_closure negative bloat_kb", "drv_closure", `{"drv_paths":["/tmp/x.drv"],"bloat_kb":-1}`},
+		{"drv_closure bad format", "drv_closure", `{"drv_paths":["/tmp/x.drv"],"format":"csv"}`},
+		{"structural_refactor wrong paths type", "structural_refactor", `{"paths":"not-array"}`},
+		{"structural_refactor bad format", "structural_refactor", `{"expr":"1 + 1","format":"html"}`},
 		{"arguments is JSON array", "lint_code", `[1,2,3]`},
 		{"arguments is JSON string", "lookup_rule", `"PERF001"`},
 	}
@@ -172,6 +179,9 @@ func TestAdversarialNonexistentFilePaths(t *testing.T) {
 		{"lint_code", fmt.Sprintf(`{"paths":[%q]}`, ghost)},
 		{"superopt_expr", fmt.Sprintf(`{"paths":[%q]}`, ghost)},
 		{"repo_graph", fmt.Sprintf(`{"path":%q}`, ghost)},
+		{"static_cost", fmt.Sprintf(`{"paths":[%q]}`, ghost)},
+		{"drv_closure", fmt.Sprintf(`{"drv_paths":[%q]}`, ghost)},
+		{"structural_refactor", fmt.Sprintf(`{"paths":[%q]}`, ghost)},
 	}
 	for _, tc := range staticTools {
 		t.Run(tc.tool, func(t *testing.T) {

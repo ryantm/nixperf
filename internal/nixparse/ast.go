@@ -1,5 +1,7 @@
 package nixparse
 
+import "strconv"
+
 // Expr is implemented by all Nix expression AST nodes.
 type Expr interface {
 	exprNode()
@@ -11,8 +13,8 @@ type Ident struct {
 	Name string
 }
 
-func (*Ident) exprNode()          {}
-func (e *Ident) GetSpan() Span    { return e.Span }
+func (*Ident) exprNode()       {}
+func (e *Ident) GetSpan() Span { return e.Span }
 
 type IntLit struct {
 	Span Span
@@ -203,7 +205,7 @@ type Formal struct {
 
 type LambdaExpr struct {
 	Span        Span
-	Param       string   // simple parameter name or @-binding name (may be empty if only formals)
+	Param       string // simple parameter name or @-binding name (may be empty if only formals)
 	HasFormals  bool
 	Formals     []Formal
 	HasEllipsis bool
@@ -296,6 +298,45 @@ func FlattenApp(e Expr) (Expr, []Expr) {
 		args[i], args[j] = args[j], args[i]
 	}
 	return cur, args
+}
+
+// StaticString unwraps parentheses and returns the literal string value and true
+// if e is a StringExpr without interpolations.
+func StaticString(e Expr) (string, bool) {
+	if e == nil {
+		return "", false
+	}
+	se, ok := UnwrapParen(e).(*StringExpr)
+	if !ok {
+		return "", false
+	}
+	return se.StaticString()
+}
+
+// StaticInt unwraps parentheses and returns the signed 64-bit integer value and true
+// if e is an integer literal (including unary negated literals such as `-1` or `-(42)`).
+func StaticInt(e Expr) (int64, bool) {
+	if e == nil {
+		return 0, false
+	}
+	u := UnwrapParen(e)
+	if il, ok := u.(*IntLit); ok {
+		v, err := strconv.ParseInt(il.Raw, 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		return v, true
+	}
+	if un, ok := u.(*UnaryExpr); ok && un.Op == TokMinus {
+		if il, ok := UnwrapParen(un.Expr).(*IntLit); ok {
+			v, err := strconv.ParseInt("-"+il.Raw, 10, 64)
+			if err != nil {
+				return 0, false
+			}
+			return v, true
+		}
+	}
+	return 0, false
 }
 
 // StaticCallPath returns dotted name for simple calls like `builtins.foldl'` or `lib.attrsets.mergeAttrsList` or `map`.

@@ -13,6 +13,7 @@ import (
 
 	"github.com/ryantm/nixperf/internal/lint"
 	"github.com/ryantm/nixperf/internal/nixparse"
+	"github.com/ryantm/nixperf/internal/report"
 )
 
 // NodeKind classifies the architectural role of a .nix file in a repository.
@@ -124,15 +125,15 @@ type Edge struct {
 
 // Graph is the whole-program static dependency graph of a Nix repository.
 type Graph struct {
-	RootDir        string           `json:"root_dir"`
-	Duration       time.Duration    `json:"duration_ns"`
-	Nodes          map[string]*Node `json:"nodes"`
-	NodeOrder      []string         `json:"-"` // Deterministic sorted node paths
-	Edges          []Edge           `json:"edges"`
-	OutEdges       map[string][]Edge `json:"-"`
-	InEdges        map[string][]Edge `json:"-"`
-	FlakeLockDups  []FlakeLockDup   `json:"flake_lock_dups,omitempty"`
-	ExplicitEntries []string        `json:"-"`
+	RootDir         string            `json:"root_dir"`
+	Duration        time.Duration     `json:"duration_ns"`
+	Nodes           map[string]*Node  `json:"nodes"`
+	NodeOrder       []string          `json:"-"` // Deterministic sorted node paths
+	Edges           []Edge            `json:"edges"`
+	OutEdges        map[string][]Edge `json:"-"`
+	InEdges         map[string][]Edge `json:"-"`
+	FlakeLockDups   []FlakeLockDup    `json:"flake_lock_dups,omitempty"`
+	ExplicitEntries []string          `json:"-"`
 }
 
 // rawEdge is collected per file before resolving paths against the repository file index.
@@ -192,7 +193,10 @@ func Build(rootDir string, opts BuildOptions) (*Graph, error) {
 		if err != nil || strings.HasPrefix(rel, "..") {
 			continue
 		}
-		rel = filepath.ToSlash(rel)
+		rel = report.CleanRelPath(rel)
+		if rel == "" {
+			continue
+		}
 		if _, exists := relToAbs[rel]; exists {
 			continue
 		}
@@ -456,10 +460,7 @@ func resolveDirScanTargets(re rawEdge, fromRel, absRoot string, dirIdx map[strin
 	if err != nil || strings.HasPrefix(relDir, "..") {
 		return nil
 	}
-	relDir = filepath.ToSlash(relDir)
-	if relDir == "." {
-		relDir = ""
-	}
+	relDir = report.CleanRelPath(relDir)
 
 	var out []string
 	seen := make(map[string]bool)
@@ -1563,37 +1564,37 @@ func isOverlayLambda(e nixparse.Expr) bool {
 }
 
 var nixosTopLevelAttrs = map[string]bool{
-	"imports":        true,
-	"options":        true,
-	"config":         true,
-	"services":       true,
-	"programs":       true,
-	"networking":     true,
-	"boot":           true,
-	"systemd":        true,
-	"home":           true,
-	"environment":    true,
-	"users":          true,
-	"security":       true,
-	"hardware":       true,
-	"nixpkgs":        true,
-	"nix":            true,
-	"system":         true,
-	"virtualisation": true,
-	"xdg":            true,
-	"fileSystems":    true,
-	"swapDevices":    true,
-	"time":           true,
-	"i18n":           true,
-	"console":        true,
-	"fonts":          true,
-	"age":            true,
-	"sops":           true,
-	"home-manager":   true,
+	"imports":         true,
+	"options":         true,
+	"config":          true,
+	"services":        true,
+	"programs":        true,
+	"networking":      true,
+	"boot":            true,
+	"systemd":         true,
+	"home":            true,
+	"environment":     true,
+	"users":           true,
+	"security":        true,
+	"hardware":        true,
+	"nixpkgs":         true,
+	"nix":             true,
+	"system":          true,
+	"virtualisation":  true,
+	"xdg":             true,
+	"fileSystems":     true,
+	"swapDevices":     true,
+	"time":            true,
+	"i18n":            true,
+	"console":         true,
+	"fonts":           true,
+	"age":             true,
+	"sops":            true,
+	"home-manager":    true,
 	"powerManagement": true,
-	"documentation":  true,
-	"assertions":     true,
-	"warnings":       true,
+	"documentation":   true,
+	"assertions":      true,
+	"warnings":        true,
 }
 
 func hasNixOSModuleSignals(formals map[string]bool, body nixparse.Expr) bool {

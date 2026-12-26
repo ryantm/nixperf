@@ -2,7 +2,6 @@ package optimize
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +11,7 @@ import (
 	"github.com/ryantm/nixperf/internal/lint"
 	"github.com/ryantm/nixperf/internal/nixparse"
 	"github.com/ryantm/nixperf/internal/profile"
+	"github.com/ryantm/nixperf/internal/report"
 )
 
 // Options configures a combined dynamic profile + static lint optimization pass.
@@ -205,7 +205,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 
 	// Profile-guided E-Graph superoptimization over hot user files/lines when enabled.
 	if opts.Superopt {
-		costTarget := resolveSuperoptTarget(opts.SuperoptTarget, opts.Profile.Evaluator)
+		costTarget := profile.ResolveCostTarget(opts.SuperoptTarget, opts.Profile.Evaluator)
 		rep.SuperoptCandidates = analyzeProfileGuidedSuperopt(ctx, lintTargets, opts.Profile.Expr, costTarget, fileHeat, lineHeats)
 	}
 
@@ -328,9 +328,5 @@ func FormatLLM(rep *Report) string {
 
 // FormatJSON renders Report as indented JSON.
 func FormatJSON(rep *Report) (string, error) {
-	raw, err := json.MarshalIndent(rep, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	return string(raw) + "\n", nil
+	return report.MarshalJSON(rep)
 }

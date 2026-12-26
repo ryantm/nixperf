@@ -1,13 +1,11 @@
 package complexity
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -16,6 +14,8 @@ import (
 	"time"
 
 	"github.com/ryantm/nixperf/internal/nixparse"
+	"github.com/ryantm/nixperf/internal/profile"
+	"github.com/ryantm/nixperf/internal/report"
 )
 
 // HuntOptions configures an autonomous Nix library complexity hunt.
@@ -154,10 +154,7 @@ func RunHunt(ctx context.Context, opts HuntOptions) (*HuntReport, error) {
 	copy(sortedSizes, sizes)
 	sort.Ints(sortedSizes)
 
-	evalKind := strings.ToLower(strings.TrimSpace(opts.Evaluator))
-	if evalKind != "iets" {
-		evalKind = "nix"
-	}
+	evalKind := profile.NormalizeEvaluator(opts.Evaluator)
 
 	if opts.WorkDir == "" {
 		if wd, err := os.Getwd(); err == nil {
@@ -668,13 +665,7 @@ func probeCandidate(ctx context.Context, evalKind, moduleExpr, callExpr, workDir
 		if idx := strings.LastIndex(msg, "error:"); idx >= 0 {
 			msg = strings.TrimSpace(msg[idx:])
 		}
-		if nl := strings.IndexByte(msg, '\n'); nl >= 0 {
-			msg = strings.TrimSpace(msg[:nl])
-		}
-		if len(msg) > 140 {
-			msg = msg[:137] + "..."
-		}
-		return false, msg
+		return false, report.TruncateLine(report.FirstLine(msg), 140)
 	}
 	trimmed := strings.TrimSpace(string(out))
 	if trimmed == "true" {
@@ -683,52 +674,28 @@ func probeCandidate(ctx context.Context, evalKind, moduleExpr, callExpr, workDir
 	return false, "probe returned " + trimmed + " (unsatisfied arity or threw)"
 }
 
+func evalExprOutput(ctx context.Context, evalKind, expr, workDir string, impure, asJSON bool) ([]byte, error) {
+	res, err := profile.EvalStats(ctx, profile.EvalStatsOptions{
+		Evaluator: evalKind,
+		Expr:      expr,
+		Strict:    true,
+		JSON:      asJSON,
+		Impure:    impure,
+		NoStats:   true,
+		WorkDir:   workDir,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res.Stdout, nil
+}
+
 func evalJSONExpr(ctx context.Context, evalKind, expr, workDir string, impure bool) ([]byte, error) {
-	var cmd *exec.Cmd
-	if evalKind == "iets" {
-		args := []string{"eval", "--no-cache", "--workers", "1", "--strict", "--json"}
-		if impure {
-			args = append(args, "--impure")
-		}
-		args = append(args, "-E", expr)
-		cmd = exec.CommandContext(ctx, "iets", args...)
-		cmd.Env = append(os.Environ(), "IETS_PROGRESS=0")
-	} else {
-		args := []string{"--eval", "--strict", "--json", "--option", "eval-cache", "false", "-E", expr}
-		cmd = exec.CommandContext(ctx, "nix-instantiate", args...)
-	}
-	cmd.Dir = workDir
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("%v: %s", err, strings.TrimSpace(stderr.String()))
-	}
-	return stdout.Bytes(), nil
+	return evalExprOutput(ctx, evalKind, expr, workDir, impure, true)
 }
 
 func evalRawExpr(ctx context.Context, evalKind, expr, workDir string, impure bool) ([]byte, error) {
-	var cmd *exec.Cmd
-	if evalKind == "iets" {
-		args := []string{"eval", "--no-cache", "--workers", "1", "--strict"}
-		if impure {
-			args = append(args, "--impure")
-		}
-		args = append(args, "-E", expr)
-		cmd = exec.CommandContext(ctx, "iets", args...)
-		cmd.Env = append(os.Environ(), "IETS_PROGRESS=0")
-	} else {
-		args := []string{"--eval", "--strict", "--option", "eval-cache", "false", "-E", expr}
-		cmd = exec.CommandContext(ctx, "nix-instantiate", args...)
-	}
-	cmd.Dir = workDir
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("%v: %s", err, strings.TrimSpace(stderr.String()))
-	}
-	return stdout.Bytes(), nil
+	return evalExprOutput(ctx, evalKind, expr, workDir, impure, false)
 }
 
 // parseLibraryAST extracts top-level exported function parameter metadata from a Nix file.
@@ -1598,9 +1565,5 @@ func FormatHuntLLM(rep *HuntReport) string {
 
 // FormatHuntJSON renders HuntReport as indented JSON.
 func FormatHuntJSON(rep *HuntReport) (string, error) {
-	raw, err := json.MarshalIndent(rep, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	return string(raw) + "\n", nil
+	return report.MarshalJSON(rep)
 }

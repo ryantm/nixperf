@@ -118,6 +118,9 @@ func TestProtocolLifecycleAndErrors(t *testing.T) {
 		"duel_evaluators",
 		"repo_graph",
 		"lookup_rule",
+		"static_cost",
+		"drv_closure",
+		"structural_refactor",
 	}
 	if len(listRes.Tools) != len(expectedTools) {
 		t.Fatalf("expected %d tools, got %d", len(expectedTools), len(listRes.Tools))
@@ -456,5 +459,164 @@ func TestLiveProfileAndComplexityTools(t *testing.T) {
 	}
 	if hasSup, _ := compJSON["has_superlinear"].(bool); !hasSup {
 		t.Errorf("expected quadratic foldl' to report has_superlinear=true, got %v", compJSON["has_superlinear"])
+	}
+}
+
+func TestToolWave8StaticCostClosureAndRefactor(t *testing.T) {
+	// 1. static_cost (inline expr + json)
+	costLLMReq, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "static_cost",
+			"arguments": map[string]any{
+				"expr":   "xs: builtins.foldl' (acc: x: acc ++ [ x ]) [] xs",
+				"format": "llm",
+			},
+		},
+	})
+	costJSONReq, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "static_cost",
+			"arguments": map[string]any{
+				"expr":   "xs: builtins.foldl' (acc: x: acc ++ [ x ]) [] xs",
+				"format": "json",
+			},
+		},
+	})
+
+	// 2. drv_closure (offline synthetic .drv file + blast radius + json/mermaid/html)
+	tmp := t.TempDir()
+	drvPath := filepath.Join(tmp, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-app-1.0.drv")
+	bigVal := strings.Repeat("x", 2048)
+	drvContent := `Derive([("out","/nix/store/11111111111111111111111111111111-app-1.0","","")],[],["/nix/store/44444444444444444444444444444444-my-src"],"x86_64-linux","/bin/sh",["-c","echo hi"],[("bigScript","` + bigVal + `"),("name","app-1.0")])`
+	if err := os.WriteFile(drvPath, []byte(drvContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	closureReq, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "drv_closure",
+			"arguments": map[string]any{
+				"drv_paths":    []string{drvPath},
+				"blast_radius": []string{"my-src"},
+				"bloat_kb":     1,
+				"format":       "json",
+			},
+		},
+	})
+	closureMermaidReq, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "drv_closure",
+			"arguments": map[string]any{
+				"drv_paths": []string{drvPath},
+				"format":    "mermaid",
+			},
+		},
+	})
+
+	// 3. structural_refactor (must be strictly dry-run & never mutate .nix or flake.nix)
+	refFile := filepath.Join(tmp, "hoist.nix")
+	refSrc := "lib: xs: builtins.map (x: lib.strings.toUpper (lib.strings.trim x)) xs\n"
+	if err := os.WriteFile(refFile, []byte(refSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	flakeNix := filepath.Join(tmp, "flake.nix")
+	flakeSrc := "{ inputs.nixpkgs.url = \"github:NixOS/nixpkgs\"; outputs = _: {}; }\n"
+	if err := os.WriteFile(flakeNix, []byte(flakeSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	flakeLock := filepath.Join(tmp, "flake.lock")
+	lockSrc := `{
+  "version": 7,
+  "root": "root",
+  "nodes": {
+    "root": { "inputs": { "nixpkgs": "nixpkgs", "other": "other" } },
+    "nixpkgs": { "locked": { "type": "github", "owner": "NixOS", "repo": "nixpkgs", "rev": "1111111111111111111111111111111111111111", "lastModified": 1700000000 } },
+    "other": { "inputs": { "nixpkgs": "nixpkgs_2" }, "locked": { "type": "github", "owner": "foo", "repo": "bar", "rev": "2222222222222222222222222222222222222222", "lastModified": 1700000000 } },
+    "nixpkgs_2": { "locked": { "type": "github", "owner": "NixOS", "repo": "nixpkgs", "rev": "3333333333333333333333333333333333333333", "lastModified": 1690000000 } }
+  }
+}`
+	if err := os.WriteFile(flakeLock, []byte(lockSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	refactorReq, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      5,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "structural_refactor",
+			"arguments": map[string]any{
+				"paths":       []string{tmp},
+				"flake_audit": true,
+				"format":      "json",
+			},
+		},
+	})
+
+	resps := runSession(t, string(costLLMReq), string(costJSONReq), string(closureReq), string(closureMermaidReq), string(refactorReq))
+	if len(resps) != 5 {
+		t.Fatalf("expected 5 responses, got %d", len(resps))
+	}
+
+	ctrCostLLM := decodeCallResult(t, resps[0])
+	if ctrCostLLM.IsError || !strings.Contains(ctrCostLLM.Content[0].Text, "quadratic_fold") {
+		t.Fatalf("unexpected static_cost llm result: %+v", ctrCostLLM)
+	}
+	ctrCostJSON := decodeCallResult(t, resps[1])
+	if ctrCostJSON.IsError {
+		t.Fatalf("static_cost json failed: %+v", ctrCostJSON)
+	}
+	var costObj map[string]any
+	if err := json.Unmarshal([]byte(ctrCostJSON.Content[0].Text), &costObj); err != nil {
+		t.Fatalf("static_cost json invalid: %v", err)
+	}
+
+	ctrClosure := decodeCallResult(t, resps[2])
+	if ctrClosure.IsError {
+		t.Fatalf("drv_closure json failed: %+v", ctrClosure)
+	}
+	var closureObj map[string]any
+	if err := json.Unmarshal([]byte(ctrClosure.Content[0].Text), &closureObj); err != nil {
+		t.Fatalf("drv_closure json invalid: %v", err)
+	}
+	if closureObj["simulation"] == nil {
+		t.Errorf("expected simulation in drv_closure JSON output")
+	}
+
+	ctrMermaid := decodeCallResult(t, resps[3])
+	if ctrMermaid.IsError || !strings.HasPrefix(ctrMermaid.Content[0].Text, "flowchart LR") {
+		t.Fatalf("unexpected drv_closure mermaid result: %+v", ctrMermaid)
+	}
+
+	ctrRef := decodeCallResult(t, resps[4])
+	if ctrRef.IsError {
+		t.Fatalf("structural_refactor failed: %+v", ctrRef)
+	}
+	var refObj map[string]any
+	if err := json.Unmarshal([]byte(ctrRef.Content[0].Text), &refObj); err != nil {
+		t.Fatalf("structural_refactor json invalid: %v", err)
+	}
+	if applied, _ := refObj["applied"].(bool); applied {
+		t.Errorf("structural_refactor MCP tool must NEVER apply edits (applied=true)")
+	}
+	if refObj["flake_audits"] == nil {
+		t.Errorf("expected advisory flake_audits in structural_refactor JSON")
+	}
+	// Verify disk files untouched.
+	if got, _ := os.ReadFile(refFile); string(got) != refSrc {
+		t.Errorf("structural_refactor mutated hoist.nix on disk")
+	}
+	if got, _ := os.ReadFile(flakeNix); string(got) != flakeSrc {
+		t.Errorf("structural_refactor mutated flake.nix on disk")
 	}
 }

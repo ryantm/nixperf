@@ -1,18 +1,15 @@
 package profile
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/ryantm/nixperf/internal/report"
 )
 
 // FormatJSON returns pretty-printed JSON of ProfileResult.
 func FormatJSON(r *ProfileResult) (string, error) {
-	raw, err := json.MarshalIndent(r, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	return string(raw) + "\n", nil
+	return report.MarshalJSON(r)
 }
 
 // FormatLLM renders a compact, structured, LLM-digestible Markdown trace report.
@@ -253,6 +250,21 @@ func FormatLLM(r *ProfileResult) string {
 			for _, m := range nm.TopModules[:min(12, len(nm.TopModules))] {
 				fmt.Fprintf(&b, "| `%s` | %s | %s | %.1f%% | `%s` |\n",
 					m.Module, m.Scope, fmtInt(m.Samples), m.Pct, m.TopPhase)
+			}
+			b.WriteString("\n")
+		}
+
+		if len(nm.TopOptions) > 0 {
+			b.WriteString("### Most Expensive NixOS Option Paths\n\n")
+			b.WriteString("| Option Path | Module | Samples | Eval % | Source |\n")
+			b.WriteString("| --- | --- | ---: | ---: | --- |\n")
+			for _, opt := range nm.TopOptions[:min(12, len(nm.TopOptions))] {
+				snip := strings.ReplaceAll(opt.Snippet, "|", "\\|")
+				if len(snip) > 60 {
+					snip = snip[:57] + "..."
+				}
+				fmt.Fprintf(&b, "| `%s` | `%s` | %s | %.1f%% | `%s` |\n",
+					opt.OptionPath, opt.Module, fmtInt(opt.Samples), opt.Pct, snip)
 			}
 			b.WriteString("\n")
 		}

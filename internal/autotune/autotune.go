@@ -10,10 +10,10 @@ import (
 	"time"
 
 	"github.com/ryantm/nixperf/internal/compare"
-	"github.com/ryantm/nixperf/internal/egraph"
 	"github.com/ryantm/nixperf/internal/lint"
 	"github.com/ryantm/nixperf/internal/nixparse"
 	"github.com/ryantm/nixperf/internal/profile"
+	"github.com/ryantm/nixperf/internal/report"
 	"github.com/ryantm/nixperf/internal/superopt"
 )
 
@@ -121,8 +121,8 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		origMode = 0o644
 	}
 
-	evaluator := normalizeEvaluator(opts.Evaluator)
-	costTarget := resolveCostTarget(opts.Target, evaluator)
+	evaluator := profile.NormalizeEvaluator(opts.Evaluator)
+	costTarget := profile.ResolveCostTarget(opts.Target, evaluator)
 	if opts.MaxCandidates <= 0 {
 		opts.MaxCandidates = 8
 	}
@@ -191,25 +191,6 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 
 	rep.DurationMs = float64(time.Since(start).Microseconds()) / 1000.0
 	return rep, nil
-}
-
-func normalizeEvaluator(ev string) string {
-	if strings.ToLower(strings.TrimSpace(ev)) == "iets" {
-		return "iets"
-	}
-	return "nix"
-}
-
-func resolveCostTarget(req, evaluator string) string {
-	t := strings.ToLower(strings.TrimSpace(req))
-	if t == "" {
-		if evaluator == "iets" {
-			t = egraph.TargetIets
-		} else {
-			t = egraph.TargetNix
-		}
-	}
-	return egraph.CostModelForTarget(t).Target
 }
 
 func canUseTempCopy(absTarget string, opts Options) bool {
@@ -543,7 +524,7 @@ func evaluateCandidate(
 		if msg == "" {
 			msg = "evaluation failed"
 		}
-		res.RejectedReason = fmt.Sprintf("non-zero exit code %d: %s", candProf.ExitCode, firstLine(msg))
+		res.RejectedReason = fmt.Sprintf("non-zero exit code %d: %s", candProf.ExitCode, report.FirstLine(msg))
 		return res
 	}
 	if candProf.StdoutHash != baseline.StdoutHash {
@@ -657,7 +638,7 @@ type metricDeltas struct {
 // deterministic evaluator counters (GC/arena bytes, function calls, thunks) alongside wall time.
 func scoreCandidate(base, cand *profile.ProfileResult, comp *compare.Result) (float64, bool, bool, metricDeltas) {
 	var d metricDeltas
-	d.wallDeltaPct = pctDeltaFloat(base.WallMs, cand.WallMs)
+	d.wallDeltaPct = report.PctDelta(base.WallMs, cand.WallMs)
 
 	baseAlloc := base.Derived.GCTotalBytes
 	candAlloc := cand.Derived.GCTotalBytes
@@ -665,7 +646,7 @@ func scoreCandidate(base, cand *profile.ProfileResult, comp *compare.Result) (fl
 		baseAlloc = base.Derived.StructuredBytesTotal
 		candAlloc = cand.Derived.StructuredBytesTotal
 	}
-	d.allocDeltaPct = pctDeltaInt64(baseAlloc, candAlloc)
+	d.allocDeltaPct = report.PctDelta(float64(baseAlloc), float64(candAlloc))
 
 	var baseCalls, candCalls, baseThunks, candThunks int64
 	var baseVals, candVals, baseConcats, candConcats, baseCopies, candCopies int64
@@ -676,8 +657,8 @@ func scoreCandidate(base, cand *profile.ProfileResult, comp *compare.Result) (fl
 		baseConcats, candConcats = base.NixStats.List.Concats, cand.NixStats.List.Concats
 		baseCopies, candCopies = base.NixStats.NrOpUpdateValuesCopied, cand.NixStats.NrOpUpdateValuesCopied
 	}
-	d.callsDeltaPct = pctDeltaInt64(baseCalls, candCalls)
-	d.thunksDeltaPct = pctDeltaInt64(baseThunks, candThunks)
+	d.callsDeltaPct = report.PctDelta(float64(baseCalls), float64(candCalls))
+	d.thunksDeltaPct = report.PctDelta(float64(baseThunks), float64(candThunks))
 
 	// Weighted reduction score (positive = better; e.g. -50% delta => +50.0 reduction).
 	totalWeight := 0.0
@@ -784,20 +765,6 @@ func joinLimited(items []string, limit int) string {
 	return fmt.Sprintf("%s (+%d more)", strings.Join(items[:limit], ", "), len(items)-limit)
 }
 
-func pctDeltaFloat(before, after float64) float64 {
-	if before == 0 {
-		return 0
-	}
-	return 100.0 * (after - before) / before
-}
-
-func pctDeltaInt64(before, after int64) float64 {
-	if before == 0 {
-		return 0
-	}
-	return 100.0 * float64(after-before) / float64(before)
-}
-
 func shortHash(h string) string {
 	if len(h) > 12 {
 		return h[:12]
@@ -806,11 +773,4 @@ func shortHash(h string) string {
 		return "<empty>"
 	}
 	return h
-}
-
-func firstLine(s string) string {
-	if idx := strings.IndexByte(s, '\n'); idx >= 0 {
-		return strings.TrimSpace(s[:idx])
-	}
-	return strings.TrimSpace(s)
 }

@@ -5,6 +5,7 @@
 * [](#cli-engines)
 * [](#integrations)
 * [](#research)
+* [](#case-studies)
 * [](#rules)
   * [](#perf001)
   * [](#perf002)

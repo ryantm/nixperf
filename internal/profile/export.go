@@ -1,9 +1,10 @@
 package profile
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/ryantm/nixperf/internal/report"
 )
 
 // --- Speedscope 0.0.1 JSON schema ---
@@ -120,11 +121,7 @@ func FormatSpeedscope(r *ProfileResult) (string, error) {
 		},
 	}
 
-	raw, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	return string(raw) + "\n", nil
+	return report.MarshalJSON(doc)
 }
 
 // --- Firefox Profiler Processed Profile JSON schema ---
@@ -556,11 +553,7 @@ func FormatFirefoxProfiler(r *ProfileResult) (string, error) {
 		Threads:  []ffThread{thread},
 	}
 
-	raw, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	return string(raw) + "\n", nil
+	return report.MarshalJSON(doc)
 }
 
 // extractExportStacks returns full multi-frame stacks from FoldedStacks, falling back to

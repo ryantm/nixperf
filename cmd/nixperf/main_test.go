@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
+	"context"
 	"encoding/json"
 	"io"
 	"os"
@@ -9,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ryantm/nixperf/internal/profile"
 )
@@ -460,6 +463,414 @@ func TestCLIWave5CompareHTMLAndProfileExports(t *testing.T) {
 		}
 		if !strings.Contains(string(raw), `"threads"`) {
 			t.Fatalf("expected Firefox Profiler threads JSON, got %q", string(raw[:min(len(raw), 120)]))
+		}
+	}
+}
+
+func TestCLIWave7HelpServeAndConsolidatedFlags(t *testing.T) {
+	// 1. Grouped top-level help contains the 3 clean sections.
+	code, helpOut := captureStdout(t, func() int {
+		return run([]string{"--help"})
+	})
+	if code != 0 {
+		t.Fatalf("--help exited %d", code)
+	}
+	for _, section := range []string{"Core Workflow:", "Inspect & Fix:", "Editor, Agent & Reference:"} {
+		if !strings.Contains(helpOut, section) {
+			t.Fatalf("expected %q in --help output:\n%s", section, helpOut)
+		}
+	}
+
+	// 2. `nixperf help <command>` works for all commands, subcommands, and aliases.
+	for _, helpArgs := range [][]string{
+		{"help"},
+		{"help", "help"},
+		{"help", "lint"},
+		{"help", "profile"},
+		{"help", "optimize"},
+		{"help", "compare"},
+		{"help", "complexity"},
+		{"help", "superopt"},
+		{"help", "graph"},
+		{"help", "serve"},
+		{"help", "serve", "mcp"},
+		{"help", "serve", "lsp"},
+		{"help", "rules"},
+		{"help", "version"},
+		{"help", "scale"},
+		{"help", "duel"},
+		{"help", "bisect"},
+		{"help", "autotune"},
+		{"help", "mcp"},
+		{"help", "lsp"},
+	} {
+		if code := run(helpArgs); code != 0 {
+			t.Fatalf("%v exited %d, want 0", helpArgs, code)
+		}
+	}
+	if code := run([]string{"help", "nonexistent"}); code != 2 {
+		t.Fatalf("help nonexistent exited %d, want 2", code)
+	}
+
+	// 3. `nixperf serve` umbrella and exact alias parity with `mcp` / `lsp`.
+	if code := run([]string{"serve", "-h"}); code != 0 {
+		t.Fatalf("serve -h exited %d, want 0", code)
+	}
+	if code := run([]string{"serve", "mcp", "-h"}); code != 0 {
+		t.Fatalf("serve mcp -h exited %d, want 0", code)
+	}
+	if code := run([]string{"serve", "lsp", "-h"}); code != 0 {
+		t.Fatalf("serve lsp -h exited %d, want 0", code)
+	}
+	if code := run([]string{"serve"}); code != 2 {
+		t.Fatalf("serve (no args) exited %d, want 2", code)
+	}
+	if code := run([]string{"serve", "unknown"}); code != 2 {
+		t.Fatalf("serve unknown exited %d, want 2", code)
+	}
+	if code := run([]string{"serve", "lsp", "-target", "invalid"}); code != 2 {
+		t.Fatalf("serve lsp -target invalid exited %d, want 2", code)
+	}
+
+	c1, mcpDirect := captureStdout(t, func() int { return run([]string{"mcp", "-version"}) })
+	c2, mcpServe := captureStdout(t, func() int { return run([]string{"serve", "mcp", "-version"}) })
+	if c1 != 0 || c2 != 0 || mcpDirect != mcpServe || !strings.Contains(mcpServe, "nixperf mcp") {
+		t.Fatalf("mcp vs serve mcp version mismatch: c1=%d c2=%d direct=%q serve=%q", c1, c2, mcpDirect, mcpServe)
+	}
+
+	c1, lspDirect := captureStdout(t, func() int { return run([]string{"lsp", "-version"}) })
+	c2, lspServe := captureStdout(t, func() int { return run([]string{"serve", "lsp", "-version"}) })
+	if c1 != 0 || c2 != 0 || lspDirect != lspServe || !strings.Contains(lspServe, "nixperf lsp") {
+		t.Fatalf("lsp vs serve lsp version mismatch: c1=%d c2=%d direct=%q serve=%q", c1, c2, lspDirect, lspServe)
+	}
+
+	// 4. Consolidated flags on Core 5 commands: -h and validation error parity.
+	for _, helpArgs := range [][]string{
+		{"profile", "-scale", "-h"},
+		{"compare", "-duel", "-h"},
+		{"optimize", "-autotune", "-h"},
+		{"complexity", "-bisect", "-h"},
+	} {
+		if code := run(helpArgs); code != 0 {
+			t.Fatalf("%v exited %d, want 0", helpArgs, code)
+		}
+	}
+
+	badConsolidated := [][]string{
+		{"profile", "-evaluator", "invalid", "-expr", "1 + 1"},
+		{"profile", "-scale"},
+		{"profile", "-scale=0,-1", "-expr", "1 + 1"},
+		{"compare", "-duel"},
+		{"compare", "-duel=bogus"},
+		{"optimize", "-evaluator", "invalid", "-expr", "1 + 1"},
+		{"optimize", "-autotune"},
+		{"optimize", "-autotune", "-target", "invalid", "-file", "x.nix"},
+		{"optimize", "-autotune=bogus"},
+		{"complexity", "-evaluator", "invalid", "-expr", "n: n"},
+		{"complexity", "-bisect"},
+		{"complexity", "-bisect", "-good", "HEAD~1"},
+		{"complexity", "-bisect=bogus"},
+	}
+	for _, args := range badConsolidated {
+		if code := run(args); code != 2 {
+			t.Fatalf("expected exit 2 for %v, got %d", args, code)
+		}
+	}
+
+	// 5. Live parity smoke tests for consolidated flags (guarded by tool availability).
+	if _, err := exec.LookPath("nix"); err == nil {
+		tmp := t.TempDir()
+		slowFile := filepath.Join(tmp, "slow.nix")
+		src := `let xs = builtins.genList (i: i) 40; in builtins.foldl' (acc: x: acc ++ [ (x + 1) ]) [ ] xs`
+		if err := os.WriteFile(slowFile, []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if code := run([]string{"optimize", "-autotune", "-dry-run", "-runs", "1", "-format", "json", "-file", slowFile}); code != 0 {
+			t.Fatalf("optimize -autotune -dry-run exited %d", code)
+		}
+		after, err := os.ReadFile(slowFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(after) != src {
+			t.Fatalf("optimize -autotune -dry-run modified %s", slowFile)
+		}
+	}
+
+	if _, err := exec.LookPath("iets"); err == nil {
+		if code := run([]string{"profile", "-scale", "1,2", "-runs", "1", "-format", "json", "-expr", "builtins.length (builtins.genList (i: i) 40)"}); code != 0 {
+			t.Fatalf("profile -scale 1,2 exited %d", code)
+		}
+		if _, err := exec.LookPath("nix"); err == nil {
+			if code := run([]string{"compare", "-duel", "-runs", "1", "-format", "json", "-expr", "1 + 1"}); code != 0 {
+				t.Fatalf("compare -duel exited %d", code)
+			}
+		}
+	}
+}
+
+func TestFlagHelpers(t *testing.T) {
+	if ev, err := validateEvaluator(""); err != nil || ev != "nix" {
+		t.Fatalf("validateEvaluator('') = %q, %v", ev, err)
+	}
+	if ev, err := validateEvaluator(" IETS "); err != nil || ev != "iets" {
+		t.Fatalf("validateEvaluator(' IETS ') = %q, %v", ev, err)
+	}
+	if _, err := validateEvaluator("invalid"); err == nil {
+		t.Fatal("expected error for invalid evaluator")
+	}
+
+	if tgt, err := validateTarget("target", " BOTH "); err != nil || tgt != "both" {
+		t.Fatalf("validateTarget = %q, %v", tgt, err)
+	}
+	if _, err := validateTarget("target", "other"); err == nil {
+		t.Fatal("expected error for invalid target")
+	}
+
+	sizes, err := parseSizeList("10, 20, 40", "size")
+	if err != nil || len(sizes) != 3 || sizes[0] != 10 || sizes[2] != 40 {
+		t.Fatalf("parseSizeList = %v, %v", sizes, err)
+	}
+	for _, bad := range []string{"", "0", "-5", "10,abc"} {
+		if _, err := parseSizeList(bad, "size"); err == nil {
+			t.Fatalf("expected parseSizeList(%q) to fail", bad)
+		}
+	}
+
+	// Mode flag extraction with optional worker list and `--` preservation.
+	ok, val, rest := extractModeFlag([]string{"-scale", "1,2,4", "-runs", "2", "--", "--extra"}, "scale", looksLikeSizeList)
+	if !ok || val != "1,2,4" || strings.Join(rest, " ") != "-runs 2 -- --extra" {
+		t.Fatalf("extractModeFlag positional: ok=%v val=%q rest=%v", ok, val, rest)
+	}
+	ok, val, rest = extractModeFlag([]string{"-scale", ".#attr"}, "scale", looksLikeSizeList)
+	if !ok || val != "" || strings.Join(rest, " ") != ".#attr" {
+		t.Fatalf("extractModeFlag installable: ok=%v val=%q rest=%v", ok, val, rest)
+	}
+	ok, _, _ = extractModeFlag([]string{"-expr", "-scale"}, "scale", looksLikeSizeList)
+	if ok {
+		t.Fatal("expected -scale after -expr to be treated as value of -expr, not mode flag")
+	}
+}
+
+func TestCLIWave8IntegratedEngines(t *testing.T) {
+	// 1. Top-level --help has 3 clean groups including refactor and closure + cost alias.
+	code, helpOut := captureStdout(t, func() int {
+		return run([]string{"--help"})
+	})
+	if code != 0 {
+		t.Fatalf("--help exited %d", code)
+	}
+	for _, want := range []string{"Core Workflow:", "Inspect & Fix:", "Editor, Agent & Reference:", "refactor", "closure", "'cost'"} {
+		if !strings.Contains(helpOut, want) {
+			t.Fatalf("expected %q in --help:\n%s", want, helpOut)
+		}
+	}
+
+	// 2. Help subcommands for new commands & aliases.
+	for _, helpArgs := range [][]string{
+		{"help", "refactor"},
+		{"help", "closure"},
+		{"help", "cost"},
+		{"refactor", "-h"},
+		{"closure", "-h"},
+		{"cost", "-h"},
+	} {
+		if code := run(helpArgs); code != 0 {
+			t.Fatalf("%v exited %d, want 0", helpArgs, code)
+		}
+	}
+
+	// 3. Argument validation errors (exit 2, offline).
+	for _, bad := range [][]string{
+		{"lint", "-watch", "-stdin"},
+		{"lint", "-watch", "-watch-interval", "0s", "."},
+		{"refactor", "-format", "invalid", t.TempDir()},
+		{"closure"},
+		{"closure", "-evaluator", "invalid", "-expr", "1"},
+		{"closure", "-bloat-kb", "-1", "-expr", "1"},
+		{"closure", "-top", "0", "-expr", "1"},
+		{"closure", "-max-nodes", "0", "-expr", "1"},
+		{"profile", "-dual", "-evaluator", "nix", "-expr", "1 + 1"},
+		{"profile", "-dual", "-format", "pprof", "-expr", "1 + 1"},
+		{"cost", "-format", "invalid", "-expr", "1 + 1"},
+	} {
+		if code := run(bad); code != 2 {
+			t.Fatalf("expected exit 2 for %v, got %d", bad, code)
+		}
+	}
+
+	// 4. lint -cache cold + warm run (verify cache hit stats & valid JSON/SARIF stdout).
+	tmp := t.TempDir()
+	cacheDir := filepath.Join(tmp, "cache")
+	nixFile := filepath.Join(tmp, "sample.nix")
+	if err := os.WriteFile(nixFile, []byte("xs: builtins.foldl' (acc: x: acc ++ [ x ]) [] xs\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, outCold := captureStdout(t, func() int {
+		return run([]string{"lint", "-no-config", "-cache", "-cache-dir", cacheDir, "-fail-on", "none", "-format", "text", nixFile})
+	})
+	if code != 0 || !strings.Contains(outCold, "Cache: 0/1 file(s) hit") {
+		t.Fatalf("cold lint -cache: code=%d out=%q", code, outCold)
+	}
+	code, outWarm := captureStdout(t, func() int {
+		return run([]string{"lint", "-no-config", "-cache", "-cache-dir", cacheDir, "-fail-on", "none", "-format", "text", nixFile})
+	})
+	if code != 0 || !strings.Contains(outWarm, "Cache: 1/1 file(s) hit") {
+		t.Fatalf("warm lint -cache: code=%d out=%q", code, outWarm)
+	}
+	// JSON stdout must remain valid JSON even when -cache is enabled!
+	code, outJSON := captureStdout(t, func() int {
+		return run([]string{"lint", "-no-config", "-cache", "-cache-dir", cacheDir, "-fail-on", "none", "-format", "json", nixFile})
+	})
+	if code != 0 {
+		t.Fatalf("lint -cache -format json exited %d", code)
+	}
+	var lintJSON map[string]any
+	if err := json.Unmarshal([]byte(outJSON), &lintJSON); err != nil {
+		t.Fatalf("lint -cache -format json broke JSON stdout: %v\n%s", err, outJSON)
+	}
+	// LLM metadata includes cache stats.
+	code, outLLM := captureStdout(t, func() int {
+		return run([]string{"lint", "-no-config", "-cache", "-cache-dir", cacheDir, "-fail-on", "none", "-format", "llm", nixFile})
+	})
+	if code != 0 || !strings.Contains(outLLM, "- **Cache**: 1/1 file(s) hit") {
+		t.Fatalf("lint -cache -format llm missing cache metadata: code=%d out=%q", code, outLLM)
+	}
+
+	// 5. lint -watch exits cleanly on context cancellation.
+	watchCtx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	code, watchOut := captureStdout(t, func() int {
+		return cmdLintWithContext(watchCtx, []string{"-no-config", "-watch", "-watch-interval", "40ms", "-cache-dir", cacheDir, "-fail-on", "none", "-format", "text", nixFile})
+	})
+	if code != 0 || !strings.Contains(watchOut, "PERF001") {
+		t.Fatalf("lint -watch: code=%d out=%q", code, watchOut)
+	}
+
+	// 6. complexity -static and `cost` alias (offline, zero evaluator required).
+	code, staticOut := captureStdout(t, func() int {
+		return run([]string{"complexity", "-static", "-format", "llm", "-expr", "xs: builtins.foldl' (acc: x: acc ++ [ x ]) [] xs"})
+	})
+	if code != 0 || !strings.Contains(staticOut, "quadratic_fold") {
+		t.Fatalf("complexity -static: code=%d out=%q", code, staticOut)
+	}
+	code, costJSON := captureStdout(t, func() int {
+		return run([]string{"cost", "-format", "json", "-fail-superlinear", nixFile})
+	})
+	if code != 1 {
+		t.Fatalf("expected cost -fail-superlinear exit 1 on quadratic file, got %d\n%s", code, costJSON)
+	}
+	var costObj map[string]any
+	if err := json.Unmarshal([]byte(costJSON), &costObj); err != nil {
+		t.Fatalf("cost -format json invalid: %v", err)
+	}
+
+	// 7. refactor subcommand (dry-run + apply + strictly advisory flake.lock never modifies flake.nix).
+	refDir := t.TempDir()
+	refFile := filepath.Join(refDir, "hoist.nix")
+	refSrc := "lib: xs: builtins.map (x: lib.strings.toUpper (lib.strings.trim x)) xs\n"
+	if err := os.WriteFile(refFile, []byte(refSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	flakeNix := filepath.Join(refDir, "flake.nix")
+	flakeSrc := "{ inputs.nixpkgs.url = \"github:NixOS/nixpkgs\"; outputs = _: {}; }\n"
+	if err := os.WriteFile(flakeNix, []byte(flakeSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	flakeLock := filepath.Join(refDir, "flake.lock")
+	lockSrc := `{
+  "version": 7,
+  "root": "root",
+  "nodes": {
+    "root": { "inputs": { "nixpkgs": "nixpkgs", "other": "other" } },
+    "nixpkgs": { "locked": { "type": "github", "owner": "NixOS", "repo": "nixpkgs", "rev": "1111111111111111111111111111111111111111", "lastModified": 1700000000 } },
+    "other": { "inputs": { "nixpkgs": "nixpkgs_2" }, "locked": { "type": "github", "owner": "foo", "repo": "bar", "rev": "2222222222222222222222222222222222222222", "lastModified": 1700000000 } },
+    "nixpkgs_2": { "locked": { "type": "github", "owner": "NixOS", "repo": "nixpkgs", "rev": "3333333333333333333333333333333333333333", "lastModified": 1690000000 } }
+  }
+}`
+	if err := os.WriteFile(flakeLock, []byte(lockSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, refDryOut := captureStdout(t, func() int {
+		return run([]string{"refactor", "-format", "llm", refDir})
+	})
+	if code != 0 || !strings.Contains(refDryOut, "PERF112") || !strings.Contains(refDryOut, "Advisory Only") {
+		t.Fatalf("refactor dry-run: code=%d out=%q", code, refDryOut)
+	}
+	if got, _ := os.ReadFile(refFile); string(got) != refSrc {
+		t.Fatalf("refactor dry-run modified %s", refFile)
+	}
+	code, refApplyOut := captureStdout(t, func() int {
+		return run([]string{"refactor", "-apply", "-format", "text", refDir})
+	})
+	if code != 0 || !strings.Contains(refApplyOut, "mode=applied") {
+		t.Fatalf("refactor -apply: code=%d out=%q", code, refApplyOut)
+	}
+	if got, _ := os.ReadFile(refFile); string(got) == refSrc {
+		t.Fatalf("expected refactor -apply to update %s", refFile)
+	}
+	if got, _ := os.ReadFile(flakeNix); string(got) != flakeSrc {
+		t.Fatalf("HARD CONSTRAINT VIOLATED: refactor -apply modified flake.nix")
+	}
+
+	// 8. closure subcommand (offline synthetic .drv across all 4 formats + blast radius).
+	drvDir := t.TempDir()
+	drvPath := filepath.Join(drvDir, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-app-1.0.drv")
+	drvContent := `Derive([("out","/nix/store/11111111111111111111111111111111-app-1.0","","")],[],["/nix/store/44444444444444444444444444444444-my-src"],"x86_64-linux","/bin/sh",["-c","echo hi"],[("bigScript","` + strings.Repeat("a", 2048) + `"),("name","app-1.0")])`
+	if err := os.WriteFile(drvPath, []byte(drvContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, fmtName := range []string{"llm", "json", "mermaid", "html"} {
+		code, cOut := captureStdout(t, func() int {
+			return run([]string{"closure", "-drv", drvPath, "-blast-radius", "my-src", "-bloat-kb", "1", "-format", fmtName})
+		})
+		if code != 0 {
+			t.Fatalf("closure -format %s exited %d", fmtName, code)
+		}
+		if fmtName == "json" {
+			var obj map[string]any
+			if err := json.Unmarshal([]byte(cOut), &obj); err != nil {
+				t.Fatalf("closure -format json invalid: %v", err)
+			}
+		} else if fmtName == "mermaid" && !strings.HasPrefix(cOut, "flowchart LR") {
+			t.Fatalf("closure -format mermaid unexpected output: %q", cOut)
+		} else if fmtName == "html" && !strings.Contains(cOut, "<!DOCTYPE html>") {
+			t.Fatalf("closure -format html missing doctype")
+		}
+	}
+
+	// 9. Live profile -format pprof & -live (guarded on nix-instantiate).
+	if _, err := exec.LookPath("nix-instantiate"); err == nil {
+		pprofOut := filepath.Join(tmp, "eval.pb.gz")
+		if code := run([]string{"profile", "-instantiate", "-live", "-format", "pprof", "-out", pprofOut, "-expr", "builtins.length (builtins.genList (i: i) 50)"}); code != 0 {
+			t.Fatalf("profile -format pprof exited %d", code)
+		}
+		raw, err := os.ReadFile(pprofOut)
+		if err != nil {
+			t.Fatalf("read pprof: %v", err)
+		}
+		gr, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("pprof output is not valid gzip: %v", err)
+		}
+		pb, err := io.ReadAll(gr)
+		_ = gr.Close()
+		if err != nil || len(pb) == 0 {
+			t.Fatalf("pprof gzip payload empty or unreadable: err=%v len=%d", err, len(pb))
+		}
+	}
+
+	// 10. Live profile -dual (guarded on iets).
+	if _, err := exec.LookPath("iets"); err == nil {
+		code, dualJSON := captureStdout(t, func() int {
+			return run([]string{"profile", "-dual", "-format", "json", "-expr", "builtins.length (builtins.genList (i: i) 100)"})
+		})
+		if code != 0 {
+			t.Fatalf("profile -dual exited %d", code)
+		}
+		var dualObj map[string]any
+		if err := json.Unmarshal([]byte(dualJSON), &dualObj); err != nil {
+			t.Fatalf("profile -dual json invalid: %v", err)
 		}
 	}
 }

@@ -6,41 +6,38 @@
 
 ## Features
 
-- **Ultra-Fast Static Linter & Auto-Fixer (`nixperf lint`)**: Hand-written Nix lexer/parser + parallel single-pass AST analyzer + whole-program cross-file/`flake.lock` pass scanning **45,995 `nixpkgs` files in ~1.05 s (>108 MiB/s internal throughput, 0 parse errors, 0 same-span overlaps)**. Detects **242 pathological Nix patterns** ([Static Lint Rules](#rules)) tagged with `EvaluatorImpact` (`both`, `iets-amplified`, `nix-boehm-gc`, `legacy-nix-only`), with **183 multi-pass converged deterministic auto-fixes** (`-fix`, `-fix-dry-run`, `-diff`), `nixperf.toml` config & per-path overrides, curated presets (`strict|recommended|minimal|iets|nixos`), git `-diff-only`/`-new-from-rev` ratcheting, `-profile` PGO heat prioritization, and rich/CI outputs (`rich`, `text`, `llm`, `json`, `sarif`, `github`).
+- **Ultra-Fast Static Linter, Incremental Cache & Watch Mode (`nixperf lint`)**: Hand-written Nix lexer/parser + parallel single-pass AST analyzer + whole-program cross-file/`flake.lock` pass scanning **45,995 `nixpkgs` files in ~1.05 s (>108 MiB/s internal throughput, 0 parse errors, 0 same-span overlaps)** — and **320 ms warm (3.3×–4.6× faster)** with the content-addressed `.gob` cache (`-cache`, `-cache-dir`) or continuous `-watch` mode. Detects **242 pathological Nix patterns** ([Static Lint Rules](#rules)) tagged with `EvaluatorImpact` (`both`, `iets-amplified`, `nix-boehm-gc`, `legacy-nix-only`), with **183 multi-pass converged deterministic auto-fixes** (`-fix`, `-fix-dry-run`, `-diff`), `nixperf.toml` config & per-path overrides, curated presets (`strict|recommended|minimal|iets|nixos`), git `-diff-only`/`-new-from-rev` ratcheting, `-profile` PGO heat prioritization, and rich/CI outputs (`rich`, `text`, `llm`, `json`, `sarif`, `github`).
+- **Static Symbolic Cost & Strictness Analyzer (`nixperf complexity -static` / `nixperf cost`)**: Bounded-depth abstract interpreter over Nix ASTs inferring degree-3 symbolic cost polynomials ($O(1)$–$O(N^3)$, $O(2^N)$) across multi-hop `let` helpers and custom recursion, plus WHNF thunk-tower strictness hazards — zero evaluator required (scans `nixpkgs/lib/lists.nix` in <7 ms).
+- **Whole-File Structural Auto-Refactorer & Flake Lock Simulator (`nixperf refactor`)**: Capture-avoiding loop-invariant hoisting (`PERF112`, `PERF228`) and repeated `fromJSON`/`fromTOML` consolidation (`PERF229`) with round-trip parse verification, paired with strictly advisory `flake.lock` `.follows` RAM-savings & age-risk simulation (`PERF078`, never auto-edits `flake.nix`).
+- **Derivation Closure Bloat & Rebuild Blast-Radius Simulator (`nixperf closure`)**: Zero-dependency `.drv` ATerm parser & DAG analyzer (`nix`, `iets --dump-drvs`, `-drv`, or `-dump-dir`) flagging oversized `drv.env` values, duplicate `passAsFile`/`env`/`inputSrc` content, critical-path depth, high fan-in choke points, and exact reverse-reachable rebuild `-blast-radius` simulations (`llm`, `json`, `mermaid`, `html`).
 - **E-Graph Equality-Saturation Superoptimizer (`nixperf superopt`)**: Explores multi-step algebraic equivalences (deforestation, catamorphism fusion, `catAttrs`/`intersectAttrs`/`removeAttrs` synthesis, `lib.pipe` fusion, `mapAttrs` composition) under empirically calibrated `-target nix|iets|both` cost models, with zero-prelude live semantic equivalence verification and `NIX_SHOW_STATS` benchmarking (`-verify`).
-- **Deterministic Empirical Complexity Profiler & Hunter (`nixperf complexity`)**: Sweeps parameterized Nix expressions across input sizes $N$ using exact noiseless evaluator counters (`-evaluator nix|iets`) to classify $O(1)$ / $O(\log N)$ / $O(N)$ / $O(N \log N)$ / $O(N^2)$ / $O(N^3)$ / $O(b^N)$ — or autonomously hunts entire library files (`-hunt`) for real superlinear functions.
-- **Deterministic Git Performance Bisect (`nixperf bisect`)**: Runs $O(\log C)$ binary search in an isolated temporary git worktree over deterministic evaluator counters (`calls`, `values`, `thunks`, `list_elements`, `op_updates`, `arena_bytes`, `gc_bytes`) to pinpoint the exact regressing commit without wall-clock noise.
-- **Dual-Evaluator Profiler, NixOS Module Attribution & Flamegraph Exports (`nixperf profile`)**: Combines OS `getrusage`, OOM-surviving `/proc` RSS timelines (preserving partial flamegraphs and peak RSS even if `nix` is OOM-killed), auto-detected NixOS/`evalModules` module attribution, C++ Nix stats (`NIX_SHOW_STATS`, `NIX_COUNT_CALLS`) or `iets` telemetry (`-evaluator iets`, `-profile-mode eval|alloc`), **Call-Graph Dominator Choke-Points**, **Memoization ROI Candidates**, automatic runtime anomaly detection ([`RT001`–`RT031`](#anomalies)), and `-format html` (interactive icicle SVG + sandwich view + RSS sparkline), `-format speedscope`, and `-format firefox` exports.
-- **Profile-Guided Optimization & Autonomous Speculative Tuning (`nixperf optimize`, `nixperf autotune`)**: `optimize` correlates static findings with hot flamegraph lines, runs dynamic hotspot diagnostics (`PG001`–`PG014`), and optionally applies profile-guided E-Graph superoptimization (`-superopt`). `autotune` runs a closed-loop candidate tournament with strict semantic parity checks before proposing or applying the fastest patch.
-- **Cross-Evaluator Benchmarking, Statistical Diffing & Parallel Scaling (`nixperf duel`, `nixperf scale`, `nixperf compare`)**: `duel` benchmarks Nix vs `iets` head-to-head with output-equivalence verification and statistical significance; `scale` sweeps `iets` worker counts (`-workers 1,2,4`); `compare` diffs profile JSON snapshots with `benchstat`-grade statistics (Welch's t-test, Mann-Whitney U, bootstrap 95% CI), Red/Blue Diff HTML (`-format html`), and CI regression gates.
+- **Deterministic Empirical Complexity Profiler, Hunter & Git Bisect (`nixperf complexity`)**: Sweeps parameterized Nix expressions across input sizes $N$ using exact noiseless evaluator counters (`-evaluator nix|iets`) to classify $O(1)$–$O(b^N)$, autonomously hunts library files (`-hunt`), or runs deterministic $O(\log C)$ git performance bisect (`-bisect`, alias `nixperf bisect`).
+- **Dual-Evaluator Profiler, `pprof`, Dual Time × Alloc, Live Monitor & NixOS Option Attribution (`nixperf profile`)**: Combines OS `getrusage`, OOM-surviving `/proc` RSS timelines, ~10 Hz `-live` ANSI progress monitor, NixOS `evalModules` module **and concrete option-path** attribution, `iets` Time × Alloc correlation matrix (`-dual`), multi-worker `-scale [workers]` sweep, Call-Graph Dominators, `RT001`–`RT031` anomalies, and native `-format pprof` (`.pb.gz` for `go tool pprof`), `-format html`, `-format speedscope`, and `-format firefox` exports.
+- **Profile-Guided Optimization, Closed-Loop Autotuning & Statistical Diffing (`nixperf optimize`, `nixperf compare`)**: `optimize` correlates static findings with hot flamegraph lines (`PG001`–`PG014`), runs `-superopt`, or launches parity-verified `-autotune`. `compare` diffs profile JSONs with `benchstat`-grade statistics (Welch's t-test, Mann-Whitney U, bootstrap 95% CI), Red/Blue Diff HTML (`-format html`), CI regression gates, or live head-to-head Nix vs `iets` `-duel`.
 - **Whole-Repo Dependency & Blame Graph (`nixperf graph`)**: Builds a static whole-program import/module/overlay/`callPackage` graph in milliseconds, identifying diamond parameterized imports, heavy blame chains, duplicate `nixpkgs` lock fixpoints, and exporting Mermaid diagrams (`-format mermaid`).
-- **Agent & Editor Protocol Servers (`nixperf mcp`, `nixperf lsp`)**: `mcp` serves 8 performance tools over JSON-RPC 2.0 stdio for AI coding agents; `lsp` provides real-time diagnostics, Nix/`iets` calibrated cost hover, quickfix actions, and E-Graph refactors in any LSP 3.17 editor.
+- **Agent & Editor Protocol Servers (`nixperf serve mcp|lsp`)**: `serve mcp` (alias `mcp`) serves **11 performance tools** over JSON-RPC 2.0 stdio for AI coding agents (including `static_cost`, `drv_closure`, and `structural_refactor`); `serve lsp` (alias `lsp`) provides real-time diagnostics, Nix/`iets` calibrated cost hover, quickfix actions, and E-Graph refactors in any LSP 3.17 editor.
 
 ## Quick Start
 
 ```sh
-# Lint & preview deterministic fixes
-nix run github:ryantm/nixperf -- lint -fix-dry-run -diff .
+# Incremental cached lint & preview deterministic fixes
+nix run github:ryantm/nixperf -- lint -cache -fix-dry-run -diff .
 
-# E-Graph superoptimization targeting both Nix and iets
-nix run github:ryantm/nixperf -- superopt -target both ./lib
+# Static symbolic Big-O & thunk-tower analysis (zero evaluator required)
+nix run github:ryantm/nixperf -- cost ./lib
 
-# Autonomous complexity hunt on a Nix library file
-nix run github:ryantm/nixperf -- complexity -hunt -evaluator iets -file ./lib/lists.nix
+# Structural hoisting preview + advisory flake.lock .follows impact audit
+nix run github:ryantm/nixperf -- refactor .
 
-# Profile a flake output and generate an interactive HTML flamegraph
-nix run github:ryantm/nixperf -- profile -runs 3 -format html -out report.html .#packages.x86_64-linux.default
+# Derivation closure bloat & rebuild blast-radius simulation
+nix run github:ryantm/nixperf -- closure -blast-radius src .#packages.x86_64-linux.default
 
-# Head-to-head Nix vs iets duel
-nix run github:ryantm/nixperf -- duel -runs 3 .#packages.x86_64-linux.default
+# Profile with live RSS monitor, native pprof export, or iets Time x Alloc correlation
+nix run github:ryantm/nixperf -- profile -live -format pprof -out eval.pb.gz .#packages.x86_64-linux.default
+nix run github:ryantm/nixperf -- profile -dual .#packages.x86_64-linux.default
 
-# Whole-repo dependency & blame graph
-nix run github:ryantm/nixperf -- graph .
-
-# Combined static + dynamic optimization dossier with profile-guided superopt
-nix run github:ryantm/nixperf -- optimize -superopt -save-baseline before.json .#packages.x86_64-linux.default
-
-# Compare before and after profiles
+# Head-to-head Nix vs iets duel or compare before/after profiles
+nix run github:ryantm/nixperf -- compare -duel -runs 3 .#packages.x86_64-linux.default
 nix run github:ryantm/nixperf -- compare before.json after.json
 ```
 
@@ -62,9 +59,10 @@ in x
 ## Documentation Index
 
 - [LLM Nix Optimization Workflow](#llm-workflow) — 4-step evidence-driven optimization loop for LLMs and humans.
-- [CLI Engines & Integrations](#cli-engines) — Complete guide to `superopt`, `complexity -hunt`, `bisect`, `duel`, `scale`, `graph`, `autotune`, `mcp`, `lsp`, flamegraph exports, and statistical diffing.
+- [CLI Engines & Integrations](#cli-engines) — Complete guide to consolidated CLI modes, `lint -cache/-watch`, `complexity -static`/`cost`, `refactor`, `closure`, `profile -dual/-live/-format pprof`, `superopt`, `bisect`, `duel`, `scale`, `graph`, `autotune`, and `serve mcp|lsp`.
 - [Configuration, CI & Editor Integrations](#integrations) — `nixperf.toml`, curated presets, `-diff-only` ratcheting, GitHub Action (`ryantm/nixperf@main`), editor/MCP setups, `pre-commit`, and `treefmt-nix`.
 - [Research & Empirical Benchmarks](#research) — Technical architecture and measured Nix 2.35 vs `iets 0.4.1` benchmark findings.
+- [Real-World Nixpkgs Case Studies](#case-studies) — Verified `nixpkgs/lib` asymptotic optimizations with strict semantic parity and cross-evaluator benchmarks.
 - [Static Lint Rules](#rules) — Complete reference for `PERF001`–`PERF242` with Nix/`iets` `EvaluatorImpact` classifications.
 - [Runtime Anomalies](#anomalies) — Complete reference for `RT001`–`RT031` detected during `nixperf profile`.
 - Agent-friendly Markdown index: [`llms.txt`](llms.txt) and [`llms-full.txt`](llms-full.txt).

@@ -1,13 +1,13 @@
 package compare
 
 import (
-	"encoding/json"
 	"fmt"
 	"math"
 	"sort"
 	"strings"
 
 	"github.com/ryantm/nixperf/internal/profile"
+	"github.com/ryantm/nixperf/internal/report"
 	"github.com/ryantm/nixperf/internal/stats"
 )
 
@@ -130,19 +130,13 @@ func Compare(base, cand *profile.ProfileResult, th Thresholds) *Result {
 
 	addMetric := func(name, unit string, before, after float64, deterministic bool, st *stats.StatDiff) MetricDelta {
 		delta := after - before
-		pct := 0.0
-		if before != 0 {
-			pct = (delta / before) * 100.0
-		} else if after != 0 {
-			pct = 100.0
-		}
 		m := MetricDelta{
 			Name:          name,
 			Unit:          unit,
 			Before:        before,
 			After:         after,
 			Delta:         delta,
-			DeltaPct:      pct,
+			DeltaPct:      report.PctDelta(before, after),
 			LowerGood:     true,
 			Deterministic: deterministic,
 			Stats:         st,
@@ -354,18 +348,12 @@ func diffCounts(beforeMap, afterMap map[string]int64, topN int) []CountDelta {
 		if delta == 0 {
 			return
 		}
-		pct := 0.0
-		if bv > 0 {
-			pct = 100.0 * float64(delta) / float64(bv)
-		} else if av > 0 {
-			pct = 100.0
-		}
 		out = append(out, CountDelta{
 			Name:     name,
 			Before:   bv,
 			After:    av,
 			Delta:    delta,
-			DeltaPct: pct,
+			DeltaPct: report.PctDelta(float64(bv), float64(av)),
 		})
 	}
 	for k, bv := range beforeMap {
@@ -509,11 +497,7 @@ func FormatLLM(res *Result) string {
 
 // FormatJSON formats Result as pretty JSON.
 func FormatJSON(res *Result) (string, error) {
-	raw, err := json.MarshalIndent(res, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	return string(raw) + "\n", nil
+	return report.MarshalJSON(res)
 }
 
 func formatMetricConfidence(m MetricDelta) string {

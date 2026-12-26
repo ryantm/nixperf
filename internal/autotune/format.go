@@ -1,9 +1,10 @@
 package autotune
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/ryantm/nixperf/internal/report"
 )
 
 // FormatLLM renders a structured Markdown dossier with candidate tournament results,
@@ -145,9 +146,5 @@ func FormatLLM(rep *Report) string {
 
 // FormatJSON renders Report as indented JSON.
 func FormatJSON(rep *Report) (string, error) {
-	raw, err := json.MarshalIndent(rep, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	return string(raw) + "\n", nil
+	return report.MarshalJSON(rep)
 }

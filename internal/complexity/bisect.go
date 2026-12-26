@@ -3,9 +3,7 @@ package complexity
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ryantm/nixperf/internal/profile"
+	"github.com/ryantm/nixperf/internal/report"
 )
 
 // BisectOptions configures a deterministic Git performance/complexity bisect run.
@@ -102,10 +101,7 @@ func RunBisect(ctx context.Context, opts BisectOptions) (*BisectReport, error) {
 		return nil, fmt.Errorf("bisect requires Expr, File, or Installable")
 	}
 
-	evalKind := strings.ToLower(strings.TrimSpace(opts.Evaluator))
-	if evalKind != "iets" {
-		evalKind = "nix"
-	}
+	evalKind := profile.NormalizeEvaluator(opts.Evaluator)
 
 	metric := strings.ToLower(strings.TrimSpace(opts.Metric))
 	if metric == "" {
@@ -327,20 +323,7 @@ func pickUntestedMid(lo, hi int, tested map[int]bool) int {
 }
 
 func computeDeltaPct(val, baseline float64) float64 {
-	if baseline == 0 {
-		if val == 0 {
-			return 0
-		}
-		if val > 0 {
-			return 100.0
-		}
-		return -100.0
-	}
-	pct := ((val - baseline) / baseline) * 100.0
-	if math.IsNaN(pct) || math.IsInf(pct, 0) {
-		return 0
-	}
-	return round2(pct)
+	return round2(report.PctDelta(baseline, val))
 }
 
 func isRegressed(val, baseline, thresholdPct float64) bool {
@@ -416,89 +399,17 @@ type bisectEvalTarget struct {
 }
 
 func evalSingleCounter(ctx context.Context, evalKind, metric string, t bisectEvalTarget) (float64, float64, error) {
-	if evalKind == "iets" {
-		return evalSingleCounterIets(ctx, metric, t)
-	}
-	return evalSingleCounterNix(ctx, metric, t)
-}
-
-func evalSingleCounterNix(ctx context.Context, metric string, t bisectEvalTarget) (float64, float64, error) {
-	tmpDir, err := os.MkdirTemp("", "nixperf-bisect-stats-*")
-	if err != nil {
-		return 0, 0, err
-	}
-	defer os.RemoveAll(tmpDir)
-	statsPath := filepath.Join(tmpDir, "stats.json")
-
-	var cmd *exec.Cmd
-	if t.Installable != "" {
-		args := []string{"eval", "--no-eval-cache"}
-		if t.Impure {
-			args = append(args, "--impure")
-		}
-		args = append(args, t.Installable)
-		cmd = exec.CommandContext(ctx, "nix", args...)
-	} else {
-		var evalExpr string
-		if t.Expr != "" {
-			evalExpr = t.Expr
-		} else {
-			abs, err := filepath.Abs(t.File)
-			if err != nil {
-				abs = t.File
-			}
-			evalExpr = fmt.Sprintf("(import %s)", nixPathExpr(abs))
-			if t.Attr != "" {
-				evalExpr = fmt.Sprintf("(%s.%s)", evalExpr, t.Attr)
-			}
-		}
-		args := []string{"--eval", "--option", "eval-cache", "false"}
-		if t.Strict {
-			args = append(args, "--strict")
-		}
-		args = append(args, "-E", evalExpr)
-		cmd = exec.CommandContext(ctx, "nix-instantiate", args...)
-	}
-
-	cmd.Dir = t.WorkDir
-	cmd.Env = append(os.Environ(),
-		"NIX_SHOW_STATS=1",
-		"NIX_COUNT_CALLS=1",
-		"NIX_SHOW_STATS_PATH="+statsPath,
-	)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-
-	t0 := time.Now()
-	if err := cmd.Run(); err != nil {
-		return 0, 0, fmt.Errorf("%v: %s", err, strings.TrimSpace(stderr.String()))
-	}
-	wallMs := float64(time.Since(t0).Microseconds()) / 1000.0
-
-	raw, err := os.ReadFile(statsPath)
-	if err != nil {
-		return 0, wallMs, err
-	}
-	st, err := profile.ParseNixStats(raw)
-	if err != nil {
-		return 0, wallMs, err
-	}
-	val, err := extractBisectMetric(metric, "nix", st, nil)
-	return val, wallMs, err
-}
-
-func evalSingleCounterIets(ctx context.Context, metric string, t bisectEvalTarget) (float64, float64, error) {
-	args := []string{"eval", "--no-cache", "--workers", "1"}
-	if t.Strict {
-		args = append(args, "--strict")
-	}
-	if t.Impure || t.Installable == "" {
-		args = append(args, "--impure")
+	eo := profile.EvalStatsOptions{
+		Evaluator:  evalKind,
+		Strict:     t.Strict,
+		Impure:     t.Impure || (evalKind == "iets" && t.Installable == ""),
+		CountCalls: true,
+		WorkDir:    t.WorkDir,
 	}
 	if t.Installable != "" {
-		args = append(args, t.Installable)
+		eo.Installable = t.Installable
 	} else if t.Expr != "" {
-		args = append(args, "-E", t.Expr)
+		eo.Expr = t.Expr
 	} else {
 		abs, err := filepath.Abs(t.File)
 		if err != nil {
@@ -508,27 +419,19 @@ func evalSingleCounterIets(ctx context.Context, metric string, t bisectEvalTarge
 		if t.Attr != "" {
 			evalExpr = fmt.Sprintf("(%s.%s)", evalExpr, t.Attr)
 		}
-		args = append(args, "-E", evalExpr)
+		eo.Expr = evalExpr
 	}
 
-	cmd := exec.CommandContext(ctx, "iets", args...)
-	cmd.Dir = t.WorkDir
-	cmd.Env = append(os.Environ(), "IETS_STATS=1", "IETS_PROGRESS=0")
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-
-	t0 := time.Now()
-	if err := cmd.Run(); err != nil {
-		return 0, 0, fmt.Errorf("%v: %s", err, strings.TrimSpace(stderr.String()))
+	res, err := profile.EvalStats(ctx, eo)
+	if err != nil {
+		wallMs := 0.0
+		if res != nil {
+			wallMs = res.WallMs
+		}
+		return 0, wallMs, err
 	}
-	wallMs := float64(time.Since(t0).Microseconds()) / 1000.0
-
-	ist, synth := profile.ParseIetsStats(stderr.Bytes())
-	if ist == nil || synth == nil {
-		return 0, wallMs, fmt.Errorf("failed to parse IETS_STATS output")
-	}
-	val, err := extractBisectMetric(metric, "iets", synth, ist)
-	return val, wallMs, err
+	val, err := extractBisectMetric(metric, evalKind, res.NixStats, res.IetsStats)
+	return val, res.WallMs, err
 }
 
 func resolveCommitChain(ctx context.Context, repoRoot, goodSHA, badSHA string, firstParent bool) ([]string, error) {
@@ -723,9 +626,5 @@ func FormatBisectLLM(rep *BisectReport) string {
 
 // FormatBisectJSON renders BisectReport as indented JSON.
 func FormatBisectJSON(rep *BisectReport) (string, error) {
-	raw, err := json.MarshalIndent(rep, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	return string(raw) + "\n", nil
+	return report.MarshalJSON(rep)
 }

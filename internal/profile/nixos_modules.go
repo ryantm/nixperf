@@ -2,6 +2,9 @@ package profile
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,6 +29,16 @@ type ModuleCost struct {
 	TopPhase string  `json:"top_phase,omitempty"` // dominant evalModules phase for this module
 }
 
+// OptionCost attributes NixOS / evalModules evaluation cost to a concrete option path
+// (e.g. services.foo.bar, environment.systemPackages, systemd.services).
+type OptionCost struct {
+	OptionPath string  `json:"option_path"`
+	Module     string  `json:"module,omitempty"`
+	Samples    int64   `json:"samples"`
+	Pct        float64 `json:"pct"`
+	Snippet    string  `json:"snippet,omitempty"`
+}
+
 // NixOSModuleSummary holds auto-detected NixOS / Home Manager / nix-darwin / lib.evalModules attribution.
 type NixOSModuleSummary struct {
 	Detected           bool           `json:"detected"`
@@ -34,6 +47,7 @@ type NixOSModuleSummary struct {
 	ModuleSharePct     float64        `json:"module_share_pct"`
 	PhaseBreakdown     []ModulePhase  `json:"phase_breakdown,omitempty"`
 	TopModules         []ModuleCost   `json:"top_modules,omitempty"`
+	TopOptions         []OptionCost   `json:"top_options,omitempty"`
 	MergeHotspots      []HotspotEntry `json:"merge_hotspots,omitempty"`
 }
 
@@ -175,6 +189,10 @@ func DetectNixOSModules(r *ProfileResult, topN int) *NixOSModuleSummary {
 	}
 
 	if fg == nil || fg.TotalSamples <= 0 {
+		// Even without flamegraph samples, Derived.TopAttributes may reveal option paths.
+		if len(r.Derived.TopAttributes) > 0 {
+			summary.TopOptions = extractTopNixOSOptions(r, nil, nil, nil, 0, topN)
+		}
 		return summary
 	}
 
@@ -227,13 +245,33 @@ func DetectNixOSModules(r *ProfileResult, topN int) *NixOSModuleSummary {
 			}
 		}
 	}
+	for _, h := range fg.TopSelf {
+		if h.NormFile != "" {
+			if h.File != "" && origFileByNorm[h.NormFile] == "" {
+				origFileByNorm[h.NormFile] = h.File
+			}
+			if h.Scope != "" && scopeByNorm[h.NormFile] == "" {
+				scopeByNorm[h.NormFile] = h.Scope
+			}
+		}
+	}
+	for _, h := range fg.UserHotspots {
+		if h.NormFile != "" {
+			if h.File != "" && origFileByNorm[h.NormFile] == "" {
+				origFileByNorm[h.NormFile] = h.File
+			}
+			if h.Scope != "" && scopeByNorm[h.NormFile] == "" {
+				scopeByNorm[h.NormFile] = h.Scope
+			}
+		}
+	}
 
 	phaseSamples := make(map[string]int64)
 	type modAgg struct {
-		module   string
-		scope    string
-		samples  int64
-		byPhase  map[string]int64
+		module  string
+		scope   string
+		samples int64
+		byPhase map[string]int64
 	}
 	modMap := make(map[string]*modAgg)
 	type mergeAgg struct {
@@ -407,6 +445,8 @@ func DetectNixOSModules(r *ProfileResult, topN int) *NixOSModuleSummary {
 		attachSnippets(hs)
 		summary.MergeHotspots = hs
 	}
+
+	summary.TopOptions = extractTopNixOSOptions(r, stacks, origFileByNorm, scopeByNorm, totalModSamples, topN)
 
 	return summary
 }
@@ -666,4 +706,786 @@ func PhaseDisplayName(phase string) string {
 		return "unknown"
 	}
 	return fmt.Sprintf("%s", phase)
+}
+
+var (
+	// Matches `config.<path>` or `options.<path>` anywhere in a line or snippet.
+	reConfigOrOptionsPath = regexp.MustCompile(`\b(config|options)\.([A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)*)`)
+	// Matches `cfg = config.<path>;` alias declarations common in NixOS modules.
+	reCfgAliasDecl = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*config\.([A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)*)\s*;`)
+	// Matches an attribute assignment LHS at the start of a trimmed Nix line:
+	//   services.foo.bar = ...
+	//   options.myApp.enable = lib.mkOption { ...
+	//   virtualHosts."example.com" = {
+	reNixAttrAssignLHS = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_-]*(?:\.(?:[A-Za-z_][A-Za-z0-9_-]*|"[^"]+"))*)\s*=([^=]|$)`)
+	// Matches known top-level NixOS / Home Manager / nix-darwin option paths in snippets.
+	reKnownOptionPath = regexp.MustCompile(`\b((?:services|systemd|environment|networking|boot|programs|security|users|hardware|virtualisation|nix|nixpkgs|system|fileSystems|swapDevices|console|i18n|time|fonts|sound|powerManagement|documentation|xdg|home|wayland|xserver|qt|gtk|targets|launchd|homebrew)\.[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)*)`)
+)
+
+var knownOptionNamespaces = map[string]bool{
+	"services":        true,
+	"systemd":         true,
+	"environment":     true,
+	"networking":      true,
+	"boot":            true,
+	"programs":        true,
+	"security":        true,
+	"users":           true,
+	"hardware":        true,
+	"virtualisation":  true,
+	"nix":             true,
+	"nixpkgs":         true,
+	"system":          true,
+	"fileSystems":     true,
+	"swapDevices":     true,
+	"console":         true,
+	"i18n":            true,
+	"time":            true,
+	"fonts":           true,
+	"sound":           true,
+	"powerManagement": true,
+	"documentation":   true,
+	"xdg":             true,
+	"home":            true,
+	"wayland":         true,
+	"xserver":         true,
+	"qt":              true,
+	"gtk":             true,
+	"targets":         true,
+	"launchd":         true,
+	"homebrew":        true,
+}
+
+var mkOptionMetaAttrs = map[string]bool{
+	"type":        true,
+	"default":     true,
+	"defaultText": true,
+	"example":     true,
+	"description": true,
+	"apply":       true,
+	"internal":    true,
+	"visible":     true,
+	"readOnly":    true,
+}
+
+var ignoredOptionLeadingTokens = map[string]bool{
+	"lib":      true,
+	"pkgs":     true,
+	"builtins": true,
+	"self":     true,
+	"inputs":   true,
+	"super":    true,
+	"final":    true,
+	"prev":     true,
+	"imports":  true,
+	"meta":     true,
+	"let":      true,
+	"in":       true,
+	"with":     true,
+	"inherit":  true,
+	"assert":   true,
+	"if":       true,
+	"then":     true,
+	"else":     true,
+}
+
+// extractTopNixOSOptions extracts and ranks concrete NixOS / evalModules option paths
+// contributing to mergeDefinitions and module evaluation cost.
+func extractTopNixOSOptions(
+	r *ProfileResult,
+	stacks []FoldedStackEntry,
+	origFileByNorm map[string]string,
+	scopeByNorm map[string]string,
+	totalModSamples int64,
+	topN int,
+) []OptionCost {
+	if r == nil {
+		return nil
+	}
+	if topN <= 0 {
+		topN = 15
+	}
+
+	// Build snippet and original-file caches from available flamegraph/stats metadata.
+	snippetByDisplay := make(map[string]string)
+	origFiles := make(map[string]string, len(origFileByNorm))
+	for k, v := range origFileByNorm {
+		origFiles[k] = v
+	}
+	if r.Flamegraph != nil {
+		for _, list := range [][]HotspotEntry{
+			r.Flamegraph.TopInclusive,
+			r.Flamegraph.TopSelf,
+			r.Flamegraph.UserHotspots,
+		} {
+			for _, h := range list {
+				if h.Snippet != "" && snippetByDisplay[h.Display] == "" {
+					snippetByDisplay[h.Display] = h.Snippet
+				}
+				if h.NormFile != "" && h.File != "" && origFiles[h.NormFile] == "" {
+					origFiles[h.NormFile] = h.File
+				}
+			}
+		}
+	}
+	// Also index full paths from NixStats.Attributes for Derived.TopAttributes resolution.
+	attrOrigByDisplay := make(map[string]string)
+	if r.NixStats != nil {
+		for _, at := range r.NixStats.Attributes {
+			nf, _ := normalizeFilePath(at.File, r.WorkDir)
+			disp := fmt.Sprintf("%s:%d:%d", nf, at.Line, at.Column)
+			if at.File != "" {
+				attrOrigByDisplay[disp] = at.File
+				if origFiles[nf] == "" {
+					origFiles[nf] = at.File
+				}
+			}
+		}
+	}
+
+	resolveDiskPath := func(normFile string) string {
+		if normFile == "" || normFile == "<expr>" || strings.HasPrefix(normFile, "«") || strings.HasPrefix(normFile, "primop") {
+			return ""
+		}
+		if orig := origFiles[normFile]; orig != "" {
+			return orig
+		}
+		if filepath.IsAbs(normFile) {
+			return normFile
+		}
+		if !strings.HasPrefix(normFile, "<") && r.WorkDir != "" {
+			return filepath.Join(r.WorkDir, normFile)
+		}
+		return ""
+	}
+
+	fileCache := make(map[string][]string)
+	cfgAliasCache := make(map[string]map[string]string)
+	loadFileLines := func(path string) []string {
+		if path == "" || strings.HasPrefix(path, "«") {
+			return nil
+		}
+		if lines, ok := fileCache[path]; ok {
+			return lines
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			fileCache[path] = nil
+			return nil
+		}
+		lines := strings.Split(string(raw), "\n")
+		fileCache[path] = lines
+		return lines
+	}
+	loadCfgAliases := func(path string, lines []string) map[string]string {
+		if m, ok := cfgAliasCache[path]; ok {
+			return m
+		}
+		m := extractCfgAliases(lines)
+		cfgAliasCache[path] = m
+		return m
+	}
+
+	type optAgg struct {
+		optionPath string
+		samples    int64
+		modHits    map[string]int64
+		snippet    string
+		fromStack  bool
+	}
+	optMap := make(map[string]*optAgg)
+	recordOption := func(optPath, modFile, snippet string, samples int64, fromStack bool) {
+		optPath = normalizeOptionPath(optPath)
+		if optPath == "" || samples <= 0 {
+			return
+		}
+		ag, ok := optMap[optPath]
+		if !ok {
+			ag = &optAgg{
+				optionPath: optPath,
+				modHits:    make(map[string]int64),
+			}
+			optMap[optPath] = ag
+		}
+		if fromStack {
+			ag.samples += samples
+			ag.fromStack = true
+		} else if !ag.fromStack {
+			ag.samples += samples
+		}
+		if modFile != "" {
+			ag.modHits[modFile] += samples
+		}
+		if ag.snippet == "" && snippet != "" {
+			ag.snippet = trimOptionSnippet(snippet)
+		}
+	}
+
+	// 1. Walk module-system folded stacks and extract concrete option paths from module frames.
+	cmdHasModuleTarget := false
+	for _, arg := range r.Command {
+		for _, tok := range installableModuleTokens {
+			if strings.Contains(arg, tok) {
+				cmdHasModuleTarget = true
+				break
+			}
+		}
+	}
+
+	var mergeStackSamples int64
+	for _, st := range stacks {
+		if st.Samples <= 0 || len(st.Frames) == 0 {
+			continue
+		}
+		if !cmdHasModuleTarget && !stackInvolvesModuleSystem(st.Frames) {
+			continue
+		}
+		if stackInvolvesMerge(st.Frames) {
+			mergeStackSamples += st.Samples
+		}
+
+		// Scan from leaf to root for the deepest non-core-lib frame yielding an option path.
+		var foundOpt, foundMod, foundSnip string
+		for i := len(st.Frames) - 1; i >= 0; i-- {
+			fr := st.Frames[i]
+			nf, ln, _, fnName := parseDisplayParts(fr)
+			if nf != "" && isCoreNixpkgsLibFile(nf) {
+				continue
+			}
+
+			// First try reading the source file at (nf, ln) for enclosing option context.
+			diskPath := resolveDiskPath(nf)
+			if diskPath != "" && ln > 0 {
+				if lines := loadFileLines(diskPath); len(lines) > 0 && ln <= len(lines) {
+					aliases := loadCfgAliases(diskPath, lines)
+					if opt, snip := extractOptionPathFromLines(lines, ln, aliases); opt != "" {
+						foundOpt = opt
+						foundMod = nf
+						foundSnip = snip
+						break
+					}
+				}
+			}
+
+			// Fallback 2: check snippet already attached to HotspotEntry (for saved JSON profiles).
+			if snip := snippetByDisplay[fr]; snip != "" {
+				if opt := extractOptionPathFromSnippet(snip, nil); opt != "" {
+					foundOpt = opt
+					foundMod = nf
+					foundSnip = snip
+					break
+				}
+			}
+
+			// Fallback 3: check frame symbol name (e.g. `services.foo.bar` or `config.systemd.services`).
+			if opt := extractOptionPathFromFrameName(fnName); opt != "" {
+				foundOpt = opt
+				foundMod = nf
+				foundSnip = snippetByDisplay[fr]
+				break
+			}
+		}
+
+		if foundOpt != "" {
+			if foundMod == "" {
+				foundMod, _ = findDeepestModuleFile(st.Frames, scopeByNorm)
+			}
+			recordOption(foundOpt, foundMod, foundSnip, st.Samples, true)
+		}
+	}
+
+	// 2. Inspect Derived.TopAttributes (from NIX_COUNT_CALLS=1) for hot attribute lookups
+	// inside module files (`config.<path>`, `options.<path>`, `mkOption`, or NixOS option namespaces).
+	if len(r.Derived.TopAttributes) > 0 {
+		type attrMatch struct {
+			optPath string
+			modFile string
+			snippet string
+			count   int64
+		}
+		var matches []attrMatch
+		var totalAttrCount int64
+		for _, at := range r.Derived.TopAttributes {
+			if at.Count <= 0 {
+				continue
+			}
+			nf, ln, _, _ := parseDisplayParts(at.Display)
+			if nf == "" || ln <= 0 || isCoreNixpkgsLibFile(nf) {
+				continue
+			}
+			diskPath := attrOrigByDisplay[at.Display]
+			if diskPath == "" {
+				diskPath = resolveDiskPath(nf)
+			}
+			if diskPath == "" {
+				continue
+			}
+			lines := loadFileLines(diskPath)
+			if len(lines) == 0 || ln > len(lines) {
+				continue
+			}
+			aliases := loadCfgAliases(diskPath, lines)
+			opt, snip := extractOptionPathFromLines(lines, ln, aliases)
+			if opt == "" {
+				continue
+			}
+			matches = append(matches, attrMatch{
+				optPath: opt,
+				modFile: nf,
+				snippet: snip,
+				count:   at.Count,
+			})
+			totalAttrCount += at.Count
+		}
+
+		if len(matches) > 0 && totalAttrCount > 0 {
+			// Scale attribute counts into sample units when flamegraph samples exist, so Pct stays on [0, 100].
+			baseSamples := mergeStackSamples
+			if baseSamples <= 0 {
+				baseSamples = totalModSamples
+			}
+			if baseSamples <= 0 && r.Flamegraph != nil {
+				baseSamples = r.Flamegraph.TotalSamples
+			}
+			for _, m := range matches {
+				estSamples := m.count
+				if baseSamples > 0 {
+					estSamples = int64(float64(baseSamples) * float64(m.count) / float64(totalAttrCount))
+					if estSamples <= 0 {
+						estSamples = 1
+					}
+				}
+				recordOption(m.optPath, m.modFile, m.snippet, estSamples, false)
+			}
+		}
+	}
+
+	if len(optMap) == 0 {
+		return nil
+	}
+
+	var denom int64
+	if r.Flamegraph != nil && r.Flamegraph.TotalSamples > 0 {
+		denom = r.Flamegraph.TotalSamples
+	} else {
+		for _, ag := range optMap {
+			denom += ag.samples
+		}
+	}
+	if denom <= 0 {
+		denom = 1
+	}
+
+	opts := make([]OptionCost, 0, len(optMap))
+	for _, ag := range optMap {
+		bestMod := ""
+		var bestModHits int64
+		for m, c := range ag.modHits {
+			if c > bestModHits || (c == bestModHits && m < bestMod) {
+				bestMod = m
+				bestModHits = c
+			}
+		}
+		pct := 100.0 * float64(ag.samples) / float64(denom)
+		if pct > 100.0 {
+			pct = 100.0
+		}
+		opts = append(opts, OptionCost{
+			OptionPath: ag.optionPath,
+			Module:     bestMod,
+			Samples:    ag.samples,
+			Pct:        pct,
+			Snippet:    ag.snippet,
+		})
+	}
+
+	sort.Slice(opts, func(i, j int) bool {
+		if opts[i].Samples != opts[j].Samples {
+			return opts[i].Samples > opts[j].Samples
+		}
+		return opts[i].OptionPath < opts[j].OptionPath
+	})
+	if len(opts) > topN {
+		opts = opts[:topN]
+	}
+	return opts
+}
+
+func stackInvolvesMerge(frames []string) bool {
+	for _, fr := range frames {
+		_, name := splitDisplayFrame(fr)
+		low := strings.ToLower(name)
+		if strings.Contains(low, "mergedefinitions") ||
+			strings.Contains(low, "mergemodules") ||
+			strings.Contains(low, "evaloptionvalue") ||
+			strings.Contains(low, "mergeoptiondecls") ||
+			strings.Contains(low, "pushdownproperties") ||
+			strings.Contains(low, "dischargeproperties") {
+			return true
+		}
+	}
+	return false
+}
+
+func extractCfgAliases(lines []string) map[string]string {
+	aliases := make(map[string]string)
+	limit := min(len(lines), 120)
+	for _, ln := range lines[:limit] {
+		if m := reCfgAliasDecl.FindStringSubmatch(ln); m != nil {
+			aliases[m[1]] = m[2]
+		}
+	}
+	return aliases
+}
+
+// extractOptionPathFromLines inspects the target 1-based line and enclosing Nix attrset blocks
+// in a module file to determine the concrete NixOS option path.
+func extractOptionPathFromLines(lines []string, line int, cfgAliases map[string]string) (string, string) {
+	if line <= 0 || line > len(lines) {
+		return "", ""
+	}
+	rawLine := lines[line-1]
+	snippet := trimOptionSnippet(rawLine)
+	codeLine := stripNixLineComment(strings.TrimSpace(rawLine))
+
+	// 1. Check direct explicit `config.<path>` or `options.<path>` on the target line.
+	if m := reConfigOrOptionsPath.FindStringSubmatch(codeLine); m != nil {
+		if opt := normalizeOptionPath(m[2]); opt != "" {
+			return opt, snippet
+		}
+	}
+
+	// 2. Check alias references like `cfg.enable` when `cfg = config.services.foo;` was declared.
+	if opt := resolveAliasInSnippet(codeLine, cfgAliases); opt != "" {
+		return opt, snippet
+	}
+
+	// 3. Check if the line itself assigns an option path or lives inside an enclosing
+	// `config = { ... }`, `options = { ... }`, or `mkOption { ... }` block.
+	lineLHS := extractLineAttrLHS(codeLine)
+	lineIsMkOption := isMkOptionLine(codeLine)
+
+	// If the line itself is a full known NixOS option assignment (e.g. `services.nginx.enable = true;`
+	// or `environment.systemPackages = [ ... ];`) or `options.<x> = mkOption`, accept immediately.
+	if lineLHS != "" {
+		if cleaned, explicit := stripConfigOptionsPrefix(lineLHS); explicit && cleaned != "" {
+			return cleaned, snippet
+		}
+		if isKnownOptionPath(lineLHS) {
+			return lineLHS, snippet
+		}
+	}
+
+	// Walk upward to collect enclosing attribute-set / list blocks (`{` / `[` with unclosed depth).
+	var ancestors []string
+	insideMkOption := lineIsMkOption
+	explicitContext := false
+	braceDepth := 0   // positive when we have seen more `}` than `{` scanning backward
+	bracketDepth := 0 // positive when we have seen more `]` than `[` scanning backward
+
+	// Start with any closing delimiters on the current line itself? No — start above line-1
+	// so enclosing blocks opened on earlier lines are matched when net open > 0.
+	minScan := max(0, line-1-80)
+	for i := line - 2; i >= minScan; i-- {
+		cur := stripNixLineComment(strings.TrimSpace(lines[i]))
+		if cur == "" {
+			continue
+		}
+		opens, closes, bOpens, bCloses := countNixDelims(cur)
+		braceDepth += closes - opens
+		bracketDepth += bCloses - bOpens
+
+		if braceDepth < 0 || bracketDepth < 0 {
+			// This line opened an enclosing `{` or `[` block!
+			if braceDepth < 0 {
+				braceDepth = 0
+			}
+			if bracketDepth < 0 {
+				bracketDepth = 0
+			}
+			if isMkOptionLine(cur) {
+				insideMkOption = true
+			}
+			if lhs := extractLineAttrLHS(cur); lhs != "" {
+				if lhs == "config" || lhs == "options" || strings.HasPrefix(lhs, "config.") || strings.HasPrefix(lhs, "options.") {
+					explicitContext = true
+				}
+				ancestors = append(ancestors, lhs)
+				// Stop once we reach a top-level `config` / `options` block.
+				if lhs == "config" || lhs == "options" {
+					break
+				}
+			}
+		}
+	}
+
+	// Reverse ancestors so they go outermost -> innermost.
+	for l, r := 0, len(ancestors)-1; l < r; l, r = l+1, r-1 {
+		ancestors[l], ancestors[r] = ancestors[r], ancestors[l]
+	}
+
+	// Combine ancestors + current line LHS (unless current line is a mkOption metadata attr like `type = ...;`).
+	parts := make([]string, 0, len(ancestors)+1)
+	parts = append(parts, ancestors...)
+	if lineLHS != "" && !(insideMkOption && mkOptionMetaAttrs[lineLHS]) {
+		parts = append(parts, lineLHS)
+	}
+
+	if len(parts) > 0 {
+		joined := strings.Join(parts, ".")
+		cleaned, stripped := stripConfigOptionsPrefix(joined)
+		if stripped {
+			explicitContext = true
+		}
+		if explicitContext || insideMkOption || isKnownOptionPath(cleaned) {
+			if opt := normalizeOptionPath(cleaned); opt != "" {
+				return opt, snippet
+			}
+		}
+	}
+
+	// 4. Final fallback: scan target line for any known NixOS namespace path (e.g. `services.foo.bar`).
+	if opt := extractOptionPathFromSnippet(codeLine, cfgAliases); opt != "" {
+		return opt, snippet
+	}
+
+	return "", ""
+}
+
+func extractOptionPathFromSnippet(snippet string, cfgAliases map[string]string) string {
+	code := stripNixLineComment(strings.TrimSpace(snippet))
+	if code == "" {
+		return ""
+	}
+	if m := reConfigOrOptionsPath.FindStringSubmatch(code); m != nil {
+		if opt := normalizeOptionPath(m[2]); opt != "" {
+			return opt
+		}
+	}
+	if opt := resolveAliasInSnippet(code, cfgAliases); opt != "" {
+		return opt
+	}
+	if lhs := extractLineAttrLHS(code); lhs != "" {
+		if cleaned, explicit := stripConfigOptionsPrefix(lhs); explicit && cleaned != "" {
+			return normalizeOptionPath(cleaned)
+		}
+		if isMkOptionLine(code) || isKnownOptionPath(lhs) {
+			if opt := normalizeOptionPath(lhs); opt != "" {
+				return opt
+			}
+		}
+	}
+	if m := reKnownOptionPath.FindStringSubmatch(code); m != nil {
+		if opt := normalizeOptionPath(m[1]); opt != "" {
+			return opt
+		}
+	}
+	return ""
+}
+
+func extractOptionPathFromFrameName(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" || strings.HasPrefix(name, "primop") {
+		return ""
+	}
+	if cleaned, explicit := stripConfigOptionsPrefix(name); explicit && cleaned != "" {
+		return normalizeOptionPath(cleaned)
+	}
+	if isKnownOptionPath(name) {
+		return normalizeOptionPath(name)
+	}
+	return ""
+}
+
+func resolveAliasInSnippet(code string, aliases map[string]string) string {
+	for alias, prefix := range aliases {
+		needle := alias + "."
+		idx := strings.Index(code, needle)
+		if idx < 0 {
+			continue
+		}
+		if idx > 0 {
+			prev := code[idx-1]
+			if (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') || prev == '_' || prev == '.' {
+				continue
+			}
+		}
+		rest := code[idx+len(needle):]
+		var seg strings.Builder
+		for i := 0; i < len(rest); i++ {
+			c := rest[i]
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' {
+				seg.WriteByte(c)
+			} else {
+				break
+			}
+		}
+		tail := strings.Trim(seg.String(), ".")
+		if tail != "" {
+			return normalizeOptionPath(prefix + "." + tail)
+		}
+		return normalizeOptionPath(prefix)
+	}
+	return ""
+}
+
+func extractLineAttrLHS(codeLine string) string {
+	m := reNixAttrAssignLHS.FindStringSubmatch(codeLine)
+	if m == nil {
+		return ""
+	}
+	lhs := strings.TrimSpace(m[1])
+	first := strings.SplitN(lhs, ".", 2)[0]
+	if ignoredOptionLeadingTokens[first] {
+		return ""
+	}
+	return lhs
+}
+
+func isMkOptionLine(codeLine string) bool {
+	return strings.Contains(codeLine, "mkOption") ||
+		strings.Contains(codeLine, "mkEnableOption") ||
+		strings.Contains(codeLine, "mkPackageOption")
+}
+
+func stripConfigOptionsPrefix(path string) (string, bool) {
+	path = strings.TrimSpace(path)
+	if path == "config" || path == "options" {
+		return "", true
+	}
+	if strings.HasPrefix(path, "config.") {
+		return strings.TrimPrefix(path, "config."), true
+	}
+	if strings.HasPrefix(path, "options.") {
+		return strings.TrimPrefix(path, "options."), true
+	}
+	return path, false
+}
+
+func isKnownOptionPath(path string) bool {
+	if !strings.Contains(path, ".") {
+		return false
+	}
+	first := strings.SplitN(path, ".", 2)[0]
+	return knownOptionNamespaces[first]
+}
+
+func normalizeOptionPath(path string) string {
+	path = strings.TrimSpace(path)
+	path, _ = stripConfigOptionsPrefix(path)
+	path = strings.Trim(path, ".")
+	if path == "" {
+		return ""
+	}
+	// Collapse overly deep paths (e.g. inside sub-sub-attrs) to at most 4 segments for crisp grouping.
+	rawSegs := splitOptionSegments(path)
+	segs := make([]string, 0, len(rawSegs))
+	for _, s := range rawSegs {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		segs = append(segs, s)
+	}
+	if len(segs) == 0 {
+		return ""
+	}
+	first := strings.Trim(segs[0], `"`)
+	if ignoredOptionLeadingTokens[first] || first == "config" || first == "options" || first == "cfg" {
+		return ""
+	}
+	if len(segs) > 4 {
+		segs = segs[:4]
+	}
+	return strings.Join(segs, ".")
+}
+
+func splitOptionSegments(path string) []string {
+	var segs []string
+	var cur strings.Builder
+	inQuote := false
+	for i := 0; i < len(path); i++ {
+		c := path[i]
+		if c == '"' {
+			inQuote = !inQuote
+			cur.WriteByte(c)
+			continue
+		}
+		if c == '.' && !inQuote {
+			segs = append(segs, cur.String())
+			cur.Reset()
+			continue
+		}
+		cur.WriteByte(c)
+	}
+	if cur.Len() > 0 {
+		segs = append(segs, cur.String())
+	}
+	return segs
+}
+
+func stripNixLineComment(s string) string {
+	inStr := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if c == '\\' && inStr {
+			escaped = true
+			continue
+		}
+		if c == '"' {
+			inStr = !inStr
+			continue
+		}
+		if c == '#' && !inStr {
+			return strings.TrimSpace(s[:i])
+		}
+	}
+	return s
+}
+
+func countNixDelims(s string) (braceOpen, braceClose, bracketOpen, bracketClose int) {
+	inStr := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if c == '\\' && inStr {
+			escaped = true
+			continue
+		}
+		if c == '"' {
+			inStr = !inStr
+			continue
+		}
+		if inStr {
+			continue
+		}
+		switch c {
+		case '{':
+			braceOpen++
+		case '}':
+			braceClose++
+		case '[':
+			bracketOpen++
+		case ']':
+			bracketClose++
+		}
+	}
+	return
+}
+
+func trimOptionSnippet(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) > 120 {
+		return s[:117] + "..."
+	}
+	return s
 }

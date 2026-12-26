@@ -505,6 +505,21 @@ func writeNixOSModulePanel(b *strings.Builder, nm *NixOSModuleSummary) {
 		b.WriteString("</tbody>\n</table></div>\n")
 	}
 
+	if len(nm.TopOptions) > 0 {
+		b.WriteString("<h3>Most Expensive Option Paths</h3>\n")
+		b.WriteString("<div class=\"table-wrap\"><table class=\"data-table\">\n<thead><tr><th>Option Path</th><th>Module</th><th class=\"num\">Samples</th><th class=\"num\">Eval %</th><th>Source</th></tr></thead>\n<tbody>\n")
+		for _, opt := range nm.TopOptions[:min(15, len(nm.TopOptions))] {
+			snip := opt.Snippet
+			if len(snip) > 80 {
+				snip = snip[:77] + "..."
+			}
+			fmt.Fprintf(b, "<tr><td><code>%s</code></td><td><code>%s</code></td><td class=\"num\">%s</td><td class=\"num\"><div class=\"mini-bar-wrap\"><span><strong>%.1f%%</strong></span><div class=\"mini-bar\"><div class=\"mini-fill scope-user\" style=\"width:%.1f%%\"></div></div></div></td><td><code>%s</code></td></tr>\n",
+				html.EscapeString(opt.OptionPath), html.EscapeString(opt.Module), fmtInt(opt.Samples),
+				opt.Pct, clampPct(opt.Pct), html.EscapeString(snip))
+		}
+		b.WriteString("</tbody>\n</table></div>\n")
+	}
+
 	if len(nm.MergeHotspots) > 0 {
 		b.WriteString("<h3>Top Merge &amp; Module-System Hotspots</h3>\n")
 		b.WriteString("<div class=\"table-wrap\"><table class=\"data-table\">\n<thead><tr><th>Frame</th><th class=\"num\">Incl %</th><th class=\"num\">Self %</th></tr></thead>\n<tbody>\n")

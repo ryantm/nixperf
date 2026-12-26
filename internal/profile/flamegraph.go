@@ -4,11 +4,11 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/ryantm/nixperf/internal/report"
 )
 
 // FrameInfo represents a parsed Nix flamegraph frame.
@@ -25,21 +25,21 @@ type FrameInfo struct {
 
 // HotspotEntry summarizes samples for a function or file.
 type HotspotEntry struct {
-	Display        string   `json:"display"`
-	File           string   `json:"file,omitempty"`
-	NormFile       string   `json:"norm_file,omitempty"`
-	Line           int      `json:"line,omitempty"`
-	Col            int      `json:"col,omitempty"`
-	Name           string   `json:"name,omitempty"`
-	Scope          string   `json:"scope"`
-	SelfSamples    int64    `json:"self_samples"`
-	SelfPct        float64  `json:"self_pct"`
-	InclSamples    int64    `json:"incl_samples"`
-	InclPct        float64  `json:"incl_pct"`
-	BoundarySamples int64   `json:"boundary_samples,omitempty"`
-	BoundaryPct    float64  `json:"boundary_pct,omitempty"`
-	TopCallees     []string `json:"top_callees,omitempty"`
-	Snippet        string   `json:"snippet,omitempty"`
+	Display         string   `json:"display"`
+	File            string   `json:"file,omitempty"`
+	NormFile        string   `json:"norm_file,omitempty"`
+	Line            int      `json:"line,omitempty"`
+	Col             int      `json:"col,omitempty"`
+	Name            string   `json:"name,omitempty"`
+	Scope           string   `json:"scope"`
+	SelfSamples     int64    `json:"self_samples"`
+	SelfPct         float64  `json:"self_pct"`
+	InclSamples     int64    `json:"incl_samples"`
+	InclPct         float64  `json:"incl_pct"`
+	BoundarySamples int64    `json:"boundary_samples,omitempty"`
+	BoundaryPct     float64  `json:"boundary_pct,omitempty"`
+	TopCallees      []string `json:"top_callees,omitempty"`
+	Snippet         string   `json:"snippet,omitempty"`
 }
 
 // FileHotspot aggregates sample time per source file.
@@ -426,10 +426,11 @@ func ParseFlamegraph(raw []byte, workDir string, freq int, topN int) *Flamegraph
 }
 
 // parseFrame parses a Nix flamegraph frame like:
-//   /path/to/file.nix:42:10:myFunc
-//   /path/to/file.nix:42:10
-//   «string»:1:38:f
-//   primop:foldl'
+//
+//	/path/to/file.nix:42:10:myFunc
+//	/path/to/file.nix:42:10
+//	«string»:1:38:f
+//	primop:foldl'
 func parseFrame(raw string, workDir string) FrameInfo {
 	fi := FrameInfo{Raw: raw, Scope: "internal", Display: raw}
 	if strings.HasPrefix(raw, "primop:") || !strings.Contains(raw, ":") {
@@ -483,31 +484,7 @@ func buildFrameInfo(raw, file string, line, col int, name, workDir string) Frame
 // normalizeFilePath converts `/nix/store/<hash>-<name>/sub/path` into `<name>/sub/path`
 // and relativizes paths inside workDir so LLM reports are short and clear.
 func normalizeFilePath(path string, workDir string) (norm string, scope string) {
-	if path == "" {
-		return "<expr>", "expr"
-	}
-	if strings.HasPrefix(path, "«string»") {
-		return "<expr>", "expr"
-	}
-	if strings.HasPrefix(path, "«") {
-		return path, "internal"
-	}
-	if strings.HasPrefix(path, "/nix/store/") {
-		rest := path[len("/nix/store/"):]
-		slash := strings.IndexByte(rest, '/')
-		if slash > 33 && rest[32] == '-' {
-			drvName := rest[33:slash]
-			subPath := rest[slash+1:]
-			return fmt.Sprintf("<%s>/%s", drvName, subPath), "store"
-		}
-		return path, "store"
-	}
-	if workDir != "" {
-		if rel, err := filepath.Rel(workDir, path); err == nil && !strings.HasPrefix(rel, "..") {
-			return rel, "user"
-		}
-	}
-	return path, "user"
+	return report.NormalizeFilePathWithScope(path, workDir)
 }
 
 // collapseStackForLLM collapses consecutive identical frames and truncates deeply nested middle frames.
@@ -552,25 +529,5 @@ func attachSnippets(entries []HotspotEntry) {
 }
 
 func lookupLineSnippet(file string, line int, fileCache map[string][]string) string {
-	if file == "" || line <= 0 || strings.HasPrefix(file, "«") {
-		return ""
-	}
-	lines, ok := fileCache[file]
-	if !ok {
-		raw, err := os.ReadFile(file)
-		if err != nil {
-			fileCache[file] = nil
-			return ""
-		}
-		lines = strings.Split(string(raw), "\n")
-		fileCache[file] = lines
-	}
-	if len(lines) == 0 || line > len(lines) {
-		return ""
-	}
-	s := strings.TrimSpace(lines[line-1])
-	if len(s) > 140 {
-		s = s[:137] + "..."
-	}
-	return s
+	return report.TruncateLine(report.ReadSourceLine(fileCache, file, line), 140)
 }

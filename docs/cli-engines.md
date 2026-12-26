@@ -1,6 +1,86 @@
 # CLI Engines & Integrations {#cli-engines}
 
-Beyond static linting ([`PERF001`–`PERF242`](#rules)) and core profiling ([`RT001`–`RT031`](#anomalies)), `nixperf` ships specialized analysis engines, closed-loop optimizers, cross-evaluator benchmark harnesses, and native MCP/LSP protocol servers.
+Beyond static linting ([`PERF001`–`PERF242`](#rules)) and core profiling ([`RT001`–`RT031`](#anomalies)), `nixperf` ships specialized analysis engines, whole-file structural refactorers, derivation closure simulators, closed-loop optimizers, cross-evaluator benchmark harnesses, and native MCP/LSP protocol servers.
+
+## Consolidated CLI Structure
+
+`nixperf --help` groups **12 primary commands** into 3 sections while keeping all standalone aliases (`scale`, `duel`, `bisect`, `autotune`, `cost`, `mcp`, `lsp`) 100% backwards-compatible:
+
+- **Core Workflow**: `lint` (`-cache`, `-watch`), `profile` (`-format pprof`, `-dual`, `-live`, `-scale`), `optimize` (`-superopt`, `-autotune`), `compare` (`-duel`), `complexity` (`-static`, `-hunt`, `-bisect`)
+- **Inspect & Fix**: `superopt`, `refactor`, `graph`, `closure`
+- **Editor, Agent & Reference**: `serve <mcp|lsp>`, `rules`, `version`
+
+Use `nixperf help <command>` (including `nixperf help serve mcp` / `lsp`) for per-command flags and examples.
+
+---
+
+## Incremental Lint Cache & Watch Mode (`nixperf lint -cache`, `-watch`)
+
+`nixperf lint` includes a content-addressed `.gob` incremental cache (`$XDG_CACHE_HOME/nixperf/lint-v1` by default) and a zero-dependency continuous watch mode:
+
+- **`-cache`** / **`-cache-dir <dir>`**: Caches per-file parse results, diagnostics, and cross-file graph facts (keyed by schema version, lint options fingerprint, and root fingerprint with a 25 ms racy-stat SHA-256 fallback). Warm runs scan all 45,995 `nixpkgs` files in **~320 ms** (3.3× faster than uncached, 100% byte-identical diagnostics including cross-file `PERF079`/`PERF230`/`PERF240`). Cache hit stats are appended to `text`/`rich`/`llm` output and printed to `stderr` for `json`/`sarif`/`github` so machine-readable stdout is never corrupted.
+- **`-watch`** / **`-watch-interval <dur>`** (default `500ms`): Runs an initial cached lint pass and re-lints incrementally on every `.nix` file addition, edit, or deletion until `SIGINT`/`SIGTERM`.
+
+```sh
+nixperf lint -cache -format rich .
+nixperf lint -watch -watch-interval 500ms -format text .
+```
+
+---
+
+## Static Symbolic Cost & Strictness Analysis (`nixperf complexity -static` / `nixperf cost`)
+
+`nixperf complexity -static` (also available as the top-level alias `nixperf cost`) runs a bounded-depth abstract interpreter over Nix ASTs with **zero external evaluator required**:
+
+- Infers saturating degree-3 symbolic cost polynomials ($O(1)$, $O(N)$, $O(N^2)$, $O(N^3)$, $O(2^N)$) across multi-hop `let`-bound helpers and custom recursive functions.
+- Reports `quadratic_fold`, `recursive_quadratic`, `exponential_recursion`, `nested_linear_scan`, and `thunk_tower` (unforced WHNF accumulator hazards in `foldl`/`foldl'` or recursive loops without `builtins.seq`).
+- Supports `-expr`, `-file`, positional paths, `-exclude`, `-format llm|json`, `-out`, and `-fail-superlinear` (exits 1 on any superlinear $O(N^2)+$/$O(2^N)$ finding).
+
+```sh
+nixperf complexity -static ./lib
+nixperf cost -format json -fail-superlinear ./lib/lists.nix
+nixperf cost -expr 'xs: builtins.foldl'\'' (acc: x: acc ++ [ x ]) [] xs'
+```
+
+---
+
+## Structural Auto-Refactorer & Advisory Flake Lock Audit (`nixperf refactor`)
+
+`nixperf refactor` performs whole-file capture-avoiding AST transformations with round-trip parse verification, plus a strictly read-only `flake.lock` `.follows` impact simulation:
+
+- **Structural Transforms**:
+  - `PERF112`: Capture-avoiding loop-invariant `lib.<fn>` / `lib.<mod>.<fn>` hoisting out of `map`/`filter`/`concatMap`/`mapAttrs`/`genList`/`foldl'` callbacks.
+  - `PERF228`: Loop-invariant expensive call hoisting (`splitString`, `split`, `sort`, `unique`, `flatten`, `fromJSON`, `fromTOML`, `filterAttrs`, `mapAttrs`, `listToAttrs`) to the outermost invariant scope.
+  - `PERF229`: Repeated `fromJSON`/`fromTOML`/`importJSON`/`importTOML` parse consolidation within `let` / attrsets.
+- **Advisory `flake.lock` `.follows` Audit (`PERF078`, `-flake-audit=true`)**: Resolves transitive lock graphs, excludes `nixpkgs.lib`, computes revision age deltas and risk tiers (`LOW < 7d`, `MEDIUM 7–30d`, `HIGH > 30d`), estimates eval RAM savings (`150–350 MiB` C++ Nix, `80–180 MiB` `iets` per duplicate `nixpkgs`), and prints copy-paste `inputs.<path>.follows = "nixpkgs";` snippets. **Hard constraint:** `PERF078` is strictly advisory and NEVER modifies `flake.nix` or `flake.lock`, even when `-apply` is set.
+
+### Key Flags
+
+- `-apply` (default: `false`, dry-run preview) — Apply capture-safe `.nix` refactors in place (never edits `flake.nix` for `PERF078`).
+- `-flake-audit` (default: `true`) — Run advisory `flake.lock` `.follows` impact simulation when `flake.lock` is present.
+- `-format llm|json|text` (default: `llm`), `-exclude <pattern>` (repeatable), `-out <path>`.
+
+```sh
+nixperf refactor .                    # dry-run unified diffs + advisory flake.lock audit
+nixperf refactor -apply ./lib         # apply safe .nix structural hoists
+nixperf refactor -format json ./flake.lock
+```
+
+---
+
+## Derivation Closure Bloat & Rebuild Blast-Radius (`nixperf closure`)
+
+`nixperf closure` parses Nix `.drv` ATerms directly (zero external dependencies; supports classic, fixed-output, and floating content-addressed derivations) from live `nix`, `iets eval --dump-drvs`, pre-existing `-drv` paths, or `-dump-dir` directories:
+
+- Flags oversized `drv.env` variables (`-bloat-kb`, default `32` KiB), duplicate `passAsFile`/`env`/`inputSrc` content waste, longest serial critical-path depth, high fan-in choke points, and local `inputSrc` disk footprints (`DRV001`–`DRV005`).
+- Runs exact reverse-reachable rebuild blast-radius simulation (`-blast-radius pat1,pat2`) reporting how many derivations and what share of the closure are invalidated if matching sources change.
+- Exports `-format llm`, `json`, `mermaid` (`-max-nodes`, default `40`), and standalone XSS-safe `html`.
+
+```sh
+nixperf closure -evaluator iets -blast-radius src,patches .#packages.x86_64-linux.default
+nixperf closure -format html -out closure.html .#packages.x86_64-linux.default
+nixperf closure -drv /nix/store/...-app.drv -format mermaid > closure.mmd
+```
 
 ---
 
@@ -60,7 +140,7 @@ nixperf complexity -evaluator nix -sizes 20,40,80,160 -expr 'n: builtins.foldl'\
 
 ---
 
-## Deterministic Git Performance Bisect (`nixperf bisect`)
+## Deterministic Git Performance Bisect (`nixperf complexity -bisect` / `nixperf bisect`)
 
 `nixperf bisect` performs an $O(\log C)$ binary search between `-good` and `-bad` git refs inside an isolated temporary detached git worktree (never mutating your working tree). Because it bisects on exact evaluator counters rather than noisy wall-clock timers, it reliably detects regressions as small as 1–5% even on busy CI runners.
 
@@ -83,7 +163,7 @@ nixperf bisect -good HEAD~30 -bad HEAD -evaluator iets -metric arena_bytes -thre
 
 ---
 
-## Head-to-Head Evaluator Duel (`nixperf duel`)
+## Head-to-Head Evaluator Duel (`nixperf compare -duel` / `nixperf duel`)
 
 `nixperf duel` runs the same Nix expression, file, or flake installable on both C++ Nix and Rust `iets`, verifies strict output equivalence, and produces a side-by-side comparison of wall time, peak RSS, GC vs bump-arena allocations, and normalized hotspots.
 
@@ -101,7 +181,7 @@ nixperf duel -runs 3 -impure -expr 'let lib = import <nixpkgs/lib>; in lib.uniqu
 
 ---
 
-## Multi-Worker `iets` Scaling Sweep (`nixperf scale`)
+## Multi-Worker `iets` Scaling Sweep (`nixperf profile -scale` / `nixperf scale`)
 
 `nixperf scale` sweeps `iets` worker counts (e.g., `-workers 1,2,4`) over the same evaluation to measure parallel speedup, efficiency, peak RSS scaling, and worker-pool overhead or scheduler contention.
 
@@ -138,7 +218,7 @@ nixperf graph -format mermaid -max-nodes 60 . > repo-graph.mmd
 
 ---
 
-## Closed-Loop Speculative Optimizer (`nixperf autotune`)
+## Closed-Loop Speculative Optimizer (`nixperf optimize -autotune` / `nixperf autotune`)
 
 `nixperf autotune` automates the hypothesize-patch-verify-benchmark loop on a target `.nix` file:
 
@@ -155,15 +235,20 @@ nixperf autotune -file ./lib/transform.nix -eval-file ./bench.nix -evaluator iet
 
 ---
 
-## Flamegraph Reports, NixOS Modules & OOM-Surviving RSS Timelines (`nixperf profile`)
+## Flamegraph Reports, `pprof`, Dual Time × Alloc, Live Monitor & NixOS Options (`nixperf profile`)
 
-`nixperf profile` automatically samples `/proc/<pid>/status` RSS at high frequency (surviving OOM-kills with partial flamegraphs and peak-RSS diagnostics), auto-detects NixOS `evalModules` evaluations to attribute cost per NixOS module, and exports to multiple interactive viewers:
+`nixperf profile` automatically samples `/proc/<pid>/status` RSS at high frequency (surviving OOM-kills with partial flamegraphs and peak-RSS diagnostics), auto-detects NixOS `evalModules` evaluations to attribute cost per NixOS module **and concrete option path** (`services.*`, `environment.systemPackages`, `systemd.services.*`, etc.), and supports advanced telemetry and export formats:
 
-- **`-format html`**: Self-contained single-file HTML report (zero CDN dependencies) with interactive zoomable/searchable icicle SVG flamegraph, sandwich caller/callee view, `/proc` RSS timeline sparkline, NixOS modules panel, IFD/store-copy summary, Call-Graph Dominators, OOM banner, and `RT001`–`RT031` badges.
+- **`-live`**: Streams a non-blocking ~10 Hz ANSI elapsed/RSS progress bar to `stderr` during evaluation and clears cleanly on completion.
+- **`-dual`**: Runs `iets` in both `eval` (CPU time) and `alloc` (bump-arena bytes) modes and joins every frame into a **Time × Alloc Correlation Matrix**, classifying `alloc-heavy-bloat`, `cpu-tight-loop`, and `balanced-hot` frames (`-format llm|json`).
+- **`-format pprof`**: Zero-dependency gzipped Google `perftools.profiles.Profile` (`.pb.gz`) directly consumable by `go tool pprof` (with `samples`, `arena` bytes on `iets`, and `time` ns when `-trace-calls` is set).
+- **`-format html`**: Self-contained single-file HTML report (zero CDN dependencies) with interactive zoomable/searchable icicle SVG flamegraph, sandwich caller/callee view, `/proc` RSS timeline sparkline, NixOS modules & top option-paths panel, IFD/store-copy summary, Call-Graph Dominators, OOM banner, and `RT001`–`RT031` badges.
 - **`-format speedscope`**: [Speedscope](https://www.speedscope.app/) JSON profile (`fileFormatVersion: 0.0.1`).
 - **`-format firefox`**: [Firefox Profiler](https://profiler.firefox.com/) JSON profile.
 
 ```sh
+nixperf profile -live -format pprof -out eval.pb.gz .#packages.x86_64-linux.default && go tool pprof -top eval.pb.gz
+nixperf profile -dual .#packages.x86_64-linux.default
 nixperf profile -evaluator iets -profile-mode alloc -format html -out alloc-flamegraph.html .#packages.x86_64-linux.default
 nixperf profile -format speedscope -out profile.speedscope.json .#nixosConfigurations.myhost.config.system.build.toplevel
 nixperf profile -format firefox -out profile.firefox.json .#packages.x86_64-linux.default
@@ -186,11 +271,11 @@ nixperf compare -format html before.json after.json > diff.html
 
 ---
 
-## Model Context Protocol Server (`nixperf mcp`)
+## Model Context Protocol Server (`nixperf serve mcp` / `nixperf mcp`)
 
-`nixperf mcp` starts a JSON-RPC 2.0 MCP server over `stdin`/`stdout` so AI coding agents (Claude Code, Codex, Cursor, Windsurf, etc.) can invoke `nixperf` natively without shell-escaping friction.
+`nixperf serve mcp` (or standalone alias `nixperf mcp`) starts a JSON-RPC 2.0 MCP server over `stdin`/`stdout` so AI coding agents (Claude Code, Codex, Cursor, Windsurf, etc.) can invoke `nixperf` natively without shell-escaping friction.
 
-### Exposed MCP Tools (8)
+### Exposed MCP Tools (11)
 
 | Tool | Description |
 | --- | --- |
@@ -202,6 +287,9 @@ nixperf compare -format html before.json after.json > diff.html
 | `duel_evaluators` | Head-to-head Nix vs `iets` benchmark with output-equivalence check. |
 | `repo_graph` | Whole-program static dependency graph, diamond imports, and blame chains. |
 | `lookup_rule` | Retrieve full rule documentation, `evaluator_impact`, and bad/good examples by ID or slug. |
+| `static_cost` | Static symbolic cost polynomial ($O(1)$–$O(2^N)$) & WHNF thunk-tower abstract interpretation (zero evaluator required). |
+| `drv_closure` | Derivation (`.drv`) closure bloat, critical-path depth, and rebuild blast-radius simulation (`llm`/`json`/`mermaid`/`html`). |
+| `structural_refactor` | Strictly dry-run preview of whole-file hoisting refactors (`PERF112`/`228`/`229`) and advisory `flake.lock` `.follows` audit (`PERF078`; never writes files or `flake.nix`). |
 
 ### Client Configuration Example
 
@@ -210,7 +298,7 @@ nixperf compare -format html before.json after.json > diff.html
   "mcpServers": {
     "nixperf": {
       "command": "nixperf",
-      "args": ["mcp"]
+      "args": ["serve", "mcp"]
     }
   }
 }
@@ -218,14 +306,14 @@ nixperf compare -format html before.json after.json > diff.html
 
 ---
 
-## Language Server Protocol (`nixperf lsp`)
+## Language Server Protocol (`nixperf serve lsp` / `nixperf lsp`)
 
-`nixperf lsp` starts an LSP 3.17 server over `stdin`/`stdout` with real-time Nix performance intelligence:
+`nixperf serve lsp` (or standalone alias `nixperf lsp`) starts an LSP 3.17 server over `stdin`/`stdout` with real-time Nix performance intelligence:
 
 - **Live Diagnostics (`textDocument/publishDiagnostics`)**: Runs all 242 lint rules on open/change/save with clickable documentation URLs.
 - **Calibrated Cost Hover (`textDocument/hover`)**: Displays rule explanations, `EvaluatorImpact` classification, and E-Graph calibrated cost estimates for `-target nix|iets|both`.
 - **Code Actions (`textDocument/codeAction`)**: Offers one-click `quickfix` actions for deterministic auto-fixes and `refactor.rewrite` actions for E-Graph superoptimizer rewrites.
 
 ```sh
-nixperf lsp -target both
+nixperf serve lsp -target both
 ```

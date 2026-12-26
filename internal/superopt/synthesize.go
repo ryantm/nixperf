@@ -627,7 +627,9 @@ func (s *synthesizer) inferBinary(n *nixparse.BinaryExpr, bound map[string]bool,
 		s.setKind(lv, skInt)
 		s.setKind(rv, skInt)
 	case nixparse.TokPlus:
-		if isStaticStringExpr(n.Left) || isStaticStringExpr(n.Right) {
+		_, lStr := nixparse.StaticString(n.Left)
+		_, rStr := nixparse.StaticString(n.Right)
+		if lStr || rStr {
 			s.setKind(lv, skString)
 			s.setKind(rv, skString)
 			s.noteParamString(n.Left, roles)
@@ -637,7 +639,9 @@ func (s *synthesizer) inferBinary(n *nixparse.BinaryExpr, bound map[string]bool,
 			s.setKind(rv, skInt)
 		}
 	case nixparse.TokLt, nixparse.TokLeq, nixparse.TokGt, nixparse.TokGeq:
-		if isStaticStringExpr(n.Left) || isStaticStringExpr(n.Right) {
+		_, lStr := nixparse.StaticString(n.Left)
+		_, rStr := nixparse.StaticString(n.Right)
+		if lStr || rStr {
 			s.setKind(lv, skString)
 			s.setKind(rv, skString)
 		} else {
@@ -645,15 +649,15 @@ func (s *synthesizer) inferBinary(n *nixparse.BinaryExpr, bound map[string]bool,
 			s.setKind(rv, skInt)
 		}
 	case nixparse.TokEq, nixparse.TokNeq:
-		if isStaticStringExpr(n.Left) {
+		if _, ok := nixparse.StaticString(n.Left); ok {
 			s.setKind(rv, skString)
 			s.noteParamString(n.Right, roles)
-		} else if isStaticStringExpr(n.Right) {
+		} else if _, ok := nixparse.StaticString(n.Right); ok {
 			s.setKind(lv, skString)
 			s.noteParamString(n.Left, roles)
-		} else if isIntExpr(n.Left) {
+		} else if _, ok := nixparse.StaticInt(n.Left); ok {
 			s.setKind(rv, skInt)
-		} else if isIntExpr(n.Right) {
+		} else if _, ok := nixparse.StaticInt(n.Right); ok {
 			s.setKind(lv, skInt)
 		}
 	}
@@ -782,7 +786,7 @@ func (s *synthesizer) inferBuiltinCall(fn string, args []nixparse.Expr, bound ma
 			s.setKind(s.freeIdentVar(args[0], bound), skString)
 			if lv := s.underlyingListVar(args[1], bound); lv != nil {
 				s.setKind(lv, skListAttr)
-				if k, ok := staticStringVal(args[0]); ok {
+				if k, ok := nixparse.StaticString(args[0]); ok {
 					lv.HasAttrKeys[k] = true
 					lv.SelectKeys[k] = true
 				}
@@ -795,7 +799,7 @@ func (s *synthesizer) inferBuiltinCall(fn string, args []nixparse.Expr, bound ma
 			attrTgt := s.underlyingAttrNamesTarget(args[1], bound)
 			if listV != nil {
 				s.setKind(listV, skListInt)
-				if isStaticStringExpr(args[0]) {
+				if _, ok := nixparse.StaticString(args[0]); ok {
 					s.setKind(listV, skListString)
 				} else if id, ok := nixparse.UnwrapParen(args[0]).(*nixparse.Ident); ok {
 					if role, ok := roles[id.Name]; ok && role.isAttrKey {
@@ -806,7 +810,7 @@ func (s *synthesizer) inferBuiltinCall(fn string, args []nixparse.Expr, bound ma
 			}
 			if attrTgt != nil {
 				s.setKind(attrTgt, skAttrSet)
-				if k, ok := staticStringVal(args[0]); ok {
+				if k, ok := nixparse.StaticString(args[0]); ok {
 					attrTgt.SelectKeys[k] = true
 				}
 				if xv := s.freeIdentVar(args[0], bound); xv != nil {
@@ -871,7 +875,7 @@ func (s *synthesizer) inferBuiltinCall(fn string, args []nixparse.Expr, bound ma
 			lv := s.underlyingListVar(args[2], bound)
 			if lv != nil {
 				s.setKind(lv, skListInt)
-				if isStaticStringExpr(args[1]) {
+				if _, ok := nixparse.StaticString(args[1]); ok {
 					s.setKind(lv, skListString)
 				} else if as, ok := nixparse.UnwrapParen(args[1]).(*nixparse.AttrSetExpr); ok && len(as.Bindings) == 0 {
 					s.setKind(lv, skListAttr)
@@ -907,7 +911,7 @@ func (s *synthesizer) inferBuiltinCall(fn string, args []nixparse.Expr, bound ma
 			s.setKind(s.freeIdentVar(args[0], bound), skString)
 			if sv := s.freeIdentVar(args[1], bound); sv != nil {
 				s.setKind(sv, skAttrSet)
-				if k, ok := staticStringVal(args[0]); ok {
+				if k, ok := nixparse.StaticString(args[0]); ok {
 					sv.HasAttrKeys[k] = true
 				}
 				if kv := s.freeIdentVar(args[0], bound); kv != nil {
@@ -917,7 +921,7 @@ func (s *synthesizer) inferBuiltinCall(fn string, args []nixparse.Expr, bound ma
 				if role, ok := roles[id.Name]; ok && role.isListEl {
 					if tgt := s.getVar(role.targetVar); tgt != nil {
 						s.setKind(tgt, skListAttr)
-						if k, ok := staticStringVal(args[0]); ok {
+						if k, ok := nixparse.StaticString(args[0]); ok {
 							tgt.HasAttrKeys[k] = true
 						}
 					}
@@ -1261,23 +1265,6 @@ func formatSynthKey(k string) string {
 		return k
 	}
 	return fmt.Sprintf("%q", k)
-}
-
-func staticStringVal(e nixparse.Expr) (string, bool) {
-	if se, ok := nixparse.UnwrapParen(e).(*nixparse.StringExpr); ok && !se.Indented {
-		return se.StaticString()
-	}
-	return "", false
-}
-
-func isStaticStringExpr(e nixparse.Expr) bool {
-	_, ok := nixparse.UnwrapParen(e).(*nixparse.StringExpr)
-	return ok
-}
-
-func isIntExpr(e nixparse.Expr) bool {
-	_, ok := nixparse.UnwrapParen(e).(*nixparse.IntLit)
-	return ok
 }
 
 const standardLibShim = `let
