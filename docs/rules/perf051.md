@@ -1,42 +1,47 @@
-# PERF051: Checking `lib.count pred xs == 0` / `> 0` instead of short-circuiting `builtins.any` {#perf051}
+# PERF051 — Checking `lib.count pred xs == 0` / `> 0` instead of short-circuiting `builtins.any` {#perf051}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF051` |
-| **Slug** | `count-zero-check` |
+| **Rule ID** | `PERF051` (`count-zero-check`) |
 | **Severity** | `warning` |
 | **Category** | `evaluation` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF051]` |
 
-## Overview
+## Why it hurts
 
-Checking `lib.count pred xs > 0`, `lib.count pred xs != 0`, `lib.count pred xs >= 1`, or `lib.count pred xs == 0` evaluates `pred` across the entire list just to ask whether at least one element matches.
+`lib.count pred xs` is implemented in pure Nix as `builtins.foldl' (c: x: if pred x then c + 1 else c) 0 xs`. Comparing its result to zero (`> 0`, `!= 0`, `>= 1`, `== 0`, `< 1`) forces a strict traversal of the entire list even when the very first element matches `pred`.
 
-## Why this is slow
+- **C++ Nix:** Allocates a pure-Nix accumulator closure `Env` and integer boxing thunks on every list element across all `N` elements, with zero short-circuiting. Native C++ `builtins.any pred xs` evaluates `pred` directly in a loop and returns `true` immediately on the first match in O(1) best-case time.
+- **`iets`:** Eliminates both the pure-Nix `foldl'` closure chain and all post-match predicate evaluations from the bump-allocated worker arena.
 
-`lib.count` is implemented in pure Nix as `builtins.foldl' (c: x: if pred x then c + 1 else c) 0`. Even if the very first element matches `pred`, `lib.count` strictly traverses every remaining element of the list. Native `builtins.any pred xs` short-circuits on the first `true` match in O(1) best-case time.
+Measured across `n = 5..2000`: **67%–97% fewer GC allocations** and **~95% fewer thunks**. Occurs in `nixpkgs` with 100% precision.
 
-**Evaluation impact:** Measured across n=5..2000: **67%–97% less GC allocation** and **~95% fewer thunks**.
-
-## Bad
-
-```nix
-if lib.count (x: lib.isList x) versionSplit > 0 then ... else ...
-lib.count isNull items == 0
-```
-
-## Good
+## Before (slow)
 
 ```nix
-if builtins.any (x: lib.isList x) versionSplit then ... else ...
-!(builtins.any isNull items)
+{
+  hasNested = lib.count builtins.isList versionSplit > 0;
+  noNulls = lib.count builtins.isNull items == 0;
+}
 ```
 
-## How to fix
+## After (fast)
 
-Replace `lib.count pred xs > 0` / `!= 0` / `>= 1` with `builtins.any pred xs`, and `lib.count pred xs == 0` / `< 1` with `!(builtins.any pred xs)`. Safe deterministic rewrite via `nixperf lint -fix`.
+```nix
+{
+  hasNested = builtins.any builtins.isList versionSplit;
+  noNulls = !(builtins.any builtins.isNull items);
+}
+```
 
-## Related
+## When to ignore / Edge cases
 
-[PERF006](#perf006), [PERF028](#perf028)
+- **Error-throwing predicates:** Because `builtins.any` short-circuits on the first `true` element, a `throw` or type error in a *later* element of `xs` will no longer be forced. In pure Nix this is almost always desired (and identical to `&&`/`||` semantics), unless you intentionally relied on forcing every element for validation.
+- **Exact counts (> 1):** When checking `lib.count pred xs > 1` or `== 2`, `builtins.any` is not equivalent; consider [PERF103](#perf103) (`builtins.length (builtins.filter pred xs)`) instead.
+- Suppress exceptions with `# nixperf: ignore[PERF051]`.
+
+## See also
+
+[PERF006](#perf006), [PERF028](#perf028), [PERF073](#perf073), [PERF103](#perf103), [RT016](#rt016)

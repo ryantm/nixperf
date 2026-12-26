@@ -1,41 +1,48 @@
-# PERF112: Repeated `lib.*` attribute lookups inside a loop callback {#perf112}
+# PERF112 — Repeated `lib.*` attribute lookups inside a loop callback {#perf112}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF112` |
-| **Slug** | `unhoisted-lib-selects-in-loop` |
+| **Rule ID** | `PERF112` (`unhoisted-lib-selects-in-loop`) |
 | **Severity** | `info` |
 | **Category** | `evaluation` |
-| **Auto-Fixable** | No |
+| **Auto-fixable** | No |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF112]` |
 
-## Overview
+## Why it hurts
 
-Every `lib.foo` or `lib.strings.hasPrefix` expression inside a `map`, `filter`, `concatMap`, `mapAttrs`, or `foldl'` callback performs a binary search on the `lib` attribute set (and sub-attrsets) on **every single iteration** instead of reading an $O(1)$ lexical scope slot.
+Nixpkgs' `lib` attrset contains hundreds of bindings (plus nested sub-attrsets like `lib.strings`, `lib.lists`, `lib.attrsets`). Every `lib.foo` or `lib.strings.hasPrefix` expression inside a loop callback (`map`, `filter`, `foldl'`, `mapAttrs`, etc.) executes one or two runtime binary searches (`nrLookups`) against `lib` on **every single iteration** instead of reading a pre-resolved O(1) lexical slot from an enclosing `let` environment.
 
-## Why this is slow
+In C++ Nix, hoisting `let inherit (lib.strings) hasPrefix hasSuffix; in` outside hot loops eliminates up to 99.9% of those repeated lookups—delivering measurable real-world wins (e.g. -33.7% lookups, -2.7% thunks, and -3.2% heap in Nixpkgs `make-derivation.nix`). In `iets`, hoisted lexical bindings similarly avoid repeated attrset lookups and thunk graph indirection across iterations.
 
-Hoisting `lib` helpers into lexical scope with `inherit (lib) ...;` replaces repeated binary searches with direct lexical slot reads and allows C++ Nix's `maybeThunk` optimization (`nrAvoided`) to skip allocating thunks for those lookups. In Nixpkgs (`pkgs/stdenv/generic/make-derivation.nix`, commit `c3c31aa7`), hoisting `inherit (lib)` eliminated **33.7% of all attribute lookups**, **2.7% of thunks**, and **3.2% of GC heap** across full Nixpkgs evaluation; microbenchmarks confirm up to **99.9% fewer lookups** inside tight loops.
-
-## Bad
+## Before (slow)
 
 ```nix
-builtins.map (x: lib.strings.hasPrefix "foo_" x && lib.strings.hasSuffix "_bar" x) items
+builtins.filter (
+  x:
+  lib.strings.hasPrefix "lib" x
+  && lib.strings.hasSuffix ".so" x
+  && !(lib.strings.hasInfix "debug" x)
+) files
 ```
 
-## Good
+## After (fast)
 
 ```nix
 let
-  inherit (lib.strings) hasPrefix hasSuffix;
+  inherit (lib.strings) hasPrefix hasSuffix hasInfix;
 in
-builtins.map (x: hasPrefix "foo_" x && hasSuffix "_bar" x) items
+builtins.filter (
+  x: hasPrefix "lib" x && hasSuffix ".so" x && !(hasInfix "debug" x)
+) files
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Bind frequently called `lib` functions once outside the loop via `let inherit (lib) ...; in` (or `inherit (lib.strings) ...;`).
+- **Cold or lazy error/assertion branches**: If the `lib.*` calls sit inside a rarely-evaluated assertion message (`assert cond; ...` or `throw (lib.concatStringsSep ...)`), they are never forced on the fast path, so hoisting adds little value.
+- **Small lists**: For loops over 2–10 items evaluated once, readability may outweigh micro-saving a few attribute lookups.
+- **Threshold**: `PERF112` fires when a loop callback contains ≥ 3 `lib.*` selects or ≥ 2 nested `lib.sub.fn` selects. Suppress with `# nixperf: ignore[PERF112]`.
 
-## Related
+## See also
 
-[PERF094](#perf094), [PERF104](#perf104)
+[PERF094](#perf094), [PERF104](#perf104), [RT008](#rt008), [RT018](#rt018)

@@ -1,0 +1,708 @@
+package optimize
+
+import (
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+
+	"github.com/ryantm/nixperf/internal/lint"
+	"github.com/ryantm/nixperf/internal/profile"
+	"github.com/ryantm/nixperf/internal/report"
+	"github.com/ryantm/nixperf/internal/superopt"
+)
+
+// FormatHTML renders a single, self-contained, zero-dependency Executive Performance Studio
+// HTML report combining dynamic profiling (interactive SVG icicle flamegraph, Sandwich view,
+// NixOS module/option attribution, RSS timeline, dominators, memoization, anomalies),
+// profile-guided lint diagnostics, safe auto-fix unified diffs, and E-Graph superoptimizations.
+func FormatHTML(r *Report) string {
+	if r == nil {
+		return report.RenderPage(report.HTMLPage{
+			Title:    "nixperf Performance Studio",
+			NoScript: true,
+			Sections: []report.HTMLSection{
+				{Title: "No optimization data", BodyHTML: "<p class=\"muted\">No optimization report data was provided.</p>"},
+			},
+		})
+	}
+
+	evalLabel := "nix"
+	if r.Profile != nil && r.Profile.Evaluator != "" {
+		evalLabel = r.Profile.Evaluator
+	}
+
+	var badges []report.HTMLBadge
+	if r.Profile != nil {
+		badges = append(badges, report.HTMLBadge{Text: evalLabel, Tone: "accent"})
+		if r.Profile.OOMKilled {
+			badges = append(badges, report.HTMLBadge{Text: "OOM KILLED", Tone: "bad"})
+		}
+		if r.Profile.NixOSModules != nil && r.Profile.NixOSModules.Detected {
+			badges = append(badges, report.HTMLBadge{Text: "evalModules", Tone: "info"})
+		}
+	}
+	if len(r.SuperoptCandidates) > 0 {
+		badges = append(badges, report.HTMLBadge{Text: fmt.Sprintf("%d Superopt", len(r.SuperoptCandidates)), Tone: "good"})
+	}
+
+	// Metadata header
+	var meta strings.Builder
+	meta.WriteString("<div class=\"meta\">")
+	if r.Profile != nil {
+		if r.Profile.NixVersion != "" {
+			fmt.Fprintf(&meta, "<span><strong>Version:</strong> <code>%s</code></span>", report.EscapeHTML(r.Profile.NixVersion))
+		}
+		if r.Profile.Timestamp != "" {
+			fmt.Fprintf(&meta, "<span><strong>Timestamp:</strong> %s</span>", report.EscapeHTML(r.Profile.Timestamp))
+		}
+	}
+	if len(r.FilesAnalyzed) > 0 {
+		fmt.Fprintf(&meta, "<span><strong>Files Analyzed:</strong> %d</span>", len(r.FilesAnalyzed))
+	}
+	if r.BaselineSavedTo != "" {
+		fmt.Fprintf(&meta, "<span><strong>Baseline Saved:</strong> <code>%s</code></span>", report.EscapeHTML(r.BaselineSavedTo))
+	}
+	meta.WriteString("</div>\n")
+	if r.Profile != nil && len(r.Profile.Command) > 0 {
+		fmt.Fprintf(&meta, "<div class=\"cmd\"><code>%s</code></div>\n", report.EscapeHTML(strings.Join(r.Profile.Command, " ")))
+	}
+
+	// Compute executive KPI stats
+	totalLint := len(r.ConfirmedHot) + len(r.StaticFindings)
+	autoFixable := countSafeAutoFixes(r)
+
+	kpis := buildOptimizeKPIs(r, totalLint, autoFixable)
+
+	// Build studio sections with anchored navigation
+	sections := []report.HTMLSection{
+		{
+			ID:       "overview",
+			Title:    "Executive Overview",
+			NavLabel: "Overview",
+			Subtitle: "Prioritized action plan, RSS profile, and allocation summary",
+			BodyHTML: renderOverviewSection(r, totalLint, autoFixable),
+		},
+		{
+			ID:       "flamegraph",
+			Title:    "Interactive Flamegraph & NixOS Attribution",
+			NavLabel: "Flamegraph",
+			Subtitle: flamegraphSubtitle(r.Profile),
+			BodyHTML: renderFlamegraphSection(r.Profile),
+		},
+		{
+			ID:       "hotspots",
+			Title:    "Runtime Anomalies, Dominators & Memoization ROI",
+			NavLabel: "Hotspots",
+			Subtitle: "Automatic runtime checks, call-graph choke points, and IFD/store blast radius",
+			BodyHTML: renderHotspotsSection(r.Profile),
+		},
+		{
+			ID:        "lint-fixes",
+			Title:     "Lint Diagnostics, PGO Hotspots & Safe Auto-Fixes",
+			NavLabel:  "Lint & Fixes",
+			Badge:     fmt.Sprintf("%d issues", totalLint+len(r.ProfileGuided)),
+			BadgeTone: lintBadgeTone(len(r.ConfirmedHot), totalLint+len(r.ProfileGuided)),
+			BodyHTML:  renderLintAndFixesSection(r),
+		},
+		{
+			ID:        "superopt",
+			Title:     "Profile-Guided E-Graph Superoptimizations",
+			NavLabel:  "Superopt",
+			Badge:     fmt.Sprintf("%d rewrites", len(r.SuperoptCandidates)),
+			BadgeTone: superoptBadgeTone(len(r.SuperoptCandidates)),
+			Subtitle:  "Ranked by ImpactScore = RuntimePct * (OriginalCost - BestCost)",
+			BodyHTML:  renderSuperoptSection(r.SuperoptCandidates),
+		},
+	}
+
+	var extraJS string
+	if r.Profile != nil && r.Profile.Flamegraph != nil && r.Profile.Flamegraph.TotalSamples > 0 {
+		extraJS = profile.RenderFlamegraphScript(r.Profile)
+	}
+
+	return report.RenderPage(report.HTMLPage{
+		Title:      "nixperf Performance Studio",
+		Subtitle:   "Unified Static + Dynamic Evaluation Performance Dossier",
+		Badges:     badges,
+		MetaHTML:   meta.String(),
+		BannerHTML: profile.RenderOOMBannerFragment(r.Profile),
+		KPIs:       kpis,
+		Sections:   sections,
+		ShowNav:    true,
+		ExtraCSS:   profile.FlamegraphCSS() + "\n" + optimizeStudioCSS,
+		ExtraJS:    extraJS,
+		Footer:     "Generated by nixperf Performance Studio · Standalone self-contained HTML report (zero external dependencies)",
+	})
+}
+
+func buildOptimizeKPIs(r *Report, totalLint, autoFixable int) []report.HTMLKPI {
+	var kpis []report.HTMLKPI
+
+	if r.Profile != nil {
+		p := r.Profile
+		wallSub := fmt.Sprintf("User %.1f ms · Sys %.1f ms", p.Process.UserCPUMs, p.Process.SysCPUMs)
+		if p.MultiRun != nil {
+			wallSub = fmt.Sprintf("Median of %d runs (%.1f–%.1f ms)", p.MultiRun.Runs, p.MultiRun.MinWallMs, p.MultiRun.MaxWallMs)
+		}
+		kpis = append(kpis, report.HTMLKPI{
+			Label: "Wall Time",
+			Value: fmt.Sprintf("%.1f ms", p.WallMs),
+			Sub:   wallSub,
+			Tone:  "accent",
+		})
+
+		rssTone := ""
+		rssSub := "OS resident high-water mark"
+		if p.OOMKilled {
+			rssTone = "bad"
+			rssSub = "OOM killed · live peak"
+		} else if p.IetsStats != nil {
+			rssSub = fmt.Sprintf("Bump arena %.2f MiB (mapped %.1f MiB)", bytesToMiB(p.IetsStats.ArenaBytes), bytesToMiB(p.IetsStats.ArenaMappedBytes))
+		} else if p.NixStats != nil {
+			rssSub = fmt.Sprintf("GC allocated %.1f MiB (%d cycles)", bytesToMiB(p.Derived.GCTotalBytes), p.Derived.GCCycles)
+		}
+		kpis = append(kpis, report.HTMLKPI{
+			Label: "Peak RSS / Arena",
+			Value: fmt.Sprintf("%.1f MiB", bytesToMiB(p.Process.PeakRSSBytes)),
+			Sub:   rssSub,
+			Tone:  rssTone,
+		})
+	} else {
+		kpis = append(kpis,
+			report.HTMLKPI{Label: "Wall Time", Value: "—", Sub: "No runtime profile attached"},
+			report.HTMLKPI{Label: "Peak RSS / Arena", Value: "—", Sub: "No runtime profile attached"},
+		)
+	}
+
+	lintTone := "good"
+	if len(r.ConfirmedHot) > 0 {
+		lintTone = "bad"
+	} else if totalLint > 0 || len(r.ProfileGuided) > 0 {
+		lintTone = "warn"
+	}
+	kpis = append(kpis, report.HTMLKPI{
+		Label: "Lint Issues",
+		Value: fmt.Sprintf("%d", totalLint),
+		Sub:   fmt.Sprintf("%d confirmed hot · %d PGO dynamic", len(r.ConfirmedHot), len(r.ProfileGuided)),
+		Tone:  lintTone,
+	})
+
+	fixTone := ""
+	fixSub := "No safe automatic rewrites pending"
+	if autoFixable > 0 {
+		fixTone = "good"
+		fixSub = "Ready via `nixperf lint --fix`"
+	}
+	kpis = append(kpis, report.HTMLKPI{
+		Label: "Auto-Fixable",
+		Value: fmt.Sprintf("%d", autoFixable),
+		Sub:   fixSub,
+		Tone:  fixTone,
+	})
+
+	if len(r.SuperoptCandidates) > 0 {
+		maxSave := 0.0
+		for _, hs := range r.SuperoptCandidates {
+			if hs.Optimization.CostSavedPct > maxSave {
+				maxSave = hs.Optimization.CostSavedPct
+			}
+		}
+		kpis = append(kpis, report.HTMLKPI{
+			Label: "Superopt Savings",
+			Value: fmt.Sprintf("up to -%.0f%%", maxSave),
+			Sub:   fmt.Sprintf("%d hot rewrite(s) · top impact %.0f", len(r.SuperoptCandidates), r.SuperoptCandidates[0].ImpactScore),
+			Tone:  "good",
+		})
+	} else {
+		anomCount := 0
+		anomTone := "good"
+		if r.Profile != nil {
+			anomCount = len(r.Profile.Anomalies)
+			for _, a := range r.Profile.Anomalies {
+				if strings.EqualFold(a.Severity, "high") {
+					anomTone = "bad"
+					break
+				}
+				anomTone = "warn"
+			}
+		}
+		kpis = append(kpis, report.HTMLKPI{
+			Label: "Runtime Anomalies",
+			Value: fmt.Sprintf("%d", anomCount),
+			Sub:   "Automatic threshold checks",
+			Tone:  anomTone,
+		})
+	}
+
+	return kpis
+}
+
+func renderOverviewSection(r *Report, totalLint, autoFixable int) string {
+	var b strings.Builder
+
+	// Priority Action Plan cards
+	b.WriteString("<div class=\"studio-grid\">\n")
+
+	b.WriteString("<div class=\"studio-card\">\n<h3>Optimization Priority Queue</h3>\n<ol class=\"action-list\">\n")
+	if len(r.ConfirmedHot) > 0 {
+		fmt.Fprintf(&b, "<li><strong>%d Confirmed-Hot Static Finding(s)</strong> directly matched active flamegraph frames — <a class=\"code-link\" href=\"#lint-fixes\">jump to fixes</a>.</li>\n", len(r.ConfirmedHot))
+	}
+	if len(r.ProfileGuided) > 0 {
+		fmt.Fprintf(&b, "<li><strong>%d Profile-Guided Dynamic Hotspot(s)</strong> (<code>PG001</code>–<code>PG014</code>) on hot user lines — <a class=\"code-link\" href=\"#lint-fixes\">inspect advice</a>.</li>\n", len(r.ProfileGuided))
+	}
+	if len(r.SuperoptCandidates) > 0 {
+		fmt.Fprintf(&b, "<li><strong>%d E-Graph Superoptimization(s)</strong> ranked by runtime impact — <a class=\"code-link\" href=\"#superopt\">review diffs</a>.</li>\n", len(r.SuperoptCandidates))
+	}
+	if r.Profile != nil && len(r.Profile.Anomalies) > 0 {
+		fmt.Fprintf(&b, "<li><strong>%d Runtime Anomaly(ies)</strong> triggered automatic thresholds — <a class=\"code-link\" href=\"#hotspots\">inspect diagnostics</a>.</li>\n", len(r.Profile.Anomalies))
+	}
+	if autoFixable > 0 {
+		fmt.Fprintf(&b, "<li><strong>%d Safe Auto-Fix(es)</strong> can be applied immediately with <code>nixperf lint --fix</code>.</li>\n", autoFixable)
+	}
+	if len(r.ConfirmedHot) == 0 && len(r.ProfileGuided) == 0 && len(r.SuperoptCandidates) == 0 && totalLint == 0 {
+		b.WriteString("<li>No high-impact static or profile-guided issues detected. Inspect the <a class=\"code-link\" href=\"#flamegraph\">interactive flamegraph</a> to explore baseline evaluation costs.</li>\n")
+	}
+	b.WriteString("</ol>\n</div>\n")
+
+	// Verification loop snippet
+	b.WriteString("<div class=\"studio-card\">\n<h3>Closed-Loop Verification Workflow</h3>\n")
+	var verifyCmd string
+	if r.BaselineSavedTo != "" {
+		verifyCmd = fmt.Sprintf("# 1. Apply deterministic safe rewrites\nnixperf lint --fix <paths>\n\n# 2. Re-profile and statistically verify gains\nnixperf profile ... -json-out after.json\nnixperf compare %s after.json -format html > diff.html", r.BaselineSavedTo)
+	} else {
+		verifyCmd = "# 1. Capture a baseline profile JSON\nnixperf optimize ... -save-baseline before.json\n\n# 2. Apply safe rewrites & re-profile\nnixperf lint --fix <paths>\nnixperf profile ... -json-out after.json\nnixperf compare before.json after.json -format html > diff.html"
+	}
+	b.WriteString(report.RenderCodeBlock(verifyCmd))
+	b.WriteString("</div>\n</div>\n")
+
+	if rssHTML := profile.RenderRSSSparklineFragment(r.Profile); rssHTML != "" {
+		b.WriteString("<h3>Live RSS Memory Timeline</h3>\n")
+		b.WriteString(rssHTML)
+	}
+	if memHTML := profile.RenderMemoryBreakdownFragment(r.Profile); memHTML != "" {
+		b.WriteString("<h3>Memory &amp; Arena Allocation Breakdown</h3>\n")
+		b.WriteString(memHTML)
+	}
+
+	return b.String()
+}
+
+func flamegraphSubtitle(p *profile.ProfileResult) string {
+	if p == nil || p.Flamegraph == nil || p.Flamegraph.TotalSamples == 0 {
+		return "No flamegraph stack samples captured"
+	}
+	return fmt.Sprintf("%d samples · %d unique stacks · %d Hz", p.Flamegraph.TotalSamples, p.Flamegraph.UniqueStacks, p.Flamegraph.Frequency)
+}
+
+func renderFlamegraphSection(p *profile.ProfileResult) string {
+	var b strings.Builder
+	fgHTML := profile.RenderFlamegraphFragment(p)
+	if fgHTML == "" {
+		b.WriteString("<p class=\"muted\">No interactive flamegraph samples available in this report.</p>\n")
+	} else {
+		b.WriteString(fgHTML)
+	}
+
+	if nixosHTML := profile.RenderNixOSModulesFragment(p); nixosHTML != "" {
+		b.WriteString("<div class=\"studio-subsection\">\n")
+		fmt.Fprintf(&b, "<div class=\"panel-head\"><h3>NixOS / <code>evalModules</code> Attribution</h3><span class=\"muted\">%.1f%% of eval (%d samples) · %s</span></div>\n",
+			p.NixOSModules.ModuleSharePct, p.NixOSModules.TotalModuleSamples, report.EscapeHTML(p.NixOSModules.DetectionReason))
+		b.WriteString(nixosHTML)
+		b.WriteString("</div>\n")
+	}
+	return b.String()
+}
+
+func renderHotspotsSection(p *profile.ProfileResult) string {
+	if p == nil {
+		return "<p class=\"muted\">No dynamic runtime profile attached.</p>\n"
+	}
+	var b strings.Builder
+
+	b.WriteString("<h3>Runtime Anomalies</h3>\n")
+	b.WriteString(profile.RenderAnomaliesFragment(p))
+
+	if domHTML := profile.RenderDominatorsFragment(p); domHTML != "" {
+		b.WriteString("<h3>Call-Graph Dominator Choke-Points</h3>\n")
+		b.WriteString("<p class=\"muted\">Optimizing or caching a choke-point eliminates its entire Retained % subtree.</p>\n")
+		b.WriteString(domHTML)
+	}
+
+	if memoHTML := profile.RenderMemoCandidatesFragment(p); memoHTML != "" {
+		b.WriteString("<h3>High-ROI Memoization &amp; Hoisting Candidates</h3>\n")
+		b.WriteString(memoHTML)
+	}
+
+	if ifdHTML := profile.RenderIFDAndStoreBlastFragment(p); ifdHTML != "" {
+		b.WriteString("<div class=\"studio-subsection\">\n<h3>IFD &amp; Store-Copy Blast-Radius Summary</h3>\n")
+		b.WriteString(ifdHTML)
+		b.WriteString("</div>\n")
+	}
+
+	return b.String()
+}
+
+func renderLintAndFixesSection(r *Report) string {
+	var b strings.Builder
+
+	// 1. Confirmed-Hot Static Pathologies
+	b.WriteString("<h3>Priority 1: Confirmed-Hot Pathological Patterns</h3>\n")
+	if len(r.ConfirmedHot) == 0 {
+		b.WriteString("<p class=\"muted\">No static lint findings directly overlapped active flamegraph hotspots.</p>\n")
+	} else {
+		b.WriteString("<div class=\"table-wrap\"><table class=\"data-table\">\n<thead><tr>")
+		b.WriteString("<th>Rule</th><th>Location</th><th class=\"num\">Runtime %</th><th>Correlation</th><th>Issue &amp; Fix</th>")
+		b.WriteString("</tr></thead>\n<tbody>\n")
+		for _, cf := range r.ConfirmedHot {
+			d := cf.Diagnostic
+			docsURL := d.DocsURL
+			if docsURL == "" {
+				docsURL = lint.RuleDocURL(d.RuleID)
+			}
+			safeURL := report.SafeHref(docsURL)
+			ruleCell := fmt.Sprintf("<code>%s</code>", report.EscapeHTML(d.RuleID))
+			if safeURL != "" {
+				ruleCell = fmt.Sprintf("<a class=\"code-link\" href=\"%s\" target=\"_blank\" rel=\"noopener noreferrer\"><code>%s</code></a>", report.EscapeHTML(safeURL), report.EscapeHTML(d.RuleID))
+			}
+			if d.Fix != nil && d.Fix.Safe {
+				ruleCell += " " + report.RenderBadge(report.HTMLBadge{Text: "autofix", Tone: "good"})
+			}
+			corrTone := "warn"
+			if cf.Correlation == "line_match" {
+				corrTone = "bad"
+			}
+			fmt.Fprintf(&b, "<tr><td>%s<div class=\"snippet\">%s</div></td><td><code>%s:%d:%d</code><div class=\"snippet\">%s</div></td><td class=\"num\"><strong>%.1f%%</strong></td><td>%s</td><td><div>%s</div>",
+				ruleCell,
+				report.EscapeHTML(d.RuleName),
+				report.EscapeHTML(d.File), d.Line, d.Col,
+				report.EscapeHTML(cf.HotFrame),
+				cf.RuntimePct,
+				report.RenderBadge(report.HTMLBadge{Text: cf.Correlation, Tone: corrTone}),
+				report.EscapeHTML(d.Message),
+			)
+			if d.Snippet != "" {
+				fmt.Fprintf(&b, "<div class=\"snippet\"><code>%s</code></div>", report.EscapeHTML(report.TruncateLine(d.Snippet, 140)))
+			}
+			if d.Suggestion != "" {
+				fmt.Fprintf(&b, "<div class=\"fix-hint\"><strong>Fix:</strong> %s</div>", report.EscapeHTML(d.Suggestion))
+			}
+			b.WriteString("</td></tr>\n")
+		}
+		b.WriteString("</tbody>\n</table></div>\n")
+	}
+
+	// 2. Profile-Guided Dynamic Hotspots (PGO)
+	b.WriteString("<h3>Priority 1b: Profile-Guided Dynamic Hotspots (PGO)</h3>\n")
+	if len(r.ProfileGuided) == 0 {
+		b.WriteString("<p class=\"muted\">No additional dynamic-only PGO hotspot patterns triggered.</p>\n")
+	} else {
+		b.WriteString("<div class=\"table-wrap\"><table class=\"data-table\">\n<thead><tr>")
+		b.WriteString("<th>Code</th><th>Location</th><th class=\"num\">Runtime %</th><th>Finding &amp; Recommendation</th>")
+		b.WriteString("</tr></thead>\n<tbody>\n")
+		for _, pg := range r.ProfileGuided {
+			fmt.Fprintf(&b, "<tr><td>%s</td><td><code>%s:%d</code><div class=\"snippet\">%s</div></td><td class=\"num\"><strong>%.1f%%</strong></td><td><strong>%s</strong><div>%s</div>",
+				report.RenderBadge(report.HTMLBadge{Text: pg.Code, Tone: "info"}),
+				report.EscapeHTML(pg.File), pg.Line,
+				report.EscapeHTML(pg.HotFrame),
+				pg.RuntimePct,
+				report.EscapeHTML(pg.Title),
+				report.EscapeHTML(pg.Message),
+			)
+			if pg.Snippet != "" {
+				fmt.Fprintf(&b, "<div class=\"snippet\"><code>%s</code></div>", report.EscapeHTML(report.TruncateLine(pg.Snippet, 140)))
+			}
+			if pg.Suggestion != "" {
+				fmt.Fprintf(&b, "<div class=\"fix-hint\"><strong>Action:</strong> %s</div>", report.EscapeHTML(pg.Suggestion))
+			}
+			b.WriteString("</td></tr>\n")
+		}
+		b.WriteString("</tbody>\n</table></div>\n")
+	}
+
+	// 3. Additional Static Lint Findings
+	if len(r.StaticFindings) > 0 {
+		fmt.Fprintf(&b, "<h3>Additional Static Lint Findings (%d)</h3>\n", len(r.StaticFindings))
+		b.WriteString("<div class=\"table-wrap\"><table class=\"data-table\">\n<thead><tr>")
+		b.WriteString("<th>Rule</th><th>Severity</th><th>Location</th><th>Message &amp; Fix</th>")
+		b.WriteString("</tr></thead>\n<tbody>\n")
+		limit := min(25, len(r.StaticFindings))
+		for _, d := range r.StaticFindings[:limit] {
+			sevTone := severityTone(d.Severity)
+			docsURL := d.DocsURL
+			if docsURL == "" {
+				docsURL = lint.RuleDocURL(d.RuleID)
+			}
+			safeURL := report.SafeHref(docsURL)
+			ruleCell := fmt.Sprintf("<code>%s</code>", report.EscapeHTML(d.RuleID))
+			if safeURL != "" {
+				ruleCell = fmt.Sprintf("<a class=\"code-link\" href=\"%s\" target=\"_blank\" rel=\"noopener noreferrer\"><code>%s</code></a>", report.EscapeHTML(safeURL), report.EscapeHTML(d.RuleID))
+			}
+			if d.Fix != nil && d.Fix.Safe {
+				ruleCell += " " + report.RenderBadge(report.HTMLBadge{Text: "autofix", Tone: "good"})
+			}
+			fmt.Fprintf(&b, "<tr><td>%s<div class=\"snippet\">%s</div></td><td>%s</td><td><code>%s:%d:%d</code></td><td><div>%s</div>",
+				ruleCell, report.EscapeHTML(d.RuleName),
+				report.RenderBadge(report.HTMLBadge{Text: d.Severity.String(), Tone: sevTone}),
+				report.EscapeHTML(d.File), d.Line, d.Col,
+				report.EscapeHTML(d.Message),
+			)
+			if d.Suggestion != "" {
+				fmt.Fprintf(&b, "<div class=\"fix-hint\"><strong>Fix:</strong> %s</div>", report.EscapeHTML(d.Suggestion))
+			}
+			b.WriteString("</td></tr>\n")
+		}
+		b.WriteString("</tbody>\n</table></div>\n")
+		if len(r.StaticFindings) > limit {
+			fmt.Fprintf(&b, "<p class=\"muted\">...and %d more static findings (run <code>nixperf lint --format llm</code> for the full list).</p>\n", len(r.StaticFindings)-limit)
+		}
+	}
+
+	// 4. Safe Auto-Fix Unified Diffs
+	diffs := buildSafeAutoFixDiffs(r)
+	if len(diffs) > 0 {
+		fmt.Fprintf(&b, "<h3>Safe Auto-Fix Unified Diffs (%d file(s))</h3>\n", len(diffs))
+		for _, df := range diffs {
+			b.WriteString("<div class=\"diff-card\">\n")
+			fmt.Fprintf(&b, "<div class=\"diff-card-head\"><code>%s</code> %s</div>\n",
+				report.EscapeHTML(df.File),
+				report.RenderBadge(report.HTMLBadge{Text: fmt.Sprintf("%d safe fix(es)", df.FixCount), Tone: "good"}))
+			b.WriteString(report.RenderDiffBlock(df.UnifiedDiff))
+			b.WriteString("</div>\n")
+		}
+	}
+
+	return b.String()
+}
+
+func renderSuperoptSection(candidates []HotSuperopt) string {
+	if len(candidates) == 0 {
+		return "<p class=\"muted\">No E-Graph superoptimization candidates found (re-run with <code>-superopt</code> to discover algebraic rewrites on hot paths).</p>\n"
+	}
+	var b strings.Builder
+	b.WriteString("<div class=\"superopt-list\">\n")
+	for i, hs := range candidates {
+		o := hs.Optimization
+		corrTone := "warn"
+		if hs.Correlation == "line_match" {
+			corrTone = "bad"
+		}
+		b.WriteString("<div class=\"diff-card\">\n")
+		fmt.Fprintf(&b, "<div class=\"diff-card-head\"><div><strong>#%d</strong> <code>%s:%d:%d</code> %s %s</div>",
+			i+1, report.EscapeHTML(o.File), o.Line, o.Col,
+			report.RenderBadge(report.HTMLBadge{Text: fmt.Sprintf("%.1f%% runtime", hs.RuntimePct), Tone: "accent"}),
+			report.RenderBadge(report.HTMLBadge{Text: hs.Correlation, Tone: corrTone}),
+		)
+		fmt.Fprintf(&b, "<div>%s <span class=\"muted\">cost %.0f &rarr; %.0f · impact %.0f</span></div></div>\n",
+			report.RenderBadge(report.HTMLBadge{Text: fmt.Sprintf("-%.1f%% cost", o.CostSavedPct), Tone: "good"}),
+			o.OriginalCost, o.BestCost, hs.ImpactScore,
+		)
+		if len(o.RulesFired) > 0 {
+			names := make([]string, len(o.RulesFired))
+			for j, rf := range o.RulesFired {
+				names[j] = rf.Rule
+			}
+			fmt.Fprintf(&b, "<div class=\"superopt-meta muted\"><strong>Hot frame:</strong> <code>%s</code> · <strong>Derivation:</strong> <code>%s</code></div>\n",
+				report.EscapeHTML(hs.HotFrame), report.EscapeHTML(strings.Join(names, " -> ")))
+		} else {
+			fmt.Fprintf(&b, "<div class=\"superopt-meta muted\"><strong>Hot frame:</strong> <code>%s</code></div>\n",
+				report.EscapeHTML(hs.HotFrame))
+		}
+		b.WriteString(report.RenderDiffBlock(buildSuperoptUnifiedDiff(o)))
+		b.WriteString("</div>\n")
+	}
+	b.WriteString("</div>\n")
+	return b.String()
+}
+
+type fileFixDiff struct {
+	File        string
+	FixCount    int
+	UnifiedDiff string
+}
+
+func buildSafeAutoFixDiffs(r *Report) []fileFixDiff {
+	byFile := make(map[string][]lint.Diagnostic)
+	seen := make(map[string]bool)
+	addDiag := func(d lint.Diagnostic) {
+		if d.Fix == nil || !d.Fix.Safe || len(d.Fix.Edits) == 0 {
+			return
+		}
+		key := fmt.Sprintf("%s:%d:%d:%s", d.File, d.Line, d.Col, d.RuleID)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		byFile[d.File] = append(byFile[d.File], d)
+	}
+	for _, cf := range r.ConfirmedHot {
+		addDiag(cf.Diagnostic)
+	}
+	for _, d := range r.StaticFindings {
+		addDiag(d)
+	}
+	if len(byFile) == 0 {
+		return nil
+	}
+
+	files := make([]string, 0, len(byFile))
+	for f := range byFile {
+		files = append(files, f)
+	}
+	sort.Strings(files)
+
+	var out []fileFixDiff
+	for _, path := range files {
+		diags := byFile[path]
+		if path != "" && path != "<expr>" {
+			if src, err := os.ReadFile(path); err == nil {
+				patched, applied, _ := lint.ApplyFixes(src, diags, false)
+				if applied > 0 {
+					if diff := lint.UnifiedDiff(path, src, patched); diff != "" {
+						out = append(out, fileFixDiff{File: path, FixCount: applied, UnifiedDiff: diff})
+						continue
+					}
+				}
+			}
+		}
+		// Fallback synthetic unified diff for inline <expr> or offline/synthetic reports.
+		var sb strings.Builder
+		disp := path
+		if disp == "" {
+			disp = "<expr>"
+		}
+		fmt.Fprintf(&sb, "--- a/%s\n+++ b/%s\n", disp, disp)
+		for _, d := range diags {
+			fmt.Fprintf(&sb, "@@ -%d,1 +%d,1 @@ %s (%s)\n", max(1, d.Line), max(1, d.Line), d.RuleID, d.Fix.Title)
+			oldLine := strings.TrimSpace(d.Snippet)
+			if oldLine == "" {
+				oldLine = "<original expression>"
+			}
+			for _, ln := range strings.Split(oldLine, "\n") {
+				fmt.Fprintf(&sb, "-%s\n", ln)
+			}
+			var reps []string
+			for _, ed := range d.Fix.Edits {
+				reps = append(reps, ed.Replacement)
+			}
+			newLine := strings.Join(reps, " ")
+			for _, ln := range strings.Split(newLine, "\n") {
+				fmt.Fprintf(&sb, "+%s\n", ln)
+			}
+		}
+		out = append(out, fileFixDiff{File: disp, FixCount: len(diags), UnifiedDiff: sb.String()})
+	}
+	return out
+}
+
+func buildSuperoptUnifiedDiff(o superopt.Optimization) string {
+	file := o.File
+	if file == "" {
+		file = "<expr>"
+	}
+	origLines := strings.Split(strings.TrimRight(o.Original, "\n"), "\n")
+	optLines := strings.Split(strings.TrimRight(o.Optimized, "\n"), "\n")
+	startLine := max(1, o.Line)
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "--- a/%s\n+++ b/%s\n", file, file)
+	fmt.Fprintf(&b, "@@ -%d,%d +%d,%d @@\n", startLine, len(origLines), startLine, len(optLines))
+	for _, ln := range origLines {
+		fmt.Fprintf(&b, "-%s\n", ln)
+	}
+	for _, ln := range optLines {
+		fmt.Fprintf(&b, "+%s\n", ln)
+	}
+	return b.String()
+}
+
+func countSafeAutoFixes(r *Report) int {
+	if r == nil {
+		return 0
+	}
+	count := 0
+	for _, cf := range r.ConfirmedHot {
+		if cf.Diagnostic.Fix != nil && cf.Diagnostic.Fix.Safe {
+			count++
+		}
+	}
+	for _, d := range r.StaticFindings {
+		if d.Fix != nil && d.Fix.Safe {
+			count++
+		}
+	}
+	return count
+}
+
+func severityTone(s lint.Severity) string {
+	switch s {
+	case lint.SeverityError:
+		return "bad"
+	case lint.SeverityWarning:
+		return "warn"
+	default:
+		return "accent"
+	}
+}
+
+func lintBadgeTone(confirmedHot, total int) string {
+	if confirmedHot > 0 {
+		return "bad"
+	}
+	if total > 0 {
+		return "warn"
+	}
+	return "good"
+}
+
+func superoptBadgeTone(n int) string {
+	if n > 0 {
+		return "good"
+	}
+	return ""
+}
+
+func bytesToMiB(n int64) float64 {
+	return float64(n) / (1024.0 * 1024.0)
+}
+
+const optimizeStudioCSS = `
+.studio-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 14px;
+  margin-bottom: 16px;
+}
+.studio-card {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 14px 16px;
+}
+.studio-card h3 { margin: 0 0 10px; font-size: 0.96rem; }
+.action-list { margin: 0; padding-left: 20px; display: grid; gap: 6px; font-size: 0.88rem; }
+.studio-subsection {
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+.fix-hint { margin-top: 4px; font-size: 0.82rem; color: var(--muted); }
+.fix-hint strong { color: var(--text); }
+.superopt-list { display: grid; gap: 14px; }
+.diff-card {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+}
+.diff-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.superopt-meta { font-size: 0.8rem; margin-bottom: 6px; }
+`

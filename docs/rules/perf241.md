@@ -1,41 +1,51 @@
-# PERF241 — `cross-file-unshared-heavy-module-call` {#perf241}
+# PERF241 — Repeated parameterized `import` of a heavy I/O or JSON/TOML-parsing `.nix` module {#perf241}
 
-| Property | Value |
+| Field | Value |
 | --- | --- |
-| **ID** | `PERF241` |
-| **Name** | `cross-file-unshared-heavy-module-call` |
+| **Rule ID** | `PERF241` (`cross-file-unshared-heavy-module-call`) |
 | **Severity** | `warning` |
 | **Category** | `io` |
-| **Auto-fix** | Advisory (manual refactor) |
+| **Auto-fixable** | No (advisory) |
+| **Evaluator impact** | `C++ Nix & iets` |
 
-## Summary
+## Why it hurts
 
-Analyzes the callee AST of repeated parameterized `import ./mod.nix { ... }` calls and flags when the target module's lambda body performs `readFile`, `readDir`, `fromJSON`, `fromTOML`, `importJSON`, `importTOML`, or `listFilesRecursive`.
+Nix's `fileEvalCache` memoizes `import ./mod.nix` **only at the file level**—it caches the top-level value returned by the file (the lambda itself), **not** calls to that lambda. When multiple files evaluate `import ./aliases.nix { inherit lib pkgs; }` and the lambda body inside `aliases.nix` calls `readFile`, `readDir`, `fromJSON`, `fromTOML`, `importJSON`, `importTOML`, or `listFilesRecursive`, the evaluator re-executes that filesystem I/O and parsing from scratch at every single call site.
 
-## Why This Matters
+- **C++ Nix**: Multiplies filesystem syscalls, JSON/TOML parsing CPU, and duplicate parsed heap trees in Boehm GC across all callers.
+- **`iets`**: Allocates a fresh copy of the parsed data in the bump-allocated arena on every call without reclaiming earlier copies, inflating peak RSS.
+- **Real-world `nixpkgs` audit**: 7 hits across `nixpkgs` with **100% precision** (much higher precision than generic repeated-import heuristics like [PERF079](#perf079)).
 
-Nix memoizes `import ./mod.nix` ONLY at the file level — it caches the returned lambda value, **not** function application. Every time `import ./mod.nix { ... }` is called with arguments, Nix re-executes the entire lambda body from scratch, repeating JSON/TOML parsing and directory reads at every call site.
-
-## Bad Example
+## Before (slow)
 
 ```nix
-# a.nix and b.nix both call:
+# aliases.nix — JSON parsing sits INSIDE the lambda, so it re-runs per caller
+{ lib, pkgs }:
+let
+  data = builtins.fromJSON (builtins.readFile ./aliases.json);
+in
+lib.mapAttrs (_: name: pkgs.${name}) data
+
+# module-a.nix and module-b.nix both call:
 import ./aliases.nix { inherit lib pkgs; }
-# where aliases.nix runs `lib.importJSON ./aliases.json` inside its lambda body
 ```
 
-## Good Example
+## After (fast)
 
 ```nix
-# Either hoist static I/O outside the lambda in aliases.nix (so `import` memoizes it):
-let data = builtins.fromJSON (builtins.readFile ./aliases.json);
-in { lib, pkgs }: ...
-
-# Or evaluate once at the top level and pass the result down via `_module.args` / `specialArgs`.
+# aliases.nix — hoist static I/O OUTSIDE the lambda so Nix's `import` cache memoizes it!
+let
+  data = builtins.fromJSON (builtins.readFile ./aliases.json);
+in
+{ lib, pkgs }:
+lib.mapAttrs (_: name: pkgs.${name}) data
 ```
 
-## Suppressing
+## When to ignore / Edge cases
 
-```nix
-# nixperf: ignore[PERF241]
-```
+- **Input-dependent I/O**: If the file path being read or parsed depends directly on one of the lambda arguments (e.g., `import ./load.nix { file = ./a.json; }` vs `{ file = ./b.json; }`), the I/O cannot be hoisted outside the lambda; consider passing a pre-parsed attrset via `_module.args` / `specialArgs` or suppress with `# nixperf: ignore[PERF241]`.
+- **Independent evaluations**: If callers live in separate flake outputs or tests that are never evaluated in the same invocation, no runtime duplication occurs.
+
+## See also
+
+[PERF065](#perf065), [PERF079](#perf079), [PERF229](#perf229), [PERF230](#perf230), [RT005](#rt005), [RT006](#rt006)

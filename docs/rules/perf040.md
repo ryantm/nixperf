@@ -6,39 +6,42 @@
 | **Slug** | `map-of-range` |
 | **Severity** | `info` |
 | **Category** | `memory` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `iets-amplified` |
 | **Suppress** | `# nixperf: ignore[PERF040]` |
 
-## Overview
+## Why it hurts
 
-`lib.range` itself allocates an integer list via `builtins.genList`, and wrapping it in `map` allocates a second list and extra thunks.
+`lib.range first last` is itself implemented in Nixpkgs as `builtins.genList (n: first + n) (last - first + 1)` (returning `[ ]` if `first > last`). Wrapping `lib.range` in `builtins.map f` allocates a full `n`-element integer list of `first + n` thunks only to immediately wrap each element in a second `map` list of `f` thunks:
 
-## Why this is slow
+- **C++ Nix**: Measured across `n = 5..500`, fusing directly into `builtins.genList` cuts **~35% GC allocations** and **61%–86% thunks** ([RT009](#rt009), [RT027](#rt027)).
+- **`iets`**: Avoids permanently retaining the throwaway `lib.range` integer list and its addition thunks inside bump-allocated worker arenas ([RT031](#rt031)).
 
-`lib.range first last` is `builtins.genList (n: first + n) (last - first + 1)`. Mapping over it creates two lists instead of passing the transform directly into `builtins.genList`.
+Observed across 15 sites in `nixpkgs` (100% sampled precision).
 
-**Evaluation impact:** Measured across n=5..500: **~35% less GC allocation** and **61%–86% fewer thunks**.
-
-## Bad
-
-```nix
-builtins.map (i: "item-${toString i}") (lib.range 0 (builtins.length xs - 1))
-```
-
-## Good
+## Before (slow)
 
 ```nix
-builtins.genList (i: "item-${toString i}") (builtins.length xs)
+# Allocates a range list of integers via genList, then allocates a second mapped list
+builtins.map (i: "worker-${toString i}") (lib.range 0 (n - 1))
+
+builtins.map (i: "port-${toString i}") (lib.range 8000 8015)
 ```
 
-## How to fix
+## After (fast)
 
-Replace `map f (lib.range 0 (n - 1))` with `builtins.genList f n` (or `builtins.genList (i: f (a + i)) (b - a + 1)` when `b >= a`). Safe auto-fix applies via `nixperf lint -fix` when `n` is provably non-negative (integer literal or `length ...`).
+```nix
+# Single-pass native genList: zero intermediate integer list
+builtins.genList (i: "worker-${toString i}") n
 
-## Caveats
+builtins.genList (i: "port-${toString (8000 + i)}") 16
+```
 
-When `last < first`, `lib.range first last` returns `[ ]`, whereas `builtins.genList` throws on negative lengths — ensure the length expression is `>= 0` when manually refactoring general `range a b` calls.
+## When to ignore / Edge cases
 
-## Related
+- **Negative lengths (CRITICAL)**: When `last < first`, `lib.range first last` safely returns `[ ]`, whereas `builtins.genList f count` **throws an error** when `count < 0` (e.g., `lib.range 0 (n - 1)` when `n < 0`). `nixperf lint -fix` only emits an auto-fix when `count` is provably non-negative (such as a non-negative literal or `builtins.length xs`). When refactoring general `lib.range a b` manually, clamp with `lib.max 0 (b - a + 1)` if `b < a` is possible.
+- **Suppressing**: Suppress intentional range expressions with `# nixperf: ignore[PERF040]`.
 
-[PERF012](#perf012)
+## See also
+
+[RT009](#rt009), [RT027](#rt027), [RT031](#rt031), [PERF012](#perf012)

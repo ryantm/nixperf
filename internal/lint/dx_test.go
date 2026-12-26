@@ -170,12 +170,12 @@ min_severity = "info"
 
 	diags := []Diagnostic{
 		{File: "src/app.nix", RuleID: "PERF016", Severity: SeverityWarning},
-		{File: "tests/unit.nix", RuleID: "PERF016", Severity: SeverityWarning},        // disabled by ov0
-		{File: "tests/unit.nix", RuleID: "PERF019", Severity: SeverityInfo},           // disabled by slug & min_severity
-		{File: "tests/unit.nix", RuleID: "PERF001", Severity: SeverityError},          // kept
-		{File: "pkgs/foo.test.nix", RuleID: "PERF040", Severity: SeverityInfo},        // dropped by min_severity=warning
-		{File: "tests/strict/a.nix", RuleID: "PERF016", Severity: SeverityWarning},    // re-enabled by ov1
-		{File: "tests/strict/a.nix", RuleID: "PERF040", Severity: SeverityInfo},       // kept by ov1 min_severity=info
+		{File: "tests/unit.nix", RuleID: "PERF016", Severity: SeverityWarning},     // disabled by ov0
+		{File: "tests/unit.nix", RuleID: "PERF019", Severity: SeverityInfo},        // disabled by slug & min_severity
+		{File: "tests/unit.nix", RuleID: "PERF001", Severity: SeverityError},       // kept
+		{File: "pkgs/foo.test.nix", RuleID: "PERF040", Severity: SeverityInfo},     // dropped by min_severity=warning
+		{File: "tests/strict/a.nix", RuleID: "PERF016", Severity: SeverityWarning}, // re-enabled by ov1
+		{File: "tests/strict/a.nix", RuleID: "PERF040", Severity: SeverityInfo},    // kept by ov1 min_severity=info
 	}
 
 	got := ApplyPathOverrides(diags, ovs)
@@ -286,9 +286,9 @@ func TestFilterByGitDiffTempRepo(t *testing.T) {
 	}
 
 	diags := []Diagnostic{
-		{File: basePath, RuleID: "PERF001", Line: 3, EndLine: 3},         // untouched old line -> dropped
-		{File: basePath, RuleID: "PERF003", Line: 5, EndLine: 5},         // modified line -> kept
-		{File: "sub/new.nix", RuleID: "PERF019", Line: 1, EndLine: 1},    // untracked new .nix -> kept
+		{File: basePath, RuleID: "PERF001", Line: 3, EndLine: 3},          // untouched old line -> dropped
+		{File: basePath, RuleID: "PERF003", Line: 5, EndLine: 5},          // modified line -> kept
+		{File: "sub/new.nix", RuleID: "PERF019", Line: 1, EndLine: 1},     // untracked new .nix -> kept
 		{File: "unrelated.nix", RuleID: "PERF002", Line: 10, EndLine: 10}, // not in diff -> dropped
 	}
 

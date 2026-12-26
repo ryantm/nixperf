@@ -1,12 +1,12 @@
 # CLI Engines & Integrations {#cli-engines}
 
-Beyond static linting ([`PERF001`–`PERF242`](#rules)) and core profiling ([`RT001`–`RT031`](#anomalies)), `nixperf` ships specialized analysis engines, whole-file structural refactorers, derivation closure simulators, closed-loop optimizers, cross-evaluator benchmark harnesses, and native MCP/LSP protocol servers.
+Beyond static linting ([`PERF001`–`PERF242`](#rules), precision-calibrated across 45,995 `nixpkgs` files with **-4,068+ false positives eliminated** and **0 semantic failures** across 1,000+ live Nix/`iets` differential fuzz checks) and core profiling ([`RT001`–`RT031`](#anomalies)), `nixperf` ships specialized analysis engines, whole-file structural refactorers, derivation closure simulators, closed-loop optimizers, cross-evaluator benchmark harnesses, and native MCP/LSP protocol servers. See [Real-World NixOS Evaluation Case Study](#nixos-case-study) and [Real-World Nixpkgs Case Studies](#case-studies) for end-to-end production runs.
 
 ## Consolidated CLI Structure
 
 `nixperf --help` groups **12 primary commands** into 3 sections while keeping all standalone aliases (`scale`, `duel`, `bisect`, `autotune`, `cost`, `mcp`, `lsp`) 100% backwards-compatible:
 
-- **Core Workflow**: `lint` (`-cache`, `-watch`), `profile` (`-format pprof`, `-dual`, `-live`, `-scale`), `optimize` (`-superopt`, `-autotune`), `compare` (`-duel`), `complexity` (`-static`, `-hunt`, `-bisect`)
+- **Core Workflow**: `lint` (`-cache`, `-watch`), `profile` (`-format pprof`, `-dual`, `-live`, `-scale`), `optimize` (`-format html`, `-superopt`, `-autotune`), `compare` (`-duel` with `-nix-args`/`-iets-args`), `complexity` (`-static`, `-hunt`, `-bisect`)
 - **Inspect & Fix**: `superopt`, `refactor`, `graph`, `closure`
 - **Editor, Agent & Reference**: `serve <mcp|lsp>`, `rules`, `version`
 
@@ -28,12 +28,12 @@ nixperf lint -watch -watch-interval 500ms -format text .
 
 ---
 
-## Static Symbolic Cost & Strictness Analysis (`nixperf complexity -static` / `nixperf cost`)
+## Static Symbolic Cost, Inter-Procedural & NixOS Analysis (`nixperf complexity -static` / `nixperf cost`)
 
-`nixperf complexity -static` (also available as the top-level alias `nixperf cost`) runs a bounded-depth abstract interpreter over Nix ASTs with **zero external evaluator required**:
+`nixperf complexity -static` (also available as the top-level alias `nixperf cost`) runs the `absint` v2 whole-repository abstract interpreter over Nix ASTs with **zero external evaluator required**:
 
-- Infers saturating degree-3 symbolic cost polynomials ($O(1)$, $O(N)$, $O(N^2)$, $O(N^3)$, $O(2^N)$) across multi-hop `let`-bound helpers and custom recursive functions.
-- Reports `quadratic_fold`, `recursive_quadratic`, `exponential_recursion`, `nested_linear_scan`, and `thunk_tower` (unforced WHNF accumulator hazards in `foldl`/`foldl'` or recursive loops without `builtins.seq`).
+- Infers saturating degree-3 symbolic cost polynomials ($O(1)$, $O(N)$, $O(N^2)$, $O(N^3)$, $O(2^N)$) across multi-hop `let`-bound helpers, custom recursive functions, and **inter-procedural cross-file `import` call chains** (propagating e.g. an $O(N^2)$ helper in `a.nix` called inside `map` in `b.nix` to `cross_file_superlinear` $O(N^3)$ with full `CallChain` attribution).
+- Reports `quadratic_fold`, `recursive_quadratic`, `exponential_recursion`, `nested_linear_scan`, `cross_file_superlinear`, `thunk_tower` (unforced WHNF accumulator hazards in `foldl`/`foldl'` or recursive loops without `builtins.seq`), and **NixOS module static hazards** (`nixos_unconditional_eval`, `nixos_mkmerge_loop`, `nixos_submodule_fanout`).
 - Supports `-expr`, `-file`, positional paths, `-exclude`, `-format llm|json`, `-out`, and `-fail-superlinear` (exits 1 on any superlinear $O(N^2)+$/$O(2^N)$ finding).
 
 ```sh
@@ -165,18 +165,23 @@ nixperf bisect -good HEAD~30 -bad HEAD -evaluator iets -metric arena_bytes -thre
 
 ## Head-to-Head Evaluator Duel (`nixperf compare -duel` / `nixperf duel`)
 
-`nixperf duel` runs the same Nix expression, file, or flake installable on both C++ Nix and Rust `iets`, verifies strict output equivalence, and produces a side-by-side comparison of wall time, peak RSS, GC vs bump-arena allocations, and normalized hotspots.
+`nixperf duel` runs the same Nix expression, file, or flake installable on both C++ Nix and Rust `iets`, verifies strict output equivalence, canonicalizes virtual flake / store-hash / internal frames across evaluators (joining `nix` vs `iets` hotspots cleanly and gating Nix-only primop-counter anomalies), and produces a side-by-side comparison of wall time, peak RSS, GC vs bump-arena allocations, and normalized hotspots. If either evaluator fails, `duel` still prints the formatted report (including stderr) and exits non-zero (`1`) while suppressing invalid speedup claims.
 
 ### Key Flags
 
 - `-runs <int>` (default: `3`), `-warmup <int>` (default: `0`).
+- `-nix-args <args>` — Extra flags passed only to `nix` (repeatable; space-separated tokens allowed, e.g. `-nix-args "--option warn-dirty false"`).
+- `-iets-args <args>` — Extra flags passed only to `iets` (repeatable; space-separated tokens allowed, e.g. `-iets-args "--lint absolute-path-in-drv=off"`).
 - `-profile-mode eval|alloc` (default: `eval`) — `iets` flamegraph mode.
-- `-strict=true`, `-impure`, `-use-eval-cache=false`, `-format llm|json`.
+- `-strict=true`, `-impure`, `-use-eval-cache=false`, `-format llm|json`, `-out <path>`.
 
 ### Example
 
 ```sh
-nixperf duel -runs 3 -impure -expr 'let lib = import <nixpkgs/lib>; in lib.unique (builtins.genList (i: i) 2500)'
+nixperf compare -duel -runs 3 -impure \
+  -nix-args "--option warn-dirty false" \
+  -iets-args "--lint absolute-path-in-drv=off" \
+  -expr 'let lib = import <nixpkgs/lib>; in lib.unique (builtins.genList (i: i) 2500)'
 ```
 
 ---
@@ -218,19 +223,26 @@ nixperf graph -format mermaid -max-nodes 60 . > repo-graph.mmd
 
 ---
 
-## Closed-Loop Speculative Optimizer (`nixperf optimize -autotune` / `nixperf autotune`)
+## Executive Performance Studio & Speculative Autotuning (`nixperf optimize`)
 
-`nixperf autotune` automates the hypothesize-patch-verify-benchmark loop on a target `.nix` file:
+`nixperf optimize` unites dynamic profiling (`nix` or `iets`), static lint correlation (`PG001`–`PG014`), safe auto-fix diffs, and optional profile-guided E-Graph superoptimization (`-superopt`) in a single command:
+
+- **`-format html`** (All-in-One **Executive Performance Studio**): Emits a zero-dependency, dark/light-themed single-file HTML report combining an executive KPI strip, sticky anchored section navigation (`Overview`, `Flamegraph`, `Hotspots`, `Lint & Fixes`, `Superopt`), an interactive SVG icicle flamegraph with NixOS module/option attribution, runtime anomalies & dominators, confirmed-hot lint diagnostics, safe auto-fix unified diffs, and E-Graph superopt before/after diffs. Use `-out studio.html` to write directly to disk.
+- **`-autotune`** (alias `nixperf autotune`): Automates the hypothesize-patch-verify-benchmark loop on a target `.nix` file:
 
 1. Measures a baseline evaluation and captures its canonical output.
 2. Synthesizes candidate patch sets from deterministic safe lint fixes, E-Graph superoptimizer rewrites (`-target nix|iets|both`), and optional advisory fixes (`-include-unsafe`).
 3. Runs a tournament over candidates, rejecting any patch that fails strict semantic parity (`--strict` output equality) and ranking parity-verified candidates by measured performance.
 4. Previews the winning unified diff (`-dry-run`) or applies it directly (`-apply`).
 
-### Example
+### Examples
 
 ```sh
-nixperf autotune -file ./lib/transform.nix -eval-file ./bench.nix -evaluator iets -runs 3 -dry-run
+# All-in-One Executive Performance Studio HTML report
+nixperf optimize -superopt -format html -out studio.html -file ./lib/transform.nix
+
+# Closed-loop parity-verified speculative autotuning
+nixperf optimize -autotune -file ./lib/transform.nix -eval-file ./bench.nix -evaluator iets -runs 3 -dry-run
 ```
 
 ---

@@ -89,7 +89,6 @@ func (a *analyzer) checkMkDerivationBuildPerf(app *nixparse.AppExpr, fnName stri
 		hasInstallPhase     bool
 		hasBuildPhase       bool
 		hasConfigurePhase   bool
-		hasDontConfigure    bool
 		hasDontBuild        bool
 		hasPhases           bool
 		hasParallelBuilding bool
@@ -118,10 +117,6 @@ func (a *analyzer) checkMkDerivationBuildPerf(app *nixparse.AppExpr, fnName stri
 			buildPhaseBinding = ab
 		case "configurePhase":
 			hasConfigurePhase = true
-		case "dontConfigure":
-			if isIdentNamed(ab.Value, "true") {
-				hasDontConfigure = true
-			}
 		case "dontBuild":
 			if isIdentNamed(ab.Value, "true") {
 				hasDontBuild = true
@@ -135,11 +130,13 @@ func (a *analyzer) checkMkDerivationBuildPerf(app *nixparse.AppExpr, fnName stri
 		}
 	}
 
-	// PERF090: wrapper derivation with dontUnpack/src=null and installPhase only, missing dontConfigure/dontBuild.
-	if (hasDontUnpack || hasSrcNull) && hasInstallPhase && !hasBuildPhase && !hasConfigurePhase && !hasPhases && (!hasDontConfigure || !hasDontBuild) {
-		isNoCC := strings.Contains(fnName, "NoCC")
+	// PERF090: stdenv.mkDerivation with dontUnpack/src=null and installPhase only, missing dontBuild.
+	// Skip derivations that already set dontBuild = true, use stdenvNoCC, or use non-stdenv language builders.
+	isNoCC := strings.Contains(fnName, "NoCC")
+	if !isNoCC && shortFnName(fnName) == "mkDerivation" &&
+		(hasDontUnpack || hasSrcNull) && hasInstallPhase && !hasBuildPhase && !hasConfigurePhase && !hasPhases && !hasDontBuild {
 		extra := ""
-		if !isNoCC && strings.Contains(fnName, "stdenv.") {
+		if strings.Contains(fnName, "stdenv.") {
 			extra = " and consider `stdenvNoCC.mkDerivation` if no C compiler is needed"
 		}
 		a.emit("PERF090", app.Span,
@@ -212,7 +209,9 @@ func (a *analyzer) checkDockerMonolithicBuildImage(app *nixparse.AppExpr, fnName
 		nil)
 }
 
-// PERF093: `fetchFromGitHub`/`fetchFromGitLab`/`fetchgit`/`builtins.fetchGit` with `leaveDotGit = true` or `fetchSubmodules = true`.
+// PERF093: `fetchFromGitHub`/`fetchFromGitLab`/`fetchgit`/`builtins.fetchGit` with `leaveDotGit = true`
+// (excluding calls that clean `.git` in `postFetch`). `fetchSubmodules = true` is NOT flagged by default
+// because upstream repositories typically require their submodules.
 func (a *analyzer) checkFetchSubmodulesOrDotGit(app *nixparse.AppExpr, fnName string, arg nixparse.Expr) {
 	short := shortFnName(fnName)
 	switch short {
@@ -224,6 +223,8 @@ func (a *analyzer) checkFetchSubmodulesOrDotGit(app *nixparse.AppExpr, fnName st
 	if !ok {
 		return
 	}
+	var leaveDotGitBinding *nixparse.AttrBinding
+	cleansDotGit := false
 	for _, b := range as.Bindings {
 		ab, ok := b.(*nixparse.AttrBinding)
 		if !ok || len(ab.Path) != 1 || ab.Path[0].IsDynamic {
@@ -232,18 +233,19 @@ func (a *analyzer) checkFetchSubmodulesOrDotGit(app *nixparse.AppExpr, fnName st
 		switch ab.Path[0].Static {
 		case "leaveDotGit":
 			if isIdentNamed(ab.Value, "true") {
-				a.emit("PERF093", ab.Span,
-					fmt.Sprintf("`%s` with `leaveDotGit = true` copies the entire `.git` object database into `/nix/store` and is fragile across git versions.", short),
-					"Remove `leaveDotGit = true` unless the build strictly inspects git history; prefer passing version metadata explicitly.",
-					nil)
+				leaveDotGitBinding = ab
 			}
-		case "fetchSubmodules":
-			if isIdentNamed(ab.Value, "true") {
-				a.emit("PERF093", ab.Span,
-					fmt.Sprintf("`%s` with `fetchSubmodules = true` recursively clones and hashes all submodules (significantly slower downloads and larger store paths).", short),
-					"Verify submodules are actually required at build time; disable `fetchSubmodules` or fetch only needed dependencies separately.",
-					nil)
+		case "postFetch":
+			postSrc := a.file.Slice(ab.Value.GetSpan())
+			if strings.Contains(postSrc, ".git") && strings.Contains(postSrc, "rm") {
+				cleansDotGit = true
 			}
 		}
+	}
+	if leaveDotGitBinding != nil && !cleansDotGit {
+		a.emit("PERF093", leaveDotGitBinding.Span,
+			fmt.Sprintf("`%s` with `leaveDotGit = true` copies the entire `.git` object database into `/nix/store` and is fragile across git versions.", short),
+			"Remove `leaveDotGit = true` unless the build strictly inspects git history; prefer passing version metadata explicitly.",
+			nil)
 	}
 }

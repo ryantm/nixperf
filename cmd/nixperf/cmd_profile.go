@@ -299,7 +299,8 @@ func cmdOptimize(args []string) int {
 	expr := fs.String("expr", "", "Nix expression to evaluate and optimize")
 	file := fs.String("file", "", "Nix file to evaluate and optimize")
 	evaluator := fs.String("evaluator", "nix", "Nix evaluator backend: nix or iets")
-	format := fs.String("format", "llm", "Output format: llm, json")
+	format := fs.String("format", "llm", "Output format: llm, json, html")
+	outPath := fs.String("out", "", "Write report to file instead of stdout")
 	saveBaseline := fs.String("save-baseline", "", "Save profile baseline JSON to this path for later `nixperf compare`")
 	useSuperopt := fs.Bool("superopt", false, "Run profile-guided E-Graph superoptimization on hot files/lines")
 	superoptTarget := fs.String("superopt-target", "", "E-Graph cost model target for -superopt: nix, iets, or both (defaults to evaluator)")
@@ -371,11 +372,13 @@ func cmdOptimize(args []string) int {
 			fmt.Fprintf(os.Stderr, "nixperf optimize: %v\n", err)
 			return 2
 		}
+	case "html":
+		output = optimize.FormatHTML(rep)
 	default:
 		fmt.Fprintf(os.Stderr, "nixperf optimize: unknown format %q\n", *format)
 		return 2
 	}
-	if err := writeOutput("", output); err != nil {
+	if err := writeOutput(*outPath, output); err != nil {
 		fmt.Fprintf(os.Stderr, "nixperf optimize: %v\n", err)
 		return 2
 	}
@@ -480,6 +483,10 @@ func runDuel(cmdName string, args []string) int {
 	topN := fs.Int("top", 15, "Number of hotspots to include")
 	profileMode := fs.String("profile-mode", "eval", "iets flamegraph mode: eval or alloc")
 	timeoutSec := fs.Int("timeout", 0, "Timeout in seconds (0 = none)")
+	var nixArgsFlag multiFlag
+	var ietsArgsFlag multiFlag
+	fs.Var(&nixArgsFlag, "nix-args", "Extra flags passed only to nix (repeatable; space-separated tokens allowed)")
+	fs.Var(&ietsArgsFlag, "iets-args", "Extra flags passed only to iets (repeatable; space-separated tokens allowed)")
 
 	fs.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: nixperf %s [flags] [installable] [-- extra nix args...]\n\nFlags:\n", cmdName)
@@ -499,18 +506,20 @@ func runDuel(cmdName string, args []string) int {
 	}
 
 	res, err := compare.RunDuel(context.Background(), compare.DuelOptions{
-		Expr:         *expr,
-		File:         *file,
-		Installable:  installable,
-		ExtraNixArgs: extraNix,
-		UseEvalCache: *useCache,
-		Impure:       *impure,
-		Runs:         *runs,
-		Warmup:       *warmup,
-		Freq:         *freq,
-		TopN:         *topN,
-		ProfileMode:  *profileMode,
-		Timeout:      time.Duration(*timeoutSec) * time.Second,
+		Expr:          *expr,
+		File:          *file,
+		Installable:   installable,
+		ExtraNixArgs:  extraNix,
+		NixExtraArgs:  expandExtraArgs(nixArgsFlag),
+		IetsExtraArgs: expandExtraArgs(ietsArgsFlag),
+		UseEvalCache:  *useCache,
+		Impure:        *impure,
+		Runs:          *runs,
+		Warmup:        *warmup,
+		Freq:          *freq,
+		TopN:          *topN,
+		ProfileMode:   *profileMode,
+		Timeout:       time.Duration(*timeoutSec) * time.Second,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "nixperf %s: %v\n", cmdName, err)
@@ -534,6 +543,9 @@ func runDuel(cmdName string, args []string) int {
 	if err := writeOutput(*outPath, output); err != nil {
 		fmt.Fprintf(os.Stderr, "nixperf %s: %v\n", cmdName, err)
 		return 2
+	}
+	if res.EvalFailed {
+		return 1
 	}
 	return 0
 }

@@ -6,42 +6,48 @@
 | **Slug** | `recursive-tail` |
 | **Severity** | `warning` |
 | **Category** | `complexity` |
-| **Auto-Fixable** | No (manual refactor) |
+| **Auto-fixable** | No (manual refactor) |
+| **Evaluator impact** | `iets-amplified` |
 | **Suppress** | `# nixperf: ignore[PERF025]` |
 
-## Overview
+## Why it hurts
 
-Calling `builtins.tail`, `tail`, `lib.drop`, or `lib.init` inside a recursive function copies an O(n) contiguous pointer array on every recursive call.
+Unlike Haskell or Lisp, Nix lists are contiguous arrays of `Value*` pointers, not linked cons-cells. Every call to `builtins.tail xs` (or `lib.drop 1 xs` / `lib.init xs`) allocates a fresh array of length `n - 1` and copies `n - 1` pointers. Recursing via `go (builtins.tail xs)` copies `(n - 1) + (n - 2) + ... + 1 = O(n²)` pointers and pushes `O(n)` call frames:
 
-## Why this is slow
+- **C++ Nix**: Massive `O(n²)` allocation churn and deep recursion stack ([RT002](#rt002), [RT019](#rt019), [RT027](#rt027)). In `nixpkgs`, switching `lib.lists.compareLists` from `tail` recursion to indexed `elemAt` on a 5,000-element list cut memory from **192 MiB down to 1.2 MiB (-99.4%)**.
+- **`iets`**: Every discarded `n - k` tail slice remains permanently allocated in bump worker arenas ([RT031](#rt031)), causing quadratic permanent RSS blowup.
 
-Because Nix lists are contiguous C++ arrays rather than linked lists, `tail xs` allocates a brand-new array of length `n - 1` and copies `n - 1` pointers. Recursing via `go (tail xs)` copies `(n - 1) + (n - 2) + ... + 1 = O(n^2)` pointers — e.g., on a 5,000-element list, `lib.lists.compareLists` allocated 192 MiB before switching to indexed `elemAt` (which reduced it to 1.2 MiB, -99.4%).
+Observed across 6 sites in `nixpkgs` (100% sampled precision).
 
-**Evaluation impact:** O(n^2) memory allocation and CPU time plus O(n) evaluator stack depth.
-
-## Bad
+## Before (slow)
 
 ```nix
+# O(n^2) memory copies: each `builtins.tail` allocates and copies the remaining array
 let
   sum = xs: if xs == [ ] then 0 else builtins.head xs + sum (builtins.tail xs);
 in
 sum list
 ```
 
-## Good
+## After (fast)
 
 ```nix
+# Prefer native O(n) foldl' / map / genList whenever possible
 builtins.foldl' (acc: x: acc + x) 0 list
+
+# When custom recursion with early exit is needed, pass an integer index:
+let
+  len = builtins.length list;
+  go = i: acc: if i == len then acc else go (i + 1) (acc + builtins.elemAt list i);
+in
+go 0 0
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Use `builtins.foldl'`, `builtins.map`, `builtins.genList`, or track an integer index `i` with `builtins.elemAt list i` and `builtins.length list` (checking empty / index 0 first if early exit is common).
+- **Early-exit hot paths on index 0**: In list comparators called inside `builtins.sort`, most pairs differ at index `0`. Compare `builtins.head a` and `builtins.head b` first before binding `length` and entering the indexed helper so tiny/early-exit comparisons stay fast.
+- **Bounded tiny recursion**: Recursing over a guaranteed 2–5 element path list has negligible cost; suppress with `# nixperf: ignore[PERF025]`.
 
-## Caveats
+## See also
 
-If early exit on index 0 is the hot path (as in list comparison during sorting), compare `head a` and `head b` before allocating `length` / indexed loop bindings to avoid small-`n` overhead.
-
-## Related
-
-[PERF001](#perf001), [PERF012](#perf012), [RT002](#rt002)
+[RT002](#rt002), [RT019](#rt019), [RT027](#rt027), [RT031](#rt031), [PERF001](#perf001), [PERF012](#perf012), [PERF041](#perf041)

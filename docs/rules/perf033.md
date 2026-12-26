@@ -6,41 +6,42 @@
 | **Slug** | `attr-values-or-names-of-filter-attrs` |
 | **Severity** | `warning` |
 | **Category** | `memory` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `iets-amplified` |
 | **Suppress** | `# nixperf: ignore[PERF033]` |
 
-## Overview
+## Why it hurts
 
-`attrValues (filterAttrs (_: v: pred) s)` and `attrNames (filterAttrs (k: _: pred) s)` build a brand-new attrset in pure Nix and immediately discard it.
+Calling `builtins.attrValues (lib.filterAttrs (_: v: pred v) s)` or `builtins.attrNames (lib.filterAttrs (k: _: pred k) s)` runs `lib.filterAttrs`'s full pure-Nix `listToAttrs (concatMap ... (attrNames s))` pipeline to construct and sort a brand-new attrset, only to extract its values or keys into a list and immediately discard the attrset:
 
-## Why this is slow
+- **C++ Nix**: Measured across `n = 5..500`, replacing with native `builtins.filter` over `builtins.attrValues s` / `builtins.attrNames s` eliminates **46%–59% GC allocations** and **50%–96% thunks** ([RT009](#rt009)).
+- **`iets`**: Avoids permanently pinning the throwaway `filterAttrs` attrset, its `{ name; value; }` pairs, and its intermediate lists inside non-GC'd worker bump arenas ([RT031](#rt031)).
 
-`lib.filterAttrs` builds an entire intermediate attrset via `listToAttrs (concatMap ... (attrNames s))`. Calling `attrValues` or `attrNames` on the result immediately discards that attrset, whereas `builtins.filter` over `builtins.attrValues s` or `builtins.attrNames s` runs in native C++ with zero intermediate attrsets.
+Observed across 39 sites in `nixpkgs` (100% sampled precision; all 39 auto-fixes parse cleanly).
 
-**Evaluation impact:** Measured across n=5..500: **46%–59% less GC allocation** and **50%–96% fewer thunks**.
-
-## Bad
+## Before (slow)
 
 ```nix
+# Constructs and sorts an entire throwaway attrset in pure Nix
 builtins.attrValues (lib.filterAttrs (_: v: lib.isDerivation v) pkgs)
+
 builtins.attrNames (lib.filterAttrs (k: _: k != "default") sets)
 ```
 
-## Good
+## After (fast)
 
 ```nix
+# Filters the extracted list directly in a single native C++ / iets pass
 builtins.filter (v: lib.isDerivation v) (builtins.attrValues pkgs)
+
 builtins.filter (k: k != "default") (builtins.attrNames sets)
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Replace with `builtins.filter (v: pred) (builtins.attrValues s)` or `builtins.filter (k: pred) (builtins.attrNames s)`. Safe deterministic rewrite via `nixperf lint -fix`.
+- **Exact order and laziness**: Both `builtins.attrValues` and `builtins.attrNames` yield elements in the exact same lexicographical key order as `filterAttrs`, and `builtins.filter` preserves identical per-element evaluation semantics.
+- **Predicates using both `k` and `v`**: Only flagged when the predicate ignores the unused parameter (`_` or unreferenced). If the predicate needs *both* key and value, `filterAttrs` (or `lib.concatLists (lib.mapAttrsToList ...)`) is still needed; suppress unusual cases with `# nixperf: ignore[PERF033]`.
 
-## Caveats
+## See also
 
-Exact same element order (lexicographical key order) and value laziness.
-
-## Related
-
-[PERF030](#perf030), [PERF031](#perf031)
+[RT009](#rt009), [RT031](#rt031), [PERF030](#perf030), [PERF031](#perf031), [PERF234](#perf234)

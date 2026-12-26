@@ -1,28 +1,43 @@
-# PERF217: `static-has-attr-literal-set` {#perf217}
+# PERF217 — `?` or `builtins.hasAttr` on a plain static attrset literal allocates a throwaway attrset {#perf217}
 
-- **Severity**: `info`
-- **Category**: `memory`
-- **Auto-fix**: Yes (`nixperf lint -fix`)
+| Field | Value |
+| --- | --- |
+| **Rule ID** | `PERF217` (`static-has-attr-literal-set`) |
+| **Severity** | `info` |
+| **Category** | `memory` |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
 
-## Problem
+## Why it hurts
 
-Testing `{ a = 1; b = x; } ? a` or `builtins.hasAttr "a" { a = 1; b = x; }` on a plain non-recursive attrset literal with static keys allocates the attrset just to evaluate to a compile-time constant boolean.
+Evaluating `{ a = 1; b = x; } ? a` or `builtins.hasAttr "a" { a = 1; b = x; }` allocates a complete `Bindings` attrset, sorts its keys, and runs a binary search—all to return a boolean that is statically known from the literal keys. In C++ Nix, this allocates a short-lived `Bindings` object and attribute thunks on the Boehm GC heap; in `iets`, the throwaway attrset remains in the bump-allocated arena until exit.
+
+Measured with `NIX_SHOW_STATS=1 NIX_COUNT_CALLS=1` across `n ∈ {50, 500, 2000}`: **-73.4% to -90.4% GC allocations**.
+
+## Before (slow)
 
 ```nix
-# Unnecessary throwaway attrset allocation
-present = { a = 1; b = x; } ? a;
+{
+  hasA = { a = 1; b = x; } ? a;
+  hasC = builtins.hasAttr "c" { a = 1; b = x; };
+}
 ```
 
-## Fix
-
-Replace with `true` or `false` directly:
+## After (fast)
 
 ```nix
-present = true;
+{
+  hasA = true;
+  hasC = false;
+}
 ```
 
-## Benchmark Evidence
+## When to ignore / Edge cases
 
-Measured with `NIX_SHOW_STATS=1 NIX_COUNT_CALLS=1` subtracting pre-forced input baselines across $n \in \{50, 500, 2000\}$:
+- **Laziness preserved**: Both `?` and `builtins.hasAttr` check only attribute existence without forcing any attribute values (even `b = throw "boom"`), so folding to `true` or `false` preserves exact Nix semantics.
+- **Dynamic attribute names (`${k} = v`) or `rec` sets**: Not rewritten when key presence cannot be determined statically.
+- **Unit tests**: Suppress with `# nixperf: ignore[PERF217]` in tests exercising `?` or `builtins.hasAttr`.
 
-- **GC Allocations**: `-73.4%` to `-90.4%`
+## See also
+
+[PERF009](#perf009), [PERF209](#perf209), [PERF216](#perf216), [RT014](#rt014)

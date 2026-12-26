@@ -1,40 +1,47 @@
-# PERF080: `"${./.}/subpath"` or `"${./dir}/file"` copies the entire parent directory into `/nix/store` {#perf080}
+# PERF080 — `"${./.}/subpath"` or `"${./dir}/file"` copies the entire parent directory into `/nix/store` {#perf080}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF080` |
-| **Slug** | `parent-dir-path-interpolation` |
+| **Rule ID** | `PERF080` (`parent-dir-path-interpolation`) |
 | **Severity** | `warning` |
 | **Category** | `io` |
-| **Auto-Fixable** | Yes (Safe inside `readFile`/`readDir`/`pathExists`/`import`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix` safely rewrites inside `readFile`/`readDir`/`pathExists`/`import`) |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF080]` |
 
-## Overview
+## Why it hurts
 
-Interpolating a parent directory path before a static subpath (`"${./.}/config.toml"` or `"${./subdir}/file"`) forces Nix to copy and hash the **entire parent directory** into `/nix/store` just to reference a single file.
+Interpolating a Nix path inside a string (`"${./.}"` or `"${./dir}"`) triggers `coerceToString` with `copyToStore = true`: Nix recursively NAR-hashes and copies the **entire interpolated directory tree** into `/nix/store` before appending `"/subpath"`.
 
-## Why this is slow
+- **C++ Nix:**
+  - Inside `builtins.readFile "${./.}/config.toml"`, Nix hashes and copies the whole repository into `/nix/store` on every unrelated file edit, instead of reading `./config.toml` directly from disk with zero store I/O ([RT024](#rt024)).
+  - In a derivation attribute (`configFile = "${./.}/config.toml";`), the resulting string carries a string context pointing to the *entire* parent directory store path, invalidating the derivation's build cache whenever any unrelated sibling file changes.
+- **`iets`:** Triggers expensive `store-add` NAR ingestion (`RT029`) of the entire parent tree during evaluation, stalling worker threads on disk hashing and store writes.
 
-- When passed to `builtins.readFile "${./.}/config.toml"`, Nix hashes and copies the whole repository tree into `/nix/store` on every unrelated change instead of reading `./config.toml` directly from disk.
-- As a standalone string, `"${./.}/config.toml"` creates a store path covering the entire repo, invalidating downstream build caches whenever any sibling file changes.
-
-## Bad
-
-```nix
-builtins.readFile "${./.}/config.toml"
-```
-
-## Good
+## Before (slow)
 
 ```nix
-builtins.readFile ./config.toml
+{
+  cfgText = builtins.readFile "${./.}/config.toml";
+  cfgPath = "${./configs}/app.conf";
+}
 ```
 
-## How to fix
+## After (fast)
 
-- Inside `builtins.readFile`, `builtins.readDir`, `builtins.pathExists`, or `import`: `nixperf lint -fix` safely rewrites `"${./.}/config.toml"` to `./config.toml` (100% semantically identical and avoids store copying completely).
-- For standalone strings: narrow to `"${./config.toml}"` or `lib.fileset.toSource` (marked non-safe because `"${./config.toml}"` produces `/nix/store/<hash>-config.toml`, which changes `basename` if a consumer inspects the filename).
+```nix
+{
+  cfgText = builtins.readFile ./config.toml;
+  cfgPath = "${./configs/app.conf}";
+}
+```
 
-## Related
+## When to ignore / Edge cases
 
-[PERF016](#perf016), [PERF020](#perf020), [PERF044](#perf044)
+- **Auto-fix safety boundary:** Inside `builtins.readFile`, `builtins.readDir`, `builtins.pathExists`, and `import`, rewriting `"${./.}/config.toml"` → `./config.toml` is 100% semantically identical and applied safely by `nixperf lint -fix`.
+- **Standalone string `basename` caveat:** For standalone strings, narrowing `"${./configs}/app.conf"` to `"${./configs/app.conf}"` changes the store path from `/nix/store/<dir-hash>-configs/app.conf` to `/nix/store/<file-hash>-app.conf` — which changes `basename` (prefixing the hash) if a downstream tool parses the filename literally. Use `lib.fileset.toSource` or `builtins.path` if you must preserve the exact filename without copying sibling files.
+- **Intentional sibling access:** If the program consuming the path resolves relative sibling files from `dirname(cfgPath)`, the parent directory truly must be in the store; filter it with `lib.fileset.toSource` and suppress with `# nixperf: ignore[PERF080]`.
+
+## See also
+
+[PERF016](#perf016), [PERF020](#perf020), [PERF044](#perf044), [PERF110](#perf110), [RT024](#rt024), [RT029](#rt029)

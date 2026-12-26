@@ -6,41 +6,38 @@
 | **Slug** | `chained-replace-strings` |
 | **Severity** | `info` |
 | **Category** | `evaluation` |
-| **Auto-Fixable** | No (manual refactor) |
+| **Auto-fixable** | No (manual refactor) |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF024]` |
 
-## Overview
+## Why it hurts
 
-Nesting multiple `builtins.replaceStrings` calls allocates and scans a fresh string at every layer.
+Each `builtins.replaceStrings from to s` call scans the entire input string `s`, checks every pattern in `from` at each byte offset, and allocates a brand-new output string (plus merged string context). Nesting `k` calls allocates `k - 1` throwaway intermediate copies of the full text:
 
-## Why this is slow
+- **C++ Nix**: Performs `k` full linear scans over `s` and allocates `k` full-sized string buffers on the Boehm GC heap ([RT011](#rt011)).
+- **`iets`**: Every intermediate replaced string stays permanently in the bump-allocated worker arena, multiplying string RSS by `k` on large generated configs or scripts.
 
-Each `builtins.replaceStrings` scans the entire input string and allocates a new output string. Combining independent replacements into one call performs a single pass.
-
-**Evaluation impact:** Extra string allocations and repeated linear scans over large texts.
-
-## Bad
+## Before (slow)
 
 ```nix
-builtins.replaceStrings [ "a" ] [ "x" ] (
-  builtins.replaceStrings [ "b" ] [ "y" ] s
+# Scans and allocates the full string twice
+builtins.replaceStrings [ "\n" ] [ " " ] (
+  builtins.replaceStrings [ "\t" ] [ " " ] text
 )
 ```
 
-## Good
+## After (fast)
 
 ```nix
-builtins.replaceStrings [ "a" "b" ] [ "x" "y" ] s
+# Single-pass scan and single output string allocation
+builtins.replaceStrings [ "\n" "\t" ] [ " " " " ] text
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Merge independent nested `replaceStrings` calls into a single `builtins.replaceStrings fromList toList s`.
+- **Dependent / sequential replacements (CRITICAL)**: `builtins.replaceStrings` performs *simultaneous* left-to-right replacement without re-scanning already-emitted output. Do **not** merge nested calls when the outer replacement intentionally matches text produced by the inner replacement (e.g., collapsing `"--"` after replacing `" "` with `"-"`), or when one `from` pattern is a prefix of another and order matters.
+- **Small strings**: On tiny strings (e.g., short version tags), the allocation difference is negligible; suppress intentional multi-stage normalization pipelines with `# nixperf: ignore[PERF024]`.
 
-## Caveats
+## See also
 
-Do not merge if the outer replacement intentionally matches characters produced by the inner replacement (sequential chaining).
-
-## Related
-
-[PERF003](#perf003)
+[RT011](#rt011), [PERF003](#perf003)

@@ -3,6 +3,7 @@ package compare
 import (
 	"fmt"
 	"math"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -10,6 +11,105 @@ import (
 	"github.com/ryantm/nixperf/internal/report"
 	"github.com/ryantm/nixperf/internal/stats"
 )
+
+var (
+	reVirtualFlakePrefix       = regexp.MustCompile(`^«(?:github|gitlab|git\+[^»]*|path|flake|tarball|mercurial|sourcehut):[^»]+»/`)
+	reNixStorePrefix           = regexp.MustCompile(`^/nix/store/[0-9a-z]{32}-[^/]+/`)
+	reSourceTagPrefix          = regexp.MustCompile(`^<source>/`)
+	reAnyStoreTagPrefix        = regexp.MustCompile(`^<([^>/]+)>/`)
+	reDerivationInternalStrict = regexp.MustCompile(`^«derivation-internal»(?::\d+:\d+)?:(?:primop derivationStrict(?::.*)?|«derivationStrict»)$`)
+	reFrameLocWithName         = regexp.MustCompile(`^(.+:\d+:\d+):(.+)$`)
+)
+
+// CanonicalizeFrame strips evaluator-specific flake/store path prefixes and normalizes
+// internal derivation frames so cross-evaluator diffs match identical source locations.
+func CanonicalizeFrame(display string, stripStoreTag bool) string {
+	s := strings.TrimSpace(display)
+	if s == "" {
+		return s
+	}
+	s = reVirtualFlakePrefix.ReplaceAllString(s, "")
+	s = reNixStorePrefix.ReplaceAllString(s, "")
+	s = reSourceTagPrefix.ReplaceAllString(s, "")
+	if stripStoreTag {
+		if m := reAnyStoreTagPrefix.FindStringSubmatch(s); m != nil && m[1] != "expr" && m[1] != "root" {
+			s = s[len(m[0]):]
+		}
+	}
+	if strings.HasPrefix(s, "«nix-internal»/derivation-internal.nix") {
+		s = "«derivation-internal»" + strings.TrimPrefix(s, "«nix-internal»/derivation-internal.nix")
+	}
+	if strings.HasSuffix(s, ":«derivationStrict»") {
+		s = strings.TrimSuffix(s, ":«derivationStrict»") + ":primop derivationStrict"
+	}
+	if reDerivationInternalStrict.MatchString(s) {
+		return "«derivation-internal»:primop derivationStrict"
+	}
+	if s == "«none»:0" || s == "«none»:0:0" || s == "«none»" {
+		return "«none»"
+	}
+	return s
+}
+
+func isCrossEvaluator(base, cand *profile.ProfileResult) bool {
+	evalOf := func(p *profile.ProfileResult) string {
+		if p == nil {
+			return "nix"
+		}
+		if p.Evaluator == "iets" || p.IetsStats != nil {
+			return "iets"
+		}
+		if p.Evaluator != "" {
+			return p.Evaluator
+		}
+		return "nix"
+	}
+	return evalOf(base) != evalOf(cand)
+}
+
+// hasPrimopStats reports whether a profile comes from an evaluator that emits C++ Nix's
+// per-primop, lookup, attr-update copy, and SymbolTable counters.
+func hasPrimopStats(p *profile.ProfileResult) bool {
+	if p == nil {
+		return false
+	}
+	if p.Evaluator == "iets" || p.IetsStats != nil {
+		return p.NixStats != nil && len(p.NixStats.PrimOps) > 0
+	}
+	return true
+}
+
+var primopCounterAnomalyCodes = map[string]bool{
+	"RT001": true, // NrOpUpdateValuesCopied
+	"RT005": true, // PrimOps["import"] / TopFunctions
+	"RT006": true, // PrimOps["readDir"/"readFile"/...]
+	"RT008": true, // NrLookups / NrExprs
+	"RT011": true, // PrimOps["match"/"split"/"replaceStrings"]
+	"RT012": true, // PrimOps["tryEval"]
+	"RT013": true, // PrimOps["deepSeq"]
+	"RT014": true, // PrimOps["elem"/"listToAttrs"/"attrNames"]
+	"RT015": true, // SymbolTable
+	"RT016": true, // fnRatio depends on NrPrimOpCalls
+	"RT018": true, // TopAttributes (nrLookups per site)
+	"RT021": true, // PrimOps["derivationStrict"]
+	"RT022": true, // PrimOps["sort"/"compareVersions"/"genericClosure"]
+	"RT023": true, // PrimOps["toJSON"/"concatStringsSep"/"toString"]
+	"RT024": true, // PrimOps["path"/"filterSource"/"hashFile"/"hashString"]
+	"RT025": true, // PrimOps["scopedImport"/"getFlake"/"exec"]
+	"RT026": true, // PrimOps["zipAttrsWith"/"addErrorContext"]
+	"RT027": true, // PrimOps["elemAt"/"head"/"tail"/"length"]
+	"RT028": true, // PrimOps["removeAttrs"/"functionArgs"/"intersectAttrs"]
+}
+
+func isPrimopCounterAnomaly(a profile.Anomaly) bool {
+	if primopCounterAnomalyCodes[a.Code] {
+		return true
+	}
+	if a.Code == "RT017" && strings.Contains(a.Evidence, "fetchPrimOps=") && !strings.Contains(a.Evidence, "fetchPrimOps=0") {
+		return true
+	}
+	return false
+}
 
 // MetricDelta captures before/after values and percentage change for one metric.
 type MetricDelta struct {
@@ -50,17 +150,18 @@ type Thresholds struct {
 
 // Result holds the complete comparison between two profiles.
 type Result struct {
-	Verdict           string         `json:"verdict"` // "IMPROVED", "REGRESSED", "NEUTRAL"
-	HasMultiRunStats  bool           `json:"has_multi_run_stats,omitempty"`
-	GateFailed        bool           `json:"gate_failed"`
-	GateFailures      []string       `json:"gate_failures,omitempty"`
-	Metrics           []MetricDelta  `json:"metrics"`
-	HotspotChanges    []HotspotDelta `json:"hotspot_changes,omitempty"`
-	DominatorChanges  []HotspotDelta `json:"dominator_changes,omitempty"`
-	FunctionDeltas    []CountDelta   `json:"function_deltas,omitempty"`
-	PrimOpDeltas      []CountDelta   `json:"primop_deltas,omitempty"`
-	ResolvedAnomalies []string       `json:"resolved_anomalies,omitempty"`
-	NewAnomalies      []string       `json:"new_anomalies,omitempty"`
+	Verdict                      string         `json:"verdict"` // "IMPROVED", "REGRESSED", "NEUTRAL"
+	HasMultiRunStats             bool           `json:"has_multi_run_stats,omitempty"`
+	GateFailed                   bool           `json:"gate_failed"`
+	GateFailures                 []string       `json:"gate_failures,omitempty"`
+	Metrics                      []MetricDelta  `json:"metrics"`
+	HotspotChanges               []HotspotDelta `json:"hotspot_changes,omitempty"`
+	DominatorChanges             []HotspotDelta `json:"dominator_changes,omitempty"`
+	FunctionDeltas               []CountDelta   `json:"function_deltas,omitempty"`
+	PrimOpDeltas                 []CountDelta   `json:"primop_deltas,omitempty"`
+	ResolvedAnomalies            []string       `json:"resolved_anomalies,omitempty"`
+	NewAnomalies                 []string       `json:"new_anomalies,omitempty"`
+	SkippedIncomparableAnomalies int            `json:"skipped_incomparable_anomalies,omitempty"`
 }
 
 // Compare diffs candidate against baseline.
@@ -229,13 +330,23 @@ func Compare(base, cand *profile.ProfileResult, th Thresholds) *Result {
 		res.Verdict = "NEUTRAL"
 	}
 
-	// Compare anomalies
+	// Compare anomalies (gate primop-counter anomalies when either evaluator lacks per-primop counters, e.g. iets).
+	crossEval := isCrossEvaluator(base, cand)
+	bothPrimopStats := hasPrimopStats(base) && hasPrimopStats(cand)
 	baseAnom := make(map[string]string)
 	for _, a := range base.Anomalies {
+		if !bothPrimopStats && isPrimopCounterAnomaly(a) {
+			res.SkippedIncomparableAnomalies++
+			continue
+		}
 		baseAnom[a.Code+": "+a.Title] = a.Evidence
 	}
 	candAnom := make(map[string]string)
 	for _, a := range cand.Anomalies {
+		if !bothPrimopStats && isPrimopCounterAnomaly(a) {
+			res.SkippedIncomparableAnomalies++
+			continue
+		}
 		candAnom[a.Code+": "+a.Title] = a.Evidence
 	}
 	for k := range baseAnom {
@@ -251,71 +362,40 @@ func Compare(base, cand *profile.ProfileResult, th Thresholds) *Result {
 	sort.Strings(res.ResolvedAnomalies)
 	sort.Strings(res.NewAnomalies)
 
-	// Compare flamegraph hotspots (inclusive %)
+	// Compare flamegraph hotspots (inclusive %) with canonicalized flake/store prefixes.
 	if base.Flamegraph != nil && cand.Flamegraph != nil {
 		bMap := make(map[string]float64)
 		cMap := make(map[string]float64)
 		for _, h := range base.Flamegraph.TopInclusive {
-			bMap[h.Display] = h.InclPct
+			k := CanonicalizeFrame(h.Display, crossEval)
+			if h.InclPct > bMap[k] {
+				bMap[k] = h.InclPct
+			}
 		}
 		for _, h := range cand.Flamegraph.TopInclusive {
-			cMap[h.Display] = h.InclPct
-		}
-		seen := make(map[string]bool)
-		var changes []HotspotDelta
-		for k, bv := range bMap {
-			seen[k] = true
-			cv := cMap[k]
-			if math.Abs(cv-bv) >= 2.0 {
-				changes = append(changes, HotspotDelta{Display: k, BeforePct: bv, AfterPct: cv, DeltaPctPts: cv - bv})
+			k := CanonicalizeFrame(h.Display, crossEval)
+			if h.InclPct > cMap[k] {
+				cMap[k] = h.InclPct
 			}
 		}
-		for k, cv := range cMap {
-			if seen[k] {
-				continue
-			}
-			if cv >= 2.0 {
-				changes = append(changes, HotspotDelta{Display: k, BeforePct: 0, AfterPct: cv, DeltaPctPts: cv})
-			}
-		}
-		sort.Slice(changes, func(i, j int) bool {
-			return math.Abs(changes[i].DeltaPctPts) > math.Abs(changes[j].DeltaPctPts)
-		})
-		if len(changes) > 10 {
-			changes = changes[:10]
-		}
-		res.HotspotChanges = changes
+		res.HotspotChanges = diffFramePctMaps(bMap, cMap, crossEval, 10)
 
 		// Compare call-graph dominator choke-points (Retained %)
 		bdMap := make(map[string]float64)
 		cdMap := make(map[string]float64)
 		for _, d := range base.Flamegraph.Dominators {
-			bdMap[d.Display] = d.RetainedPct
+			k := CanonicalizeFrame(d.Display, crossEval)
+			if d.RetainedPct > bdMap[k] {
+				bdMap[k] = d.RetainedPct
+			}
 		}
 		for _, d := range cand.Flamegraph.Dominators {
-			cdMap[d.Display] = d.RetainedPct
-		}
-		seenDom := make(map[string]bool)
-		var domChanges []HotspotDelta
-		for k, bv := range bdMap {
-			seenDom[k] = true
-			cv := cdMap[k]
-			if math.Abs(cv-bv) >= 2.0 {
-				domChanges = append(domChanges, HotspotDelta{Display: k, BeforePct: bv, AfterPct: cv, DeltaPctPts: cv - bv})
+			k := CanonicalizeFrame(d.Display, crossEval)
+			if d.RetainedPct > cdMap[k] {
+				cdMap[k] = d.RetainedPct
 			}
 		}
-		for k, cv := range cdMap {
-			if !seenDom[k] && cv >= 2.0 {
-				domChanges = append(domChanges, HotspotDelta{Display: k, BeforePct: 0, AfterPct: cv, DeltaPctPts: cv})
-			}
-		}
-		sort.Slice(domChanges, func(i, j int) bool {
-			return math.Abs(domChanges[i].DeltaPctPts) > math.Abs(domChanges[j].DeltaPctPts)
-		})
-		if len(domChanges) > 8 {
-			domChanges = domChanges[:8]
-		}
-		res.DominatorChanges = domChanges
+		res.DominatorChanges = diffFramePctMaps(bdMap, cdMap, crossEval, 8)
 	}
 
 	// Exact deterministic per-function & per-primop call-count deltas (only when both profiles report them,
@@ -338,6 +418,83 @@ func Compare(base, cand *profile.ProfileResult, th Thresholds) *Result {
 	}
 
 	return res
+}
+
+func diffFramePctMaps(bMap, cMap map[string]float64, crossEval bool, limit int) []HotspotDelta {
+	// For cross-evaluator comparisons, match a named frame (`file:line:col:name`) with an unnamed
+	// frame at the exact same location (`file:line:col`) when one evaluator omits the symbol name.
+	cMatched := make(map[string]bool)
+	seenB := make(map[string]bool)
+
+	cByLoc := make(map[string]string)
+	if crossEval {
+		for ck := range cMap {
+			if m := reFrameLocWithName.FindStringSubmatch(ck); m != nil {
+				loc := m[1]
+				if _, exists := cByLoc[loc]; !exists {
+					cByLoc[loc] = ck
+				}
+			}
+		}
+	}
+
+	var changes []HotspotDelta
+	bKeys := make([]string, 0, len(bMap))
+	for k := range bMap {
+		bKeys = append(bKeys, k)
+	}
+	sort.Strings(bKeys)
+
+	for _, bk := range bKeys {
+		bv := bMap[bk]
+		seenB[bk] = true
+		disp := bk
+		var cv float64
+		if val, ok := cMap[bk]; ok {
+			cv = val
+			cMatched[bk] = true
+		} else if crossEval {
+			if m := reFrameLocWithName.FindStringSubmatch(bk); m != nil {
+				loc := m[1]
+				if val, ok := cMap[loc]; ok && !cMatched[loc] {
+					cv = val
+					cMatched[loc] = true
+				}
+			} else if ck, ok := cByLoc[bk]; ok && !cMatched[ck] {
+				cv = cMap[ck]
+				cMatched[ck] = true
+				disp = ck
+			}
+		}
+		if math.Abs(cv-bv) >= 2.0 {
+			changes = append(changes, HotspotDelta{Display: disp, BeforePct: bv, AfterPct: cv, DeltaPctPts: cv - bv})
+		}
+	}
+	cKeys := make([]string, 0, len(cMap))
+	for k := range cMap {
+		cKeys = append(cKeys, k)
+	}
+	sort.Strings(cKeys)
+	for _, ck := range cKeys {
+		if seenB[ck] || cMatched[ck] {
+			continue
+		}
+		cv := cMap[ck]
+		if cv >= 2.0 {
+			changes = append(changes, HotspotDelta{Display: ck, BeforePct: 0, AfterPct: cv, DeltaPctPts: cv})
+		}
+	}
+	sort.Slice(changes, func(i, j int) bool {
+		di, dj := math.Abs(changes[i].DeltaPctPts), math.Abs(changes[j].DeltaPctPts)
+		if di != dj {
+			return di > dj
+		}
+		return changes[i].Display < changes[j].Display
+	})
+	if len(changes) > limit {
+		changes = changes[:limit]
+	}
+	return changes
 }
 
 func diffCounts(beforeMap, afterMap map[string]int64, topN int) []CountDelta {

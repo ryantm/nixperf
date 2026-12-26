@@ -1,42 +1,47 @@
-# PERF225: Emptiness check on `map`/`reverseList`/`sort`/`unique`/`listToAttrs`/`mapAttrs` allocates a throwaway container {#perf225}
+# PERF225 — Emptiness check on `map`/`reverseList`/`sort`/`unique`/`listToAttrs`/`mapAttrs` allocates a throwaway container {#perf225}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF225` |
-| **Slug** | `length-preserving-transform-empty-cmp` |
+| **Rule ID** | `PERF225` (`length-preserving-transform-empty-cmp`) |
 | **Severity** | `warning` |
 | **Category** | `memory` |
-| **Auto-Fixable** | Yes |
-| **Suppress** | `# nixperf: ignore[PERF225]` |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `iets-amplified` |
 
-## Overview
+## Why it hurts
 
-Testing emptiness after a length-preserving transformation (`map f xs == [ ]`, `reverseList xs == [ ]`, `sort cmp xs == [ ]`, `unique xs == [ ]`, `listToAttrs xs == { }`, `mapAttrs f s == { }`) allocates the entire transformed list or attrset only to discard it immediately.
+None of `map`, `reverseList`, `sort`, `unique`, `listToAttrs`, or `mapAttrs` can turn an empty container into a non-empty one or vice versa. Comparing their output against `[ ]` or `{ }` forces the evaluator to allocate the entire transformed list or attrset—and for `sort`/`unique`, even run `O(n log n)` or `O(n^2)` comparisons—only to check whether its size is zero and immediately throw it away.
 
-## Why this is slow
+- **C++ Nix**: Cuts **13%–96% of GC allocations** and **up to 99.7% of thunks**, turning `O(n)` / `O(n log n)` work into an `O(1)` length check.
+- **`iets` (`iets-amplified`)**: Because `iets` does not run mid-evaluation garbage collection, every discarded transformed list or attrset permanently bloats the worker bump arena and peak RSS.
 
-None of these transforms change whether the container is empty. Checking `xs == [ ]` or `s == { }` directly avoids allocating the transformed container — cutting **13%–96% of GC allocations** and **up to 99.7% of thunks**.
-
-## Bad
-
-```nix
-builtins.map (x: x + 1) items == [ ]
-lib.reverseList items != [ ]
-builtins.listToAttrs pairs == { }
-```
-
-## Good
+## Before (slow)
 
 ```nix
-items == [ ]
-items != [ ]
-pairs == [ ]
+{
+  none = builtins.map (x: x + 1) items == [ ];
+  hasSome = lib.reverseList items != [ ];
+  noPairs = builtins.listToAttrs pairs == { };
+  noAttrs = builtins.mapAttrs (_: v: v.enable) services == { };
+}
 ```
 
-## How to fix
+## After (fast)
 
-Run `nixperf lint -fix` or compare the input list/attrset directly against `[ ]` or `{ }`.
+```nix
+{
+  none = items == [ ];
+  hasSome = items != [ ];
+  noPairs = pairs == [ ];
+  noAttrs = services == { };
+}
+```
 
-## Related
+## When to ignore / Edge cases
 
-[PERF011](#perf011), [PERF027](#perf027), [PERF076](#perf076)
+- **Strictness difference on `sort` / `unique` / `listToAttrs`**: `builtins.listToAttrs pairs == { }` forces `.name` on every element of `pairs` (throwing if an element is malformed), and `sort`/`unique` force elements when `length >= 2`. Replacing with `pairs == [ ]` avoids forcing elements—almost always desirable, unless you intentionally used the transform to assert element validity.
+- **Type checks**: `map f xs == [ ]` throws if `xs` is not a list, whereas `xs == [ ]` returns `false` if `xs` is, say, `null`. Keep explicit type checks if `xs` is untyped, or suppress with `# nixperf: ignore[PERF225]`.
+
+## See also
+
+[PERF011](#perf011), [PERF027](#perf027), [PERF076](#perf076), [RT031](#rt031)

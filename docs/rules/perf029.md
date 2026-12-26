@@ -6,39 +6,38 @@
 | **Slug** | `redundant-map-attr-names-get-attr` |
 | **Severity** | `warning` |
 | **Category** | `evaluation` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `iets-amplified` |
 | **Suppress** | `# nixperf: ignore[PERF029]` |
 
-## Overview
+## Why it hurts
 
-Mapping `k: s.${k}` (or `builtins.getAttr k s`) over `builtins.attrNames s` allocates a key list and performs N binary searches instead of calling native `builtins.attrValues s`.
+Mapping `k: s.${k}` (or `k: builtins.getAttr k s`) over `builtins.attrNames s` extracts every key string into an intermediate list, allocates `n` closure thunks, and then performs `n` separate `O(log n)` binary searches back into `s` to recover the values that were already sitting next to those keys:
 
-## Why this is slow
+- **C++ Nix**: Pays `O(n log n)` lookups plus an `O(n)` key-list allocation and `n` `map` thunks, whereas `builtins.attrValues s` copies the value pointers straight out of `s`'s sorted binding array in a single `O(n)` C++ loop.
+- **`iets`**: The throwaway `attrNames` key list and `n` `getAttr` thunks permanently occupy bump-allocated worker arenas without mid-eval GC ([RT031](#rt031)).
 
-`builtins.attrValues s` copies value pointers directly from `s`'s sorted binding array in O(n) C++ without allocating a key list or performing N O(log n) attribute lookups.
-
-**Evaluation impact:** O(n log n) lookups plus key-list allocation vs single-pass O(n) C++ `builtins.attrValues`.
-
-## Bad
+## Before (slow)
 
 ```nix
+# Allocates all keys, then performs N O(log n) lookups back into `s`
 builtins.map (k: s.${k}) (builtins.attrNames s)
+
+builtins.map (k: builtins.getAttr k s) (builtins.attrNames s)
 ```
 
-## Good
+## After (fast)
 
 ```nix
+# Single-pass O(n) native extraction in exact lexicographical key order
 builtins.attrValues s
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Replace with `builtins.attrValues s` (which returns values in the exact same lexicographical key order as `attrNames`). Safe deterministic rewrite via `nixperf lint -fix`.
+- **Semantic equivalence**: Both `builtins.attrNames` and `builtins.attrValues` iterate bindings in the exact same lexicographical key order, and `builtins.attrValues` preserves exact value laziness (none of the attribute values are forced until read from the returned list).
+- **Transformed values**: If the lambda also uses `k` directly (e.g., `k: "${k}=${s.${k}}"`), this rule does not fire — use `lib.mapAttrsToList` instead. Suppress unusual cases with `# nixperf: ignore[PERF029]`.
 
-## Caveats
+## See also
 
-None — `builtins.attrValues` preserves exact key order and value laziness.
-
-## Related
-
-[PERF010](#perf010), [PERF030](#perf030)
+[RT031](#rt031), [PERF010](#perf010), [PERF030](#perf030), [PERF035](#perf035)

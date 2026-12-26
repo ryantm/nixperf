@@ -6,39 +6,38 @@
 | **Slug** | `gen-attrs-of-attr-names` |
 | **Severity** | `warning` |
 | **Category** | `evaluation` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `iets-amplified` |
 | **Suppress** | `# nixperf: ignore[PERF035]` |
 
-## Overview
+## Why it hurts
 
-`lib.genAttrs (builtins.attrNames s) (k: ...)` allocates a key list, N `{ name; value; }` records, repeated `s.${k}` lookups, and re-sorts bindings via `listToAttrs`.
+`lib.genAttrs names f` builds a list of `{ name = n; value = f n; }` attrsets and calls `builtins.listToAttrs` to sort and deduplicate them in `O(n log n)`. When `names` comes directly from `builtins.attrNames s`, the keys are already unique and sorted inside `s`:
 
-## Why this is slow
+- **C++ Nix**: Allocates an `attrNames` key list, a `map` list, `n` `{ name; value; }` attrsets, performs `n` `O(log n)` lookups (`s.${k}`), and re-sorts bindings in `listToAttrs`. Measured across `n = 5..500`, `builtins.mapAttrs` cuts **51%–58% GC allocations**, **79%–96% thunks**, and up to **18% CPU**.
+- **`iets`**: Avoids permanently retaining the throwaway `attrNames` list, `map` list, and `n` `{ name; value; }` records inside non-GC'd worker bump arenas ([RT031](#rt031)).
 
-`lib.genAttrs names f` builds `{ name; value; }` pairs for each name and calls `listToAttrs` to sort them. When `names` comes from `builtins.attrNames s`, the keys are already sorted in `s` and `builtins.mapAttrs` maps directly over `s` in O(n) C++.
+Observed across 3 sites in `nixpkgs` (100% sampled precision; all 3 auto-fixes parse cleanly).
 
-**Evaluation impact:** Measured across n=5..500: **51%–58% less GC allocation**, **79%–96% fewer thunks**, and up to **18% less CPU**.
-
-## Bad
+## Before (slow)
 
 ```nix
+# Extracts keys, allocates N name/value records, looks up cmds.${k}, and re-sorts
 lib.genAttrs (builtins.attrNames cmds) (k: mkWrapper k cmds.${k})
 ```
 
-## Good
+## After (fast)
 
 ```nix
+# Single-pass O(n) native primop receiving both key and value directly
 builtins.mapAttrs (k: v: mkWrapper k v) cmds
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Replace with `builtins.mapAttrs (k: v: ...) s` (substituting `s.${k}` with `v`). Safe deterministic rewrite via `nixperf lint -fix`.
+- **Semantic equivalence**: `builtins.mapAttrs` produces the exact same keys, sorted order, and lazy attribute thunks as `lib.genAttrs (builtins.attrNames s)`.
+- **Derived key lists**: Only applies when `genAttrs` consumes `builtins.attrNames s` directly; if the key list is filtered, concatenated, or transformed first, `lib.genAttrs` (or `builtins.listToAttrs`) is still needed. Suppress exceptional cases with `# nixperf: ignore[PERF035]`.
 
-## Caveats
+## See also
 
-Exact same keys and laziness as `genAttrs (attrNames s)`.
-
-## Related
-
-[PERF010](#perf010), [PERF029](#perf029), [PERF034](#perf034)
+[RT031](#rt031), [PERF010](#perf010), [PERF029](#perf029), [PERF034](#perf034)

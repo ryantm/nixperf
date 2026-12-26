@@ -1,31 +1,39 @@
-# PERF203: `generators-to-json-wrapper` {#perf203}
+# PERF203 — `lib.generators.toJSON { } x` wraps `builtins.toJSON` in pure Nix {#perf203}
 
-- **Severity**: `info`
-- **Category**: `evaluation`
-- **Auto-fix**: Yes (`nixperf lint -fix`)
+| Field | Value |
+| --- | --- |
+| **Rule ID** | `PERF203` |
+| **Slug** | `generators-to-json-wrapper` |
+| **Severity** | `info` |
+| **Category** | `evaluation` |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
+| **Suppress** | `# nixperf: ignore[PERF203]` |
 
-## Problem
+## Why it hurts
 
-`lib.generators.toJSON { } x` invokes a curried pure-Nix wrapper (`_: builtins.toJSON`) that discards the `{ }` argument and delegates directly to C++ `builtins.toJSON x`.
+In Nixpkgs, `lib.generators.toJSON` is defined as `_: builtins.toJSON` — a curried pure-Nix wrapper whose configuration attrset parameter is completely ignored. Calling `lib.generators.toJSON { } x` performs two attribute lookups (`lib.generators` and `.toJSON`), allocates an empty `{ }` attrset, dispatches a pure-Nix closure, and allocates an `Env` frame just to invoke native C++ `builtins.toJSON x`.
+
+- **C++ Nix**: Calling `builtins.toJSON x` directly eliminates the wrapper lookup, `{ }` allocation, and closure dispatch, cutting **48%–88% of GC allocations**, **99.9%–100% of thunks**, **50%–57% of `Env` frames and Nix calls**, and **75% of lookups** around the call site (found at 14 sites in Nixpkgs).
+- **`iets`**: Avoids allocating throwaway `{ }` attrsets and curried wrapper thunks in worker bump arenas.
+
+## Before (slow)
 
 ```nix
-# Unnecessary pure-Nix wrapper + attrset lookup
-text = lib.generators.toJSON { } settings;
+configText = lib.generators.toJSON { } settings;
 ```
 
-## Fix
-
-Call `builtins.toJSON` directly:
+## After (fast)
 
 ```nix
-text = builtins.toJSON settings;
+configText = builtins.toJSON settings;
 ```
 
-## Benchmark Evidence
+## When to ignore / Edge cases
 
-Measured with `NIX_SHOW_STATS=1 NIX_COUNT_CALLS=1` subtracting pre-forced input baselines across $n \in \{50, 500, 2000\}$:
+- **Polymorphic generator dispatch**: When passing a generator function as a first-class callback (e.g., `format = lib.generators.toJSON; ... format cfg data` to match the uniform `(attrs -> value -> string)` signature of `lib.generators.toYAML` / `toINI`), `PERF203` does **not** flag it — only direct 2-argument applications `lib.generators.toJSON { } x` are matched.
+- **Cold one-shot config files**: For a single top-level NixOS config file, the absolute time saved is tiny, though `builtins.toJSON` is also shorter and more idiomatic. Suppress with `# nixperf: ignore[PERF203]`.
 
-- **GC Allocations**: `-47.5%` to `-87.8%`
-- **Thunks**: `-99.9%` to `-100.0%`
-- **Envs / Function Calls**: `-50.1%` to `-57.3%`
-- **Lookups**: `-74.8%` to `-75.0%`
+## See also
+
+[PERF076](#perf076), [PERF196](#perf196), [RT016](#rt016), [RT023](#rt023)

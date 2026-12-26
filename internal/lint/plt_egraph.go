@@ -32,6 +32,7 @@ func (a *analyzer) checkEGraphMultiStepFusion() {
 		MaxIterations: 10,
 		MaxNodes:      1200,
 	}
+	candOpts := egraph.DefaultLintCandidateOptions()
 
 	var walk func(e nixparse.Expr, shadowed map[string]bool)
 	walk = func(e nixparse.Expr, shadowed map[string]bool) {
@@ -41,24 +42,28 @@ func (a *analyzer) checkEGraphMultiStepFusion() {
 		e = nixparse.UnwrapParen(e)
 		sp := e.GetSpan()
 
-		if isEGraphLintTrigger(e) && !covered[[2]int{sp.Start, sp.End}] {
+		if egraph.IsOptimizeCandidate(e, candOpts) && !covered[[2]int{sp.Start, sp.End}] {
 			res, err := egraph.OptimizeNixExpr(e, a.file.Src, shadowed, cfg, 1)
-			if err == nil && res.Improved && (res.OriginalCost-res.BestCost) >= 120.0 && isHighValueEGraphRewrite(res) {
+			if err == nil && egraph.MeetsCostDrop(res, candOpts) && isHighValueEGraphRewrite(res) {
 				ruleNames := make([]string, len(res.Stats.RulesFired))
 				for i, r := range res.Stats.RulesFired {
 					ruleNames[i] = r.Rule
 				}
 				repl := res.Optimized
+				var fix *Fix
+				if !spanHasNixComment(a.file, sp) {
+					fix = &Fix{
+						Title: "Apply E-Graph multi-step algebraic optimization",
+						Safe:  true,
+						Edits: []TextEdit{{Start: sp.Start, End: sp.End, Replacement: repl}},
+					}
+				}
 				// Wrap if outer parent requires atomic expression (handled conservatively by checking parse context).
 				a.emit("PERF239", sp,
 					fmt.Sprintf("E-Graph equality saturation discovered a multi-step algebraic optimization (cost %.0f -> %.0f via `%s`).",
 						res.OriginalCost, res.BestCost, strings.Join(ruleNames, " -> ")),
 					fmt.Sprintf("Replace with `%s`.", repl),
-					&Fix{
-						Title: "Apply E-Graph multi-step algebraic optimization",
-						Safe:  true,
-						Edits: []TextEdit{{Start: sp.Start, End: sp.End, Replacement: repl}},
-					})
+					fix)
 				covered[[2]int{sp.Start, sp.End}] = true
 				return
 			}
@@ -66,7 +71,7 @@ func (a *analyzer) checkEGraphMultiStepFusion() {
 
 		switch n := e.(type) {
 		case *nixparse.LambdaExpr:
-			next := cloneShadowMap(shadowed)
+			next := cloneSet(shadowed)
 			if n.Param != "" {
 				next[n.Param] = true
 			}
@@ -80,7 +85,7 @@ func (a *analyzer) checkEGraphMultiStepFusion() {
 			}
 			walk(n.Body, next)
 		case *nixparse.LetExpr:
-			next := cloneShadowMap(shadowed)
+			next := cloneSet(shadowed)
 			for _, b := range n.Bindings {
 				switch nb := b.(type) {
 				case *nixparse.AttrBinding:
@@ -109,7 +114,7 @@ func (a *analyzer) checkEGraphMultiStepFusion() {
 		case *nixparse.AttrSetExpr:
 			next := shadowed
 			if n.Rec {
-				next = cloneShadowMap(shadowed)
+				next = cloneSet(shadowed)
 				for _, b := range n.Bindings {
 					if ab, ok := b.(*nixparse.AttrBinding); ok && len(ab.Path) == 1 && !ab.Path[0].IsDynamic {
 						next[ab.Path[0].Static] = true
@@ -149,7 +154,12 @@ func (a *analyzer) checkEGraphMultiStepFusion() {
 			}
 		case *nixparse.WithExpr:
 			walk(n.Namespace, shadowed)
-			walk(n.Body, shadowed)
+			next := shadowed
+			if as, ok := nixparse.UnwrapParen(n.Namespace).(*nixparse.AttrSetExpr); ok {
+				next = cloneSet(shadowed)
+				addBindingNames(as.Bindings, next)
+			}
+			walk(n.Body, next)
 		case *nixparse.AssertExpr:
 			walk(n.Cond, shadowed)
 			walk(n.Body, shadowed)
@@ -157,89 +167,6 @@ func (a *analyzer) checkEGraphMultiStepFusion() {
 	}
 
 	walk(a.file.Root, map[string]bool{})
-}
-
-// isEGraphLintTrigger is an ultra-fast AST pre-filter that triggers PERF239 ONLY on
-// genuine multi-step / E-Graph-exclusive shapes so scanning 45,995 nixpkgs files stays ~1s.
-func isEGraphLintTrigger(e nixparse.Expr) bool {
-	switch n := e.(type) {
-	case *nixparse.AppExpr:
-		fn, args := nixparse.FlattenApp(n)
-		path, ok := nixparse.StaticCallPath(fn)
-		if !ok {
-			return false
-		}
-		sh := shortFnName(path)
-		switch sh {
-		case "pipe":
-			return len(args) == 2
-		case "map":
-			if len(args) == 2 {
-				// `map (x: x.k) (filter ...)` or `map (x: ...) (map (y: ...) xs)`
-				if innerFn, innerArgs := flattenStaticApp(args[1]); innerFn == "filter" && len(innerArgs) == 2 {
-					return isSimpleLam(args[0]) && isSimpleLam(innerArgs[0])
-				}
-				if innerFn, innerArgs := flattenStaticApp(args[1]); innerFn == "map" && len(innerArgs) == 2 {
-					return isSimpleLam(args[0]) && isSimpleLam(innerArgs[0])
-				}
-			}
-		case "concatMap":
-			if len(args) == 2 && isSimpleLam(args[0]) {
-				// `concatMap (x: lib.optional (x ? k) x.k) xs` or `concatMap (x: if x ? k then [ x.k ] else []) xs`
-				lam := nixparse.UnwrapParen(args[0]).(*nixparse.LambdaExpr)
-				body := nixparse.UnwrapParen(lam.Body)
-				if _, isIf := body.(*nixparse.IfExpr); isIf {
-					return true
-				}
-				if ifn, iargs := flattenStaticApp(body); ifn == "optional" && len(iargs) == 2 {
-					return true
-				}
-			}
-		case "mapAttrs":
-			if len(args) == 2 {
-				if innerFn, innerArgs := flattenStaticApp(args[1]); innerFn == "mapAttrs" && len(innerArgs) == 2 {
-					return isSimpleLam(args[0]) && isSimpleLam(innerArgs[0])
-				}
-			}
-		case "attrNames":
-			if len(args) == 1 {
-				if innerFn, innerArgs := flattenStaticApp(args[0]); innerFn == "mapAttrs" && len(innerArgs) == 2 {
-					return true
-				}
-			}
-		case "hasAttr":
-			if len(args) == 2 {
-				if innerFn, innerArgs := flattenStaticApp(args[1]); innerFn == "mapAttrs" && len(innerArgs) == 2 {
-					return true
-				}
-			}
-		case "elem", "any", "all":
-			// Only trigger on 2+ nested transforms (e.g. `elem x (unique (reverseList (filter ...)))`)
-			if len(args) == 2 {
-				if innerFn, innerArgs := flattenStaticApp(args[1]); isCollectionTransform(innerFn) && len(innerArgs) >= 1 {
-					lastArg := innerArgs[len(innerArgs)-1]
-					if inner2, _ := flattenStaticApp(lastArg); isCollectionTransform(inner2) {
-						return true
-					}
-				}
-			}
-		}
-	case *nixparse.BinaryExpr:
-		if n.Op == nixparse.TokEq || n.Op == nixparse.TokNeq || n.Op == nixparse.TokGt || n.Op == nixparse.TokGeq {
-			// `length (filter p (reverseList/map ...)) > 0` or `lib.pipe ... > 0`
-			if fn, args := flattenStaticApp(n.Left); fn == "pipe" && len(args) == 2 {
-				return true
-			}
-			if fn, args := flattenStaticApp(n.Left); fn == "length" && len(args) == 1 {
-				if f2, a2 := flattenStaticApp(args[0]); f2 == "filter" && len(a2) == 2 {
-					if f3, _ := flattenStaticApp(a2[1]); isCollectionTransform(f3) {
-						return true
-					}
-				}
-			}
-		}
-	}
-	return false
 }
 
 func isHighValueEGraphRewrite(res *egraph.OptimizeResult) bool {
@@ -282,27 +209,6 @@ func flattenStaticApp(e nixparse.Expr) (string, []nixparse.Expr) {
 		return "", nil
 	}
 	return shortFnName(p), args
-}
-
-func isSimpleLam(e nixparse.Expr) bool {
-	lam, ok := nixparse.UnwrapParen(e).(*nixparse.LambdaExpr)
-	return ok && !lam.HasFormals && lam.Param != ""
-}
-
-func isCollectionTransform(name string) bool {
-	switch name {
-	case "map", "filter", "reverseList", "unique", "sort", "concatLists", "concatMap", "mapAttrs":
-		return true
-	}
-	return false
-}
-
-func cloneShadowMap(m map[string]bool) map[string]bool {
-	out := make(map[string]bool, len(m)+2)
-	for k, v := range m {
-		out[k] = v
-	}
-	return out
 }
 
 // PERF242: NixOS Module Lazy-Spine / Eager Top-Level I/O Leak.

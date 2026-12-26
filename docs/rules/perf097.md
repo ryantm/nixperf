@@ -1,44 +1,39 @@
-# PERF097: `mapAttrsToList`/`foldlAttrs`/`concatMapAttrsStringSep` ignores the attribute value instead of iterating `builtins.attrNames` {#perf097}
+# PERF097 — `mapAttrsToList`/`foldlAttrs`/`concatMapAttrsStringSep` ignores the attribute value instead of iterating `builtins.attrNames` {#perf097}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF097` |
-| **Slug** | `unused-value-attrset-traversal` |
+| **Rule ID** | `PERF097` (`unused-value-attrset-traversal`) |
 | **Severity** | `warning` |
 | **Category** | `memory` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF097]` |
 
-## Overview
+## Why it hurts
 
-Just as `PERF030`/`PERF046`/`PERF047` optimize unused-key attrset traversals with `builtins.attrValues`, calling `lib.mapAttrsToList (k: _: ...) s`, `builtins.concatLists (lib.mapAttrsToList (k: _: ...) s)`, `lib.foldlAttrs (acc: k: _: ...) init s`, or `lib.concatMapAttrsStringSep sep (k: _: ...) s` when the **value** is unused builds a throwaway intermediate attrset or performs $N$ wasted `s.${k}` lookups instead of iterating `builtins.attrNames s` directly.
+`lib.mapAttrsToList` is defined as `f: attrs: attrValues (mapAttrs f attrs)`—it allocates a brand-new intermediate attribute set of size N only to extract its values and throw the attrset away. Likewise, `lib.concatMapAttrsStringSep` allocates a throwaway attrset via `mapAttrs`, and `lib.foldlAttrs` iterates `attrNames attrs` in pure Nix while performing an O(log N) `attrs.${name}` lookup and passing an unused value argument on every iteration.
 
-## Why this is slow
+When the callback ignores the value parameter (`k: _: ...`), operating directly on `builtins.attrNames attrs` via `builtins.map`, `builtins.concatMap`, `builtins.foldl'`, or `builtins.concatStringsSep` skips the intermediate attrset and redundant lookups completely—cutting GC allocations by 9%–100%, thunks by 28%–99.9%, and closure `Env` frames by 33%–50% in C++ Nix, while avoiding permanent throwaway attrset allocations in `iets`.
 
-Benchmarked across `n = 5..2000`:
-- `mapAttrsToList (k: _: body) s` → `builtins.map (k: body) (builtins.attrNames s)`: **-8.6% to -99.9% GC Alloc, -28.3% to -99.8% Thunks, -33.5% to -94.4% Envs**.
-- `foldlAttrs (acc: k: _: body) init s` → `builtins.foldl' (acc: k: body) init (builtins.attrNames s)`: **-24.0% to -100% GC Alloc, -64.8% to -99.9% Thunks, -50.2% Envs**.
-- `concatMapAttrsStringSep sep (k: _: body) s` → `builtins.concatStringsSep sep (builtins.map (k: body) (builtins.attrNames s))`: **-9.2% to -100% GC Alloc, -29.7% to -99.8% Thunks, -33.6% Envs**.
-- `concatLists (mapAttrsToList (k: _: body) s)` → `builtins.concatMap (k: body) (builtins.attrNames s)`: **-5.9% to -99.9% GC Alloc, -56.6% to -99.1% Thunks, -33.5% Envs**.
-
-## Bad
+## Before (slow)
 
 ```nix
-lib.mapAttrsToList (k: _: "x-${k}") attrs
-lib.foldlAttrs (acc: k: _: acc + builtins.stringLength k) 0 attrs
+lib.mapAttrsToList (name: _: "service-${name}") services
 ```
 
-## Good
+## After (fast)
 
 ```nix
-builtins.map (k: "x-${k}") (builtins.attrNames attrs)
-builtins.foldl' (acc: k: acc + builtins.stringLength k) 0 (builtins.attrNames attrs)
+builtins.map (name: "service-${name}") (builtins.attrNames services)
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Operate directly on `builtins.attrNames s`. Safe deterministic auto-fix via `nixperf lint -fix`.
+- **Laziness equivalence**: Neither `lib.mapAttrsToList (k: _: body) s` nor `builtins.map (k: body) (builtins.attrNames s)` forces the attribute values of `s`, and both iterate in identical sorted `attrNames` order.
+- **Identity case**: `lib.mapAttrsToList (k: _: k) s` collapses directly to `builtins.attrNames s` (and `concatLists (mapAttrsToList (k: _: ...) s)` fuses into `builtins.concatMap (k: ...) (builtins.attrNames s)`).
+- **Unused key instead of unused value**: See [PERF030](#perf030), [PERF046](#perf046), and [PERF047](#perf047) for the symmetric `(_: v: ...)` cases using `builtins.attrValues`.
+- Suppress with `# nixperf: ignore[PERF097]`.
 
-## Related
+## See also
 
-[PERF030](#perf030), [PERF046](#perf046), [PERF047](#perf047)
+[PERF030](#perf030), [PERF046](#perf046), [PERF047](#perf047), [RT009](#rt009), [RT016](#rt016)

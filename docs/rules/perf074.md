@@ -1,42 +1,46 @@
-# PERF074: `builtins.elem x [ a ]` or `builtins.elem x [ ]` invokes list membership primop for a 0–1 element literal {#perf074}
+# PERF074 — `builtins.elem x [ a ]` or `builtins.elem x [ ]` invokes list membership primop for a 0–1 element literal {#perf074}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF074` |
-| **Slug** | `elem-singleton-or-empty-list` |
+| **Rule ID** | `PERF074` (`elem-singleton-or-empty-list`) |
 | **Severity** | `info` |
 | **Category** | `evaluation` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF074]` |
 
-## Overview
+## Why it hurts
 
-Testing `builtins.elem x [ a ]` allocates a 1-element list and dispatches the `elem` primop where direct equality `x == a` suffices; `builtins.elem x [ ]` is always `false`.
+Testing `builtins.elem x [ a ]` allocates a 1-element list array and dispatches the `prim_elem` primop on every evaluation where native equality `x == a` compiles directly to `ExprOpEq`; similarly `builtins.elem x [ ]` allocates an empty list check to always return `false`.
 
-## Why this is slow
+- **C++ Nix:** Inside `filter`, `map`, or `any` callbacks, `[ a ]` allocates a fresh 1-element `Value*` array and thunk on every iteration, followed by a primop call into `prim_elem`. Direct `x == a` avoids list allocation and primop dispatch completely.
+- **`iets`:** Eliminates repeated 1-element list allocations and `elem` primop call frames from bump-allocated worker arenas inside hot loops.
 
-In hot `filter` or `map` callbacks, allocating a 1-element list `[ a ]` and invoking `builtins.elem` on every iteration creates extra list and thunk allocations compared to the native `==` operator.
+Measured across `n = 5..2000`: **17%–45% fewer GC allocations** and **71%–99.9% fewer thunks**. Occurs **13 times** across `nixpkgs`.
 
-**Evaluation impact:** Measured across n=5..2000: **17%–45% less GC allocation** and **71%–99.9% fewer thunks**.
-
-## Bad
-
-```nix
-builtins.elem reason [ "unsupported" ]
-builtins.elem item [ ]
-```
-
-## Good
+## Before (slow)
 
 ```nix
-reason == "unsupported"
-false
+{
+  isUnsupported = builtins.elem reason [ "unsupported" ];
+  neverMatches = builtins.elem item [ ];
+}
 ```
 
-## How to fix
+## After (fast)
 
-Replace `builtins.elem x [ a ]` with `x == a` and `builtins.elem x [ ]` with `false`. Safe deterministic rewrite via `nixperf lint -fix`.
+```nix
+{
+  isUnsupported = reason == "unsupported";
+  neverMatches = false;
+}
+```
 
-## Related
+## When to ignore / Edge cases
 
-[PERF005](#perf005), [PERF036](#perf036)
+- **Strictness of `x` on empty list:** `builtins.elem x [ ]` does not force `x` (returning `false` immediately), and `false` also does not force `x` — 100% semantically identical. Likewise `builtins.elem x [ a ]` and `x == a` perform the exact same Nix structural equality comparison (`eqValues`).
+- **Placeholder lists:** If `[ "unsupported" ]` is intentionally kept as a list because additional items are frequently added/commented out, or in unit tests for `elem` (like `lib/tests/misc.nix`), suppress with `# nixperf: ignore[PERF074]`.
+
+## See also
+
+[PERF005](#perf005), [PERF036](#perf036), [PERF086](#perf086), [RT014](#rt014)

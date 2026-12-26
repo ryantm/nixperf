@@ -1,31 +1,46 @@
-# PERF194: `static-drv-name-version-parse` {#perf194}
+# PERF194 — Static `lib.getName` or `lib.getVersion` on a constant string {#perf194}
 
-- **Severity**: `info`
-- **Category**: `memory`
-- **Auto-fix**: Yes (`nixperf lint -fix`)
+| Field | Value |
+| --- | --- |
+| **Rule ID** | `PERF194` |
+| **Slug** | `static-drv-name-version-parse` |
+| **Severity** | `info` |
+| **Category** | `memory` |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
+| **Suppress** | `# nixperf: ignore[PERF194]` |
 
-## Problem
+## Why it hurts
 
-Calling `lib.getName` or `lib.getVersion` on a constant string literal invokes pure-Nix wrapper functions and `builtins.parseDrvName` at evaluation time to extract a constant substring.
+`lib.getName` and `lib.getVersion` are pure-Nix wrappers that test `builtins.isString`, call `builtins.parseDrvName` (which allocates a `{ name; version; }` attrset and two newly split strings), and select `.name` or `.version`. When applied to a constant string literal like `"foo-1.2.3"`, the evaluator allocates the temporary attrset and runs `parseDrvName` on every evaluation just to extract a statically known constant substring.
+
+- **C++ Nix**: Replacing the call with the constant string literal eliminates the pure-Nix wrapper, `builtins.parseDrvName` primop call, and temporary `{ name; version; }` attrset, cutting **89%–98% of GC allocations**, **99.8% of thunks**, **67%–69% of `Env` frames and Nix calls**, and **99%–100% of lookups**.
+- **`iets`**: Keeps throwaway `parseDrvName` result attrsets and wrapper thunks out of bump-allocated worker arenas.
+
+## Before (slow)
 
 ```nix
-# Unnecessary eval-time parseDrvName on constant string
-ver = lib.getVersion "foo-1.2.3";
+{
+  pname = lib.getName "foo-1.2.3";
+  ver = lib.getVersion "foo-1.2.3";
+}
 ```
 
-## Fix
-
-Replace with the constant name or version string literal directly:
+## After (fast)
 
 ```nix
-ver = "1.2.3";
+{
+  pname = "foo";
+  ver = "1.2.3";
+}
 ```
 
-## Benchmark Evidence
+## When to ignore / Edge cases
 
-Measured with `NIX_SHOW_STATS=1 NIX_COUNT_CALLS=1` subtracting pre-forced input baselines across $n \in \{50, 500, 2000\}$:
+- **Derivations and dynamic strings**: Calling `lib.getVersion pkgs.openssl` or `lib.getName drv` on a derivation or variable is completely normal and is never flagged by `PERF194`.
+- **Non-digit version boundaries**: Nix's `builtins.parseDrvName` splits at the first `-` followed by any non-ASCII-letter; `PERF194` conservatively only auto-folds strings where the split character is an ASCII digit (or there is no version suffix), ensuring exact parity with C++ Nix.
+- **Unit tests**: Suppress with `# nixperf: ignore[PERF194]` when explicitly testing `lib.getName` / `lib.getVersion`.
 
-- **GC Allocations**: `-88.6%` to `-97.7%`
-- **Thunks**: `-99.8%`
-- **Envs / Function Calls**: `-66.7%` to `-69.3%`
-- **Lookups**: `-99.0%` to `-100.0%`
+## See also
+
+[PERF173](#perf173), [PERF179](#perf179), [PERF193](#perf193), [PERF205](#perf205)

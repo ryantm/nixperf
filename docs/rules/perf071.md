@@ -1,40 +1,42 @@
-# PERF071: Checking list uniqueness via `length (lib.unique xs) == length xs` runs in O(n^2) {#perf071}
+# PERF071 — Checking list uniqueness via `length (lib.unique xs) == length xs` runs in O(n^2) {#perf071}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF071` |
-| **Slug** | `length-unique-duplicate-check` |
+| **Rule ID** | `PERF071` (`length-unique-duplicate-check`) |
 | **Severity** | `warning` |
 | **Category** | `complexity` |
-| **Auto-Fixable** | No |
+| **Auto-fixable** | No |
+| **Evaluator impact** | `iets-amplified` (C++ Nix & `iets`) |
 | **Suppress** | `# nixperf: ignore[PERF071]` |
 
-## Overview
+## Why it hurts
 
-Testing whether a list contains duplicate elements via `builtins.length (lib.unique xs) == builtins.length xs` (often inside NixOS `assertions`) invokes pure-Nix O(n^2) `lib.unique`.
+Validating that a list has no duplicates via `builtins.length (lib.unique xs) == builtins.length xs` (or `lib.allUnique xs`, which uses the same O(n^2) algorithm) runs pure-Nix quadratic deduplication just to compute a boolean.
 
-## Why this is slow
+- **C++ Nix:** `lib.unique` folds over `xs` with linear `builtins.elem` scans and `acc ++ [ e ]` array copies — **O(n^2)** comparisons and **O(n^2)** pointer copies on the Boehm GC heap. For lists of strings (or values with a unique `toString` representation), `builtins.groupBy (x: x) xs` partitions elements into a sorted C++ attrset in **O(n log n)** time, and comparing `builtins.length (builtins.attrNames ...)` to `builtins.length xs` checks uniqueness without quadratic copying.
+- **`iets`:** Eliminates O(n^2) dead `acc ++ [ e ]` intermediate lists that would otherwise permanently occupy `iets`'s bump-allocated worker arenas (`RT031`).
 
-`lib.unique` folds over the list with `builtins.elem` and `++`, taking O(n^2) comparisons and O(n^2) list copies. When elements are strings (or convertible to unique string keys via `toString`), `builtins.groupBy (x: x) xs` partitions keys in O(n log n) inside C++ without quadratic list copying.
+Measured across `n = 5..500` strings: **77%–90% fewer GC allocations** (9.5x less memory at `n = 500`) and **~90% fewer thunks**. Occurs **6 times** across `nixpkgs` with 100% precision.
 
-**Evaluation impact:** Measured across n=5..500 string elements: **77%–90% less GC allocation** (9.5x less memory at n=500) and **~90% fewer thunks**.
-
-## Bad
-
-```nix
-builtins.length (lib.unique names) == builtins.length names
-```
-
-## Good
+## Before (slow)
 
 ```nix
-builtins.length (builtins.attrNames (builtins.groupBy (x: x) names)) == builtins.length names
+assert builtins.length (lib.unique serviceNames) == builtins.length serviceNames;
+serviceNames
 ```
 
-## Caveats
+## After (fast)
 
-`builtins.groupBy` requires its key function to return strings; for non-string primitives (such as integers), pass `toString` as the key function (`builtins.groupBy toString ports`).
+```nix
+assert builtins.length (builtins.attrNames (builtins.groupBy (x: x) serviceNames)) == builtins.length serviceNames;
+serviceNames
+```
 
-## Related
+## When to ignore / Edge cases
 
-[PERF054](#perf054), [PERF055](#perf055), [PERF060](#perf060)
+- **Non-string elements:** `builtins.groupBy` requires its key function to return a string (with no string context if keys may carry store-path contexts — strip context or use `toString` cautiously). For integers or paths, `builtins.groupBy toString ports` works cleanly; for arbitrary nested attrsets/lists without a canonical string key, `lib.unique` (or sorting on a key) is required.
+- **Very small lists (`n <= 10`):** On tiny constant-size lists, O(n^2) `lib.unique` is cheap in absolute terms; suppress when elements are non-strings or `n` is trivially bounded with `# nixperf: ignore[PERF071]`.
+
+## See also
+
+[PERF054](#perf054), [PERF055](#perf055), [PERF060](#perf060), [RT002](#rt002), [RT031](#rt031)

@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -433,7 +435,16 @@ func ParseFlamegraph(raw []byte, workDir string, freq int, topN int) *Flamegraph
 //	primop:foldl'
 func parseFrame(raw string, workDir string) FrameInfo {
 	fi := FrameInfo{Raw: raw, Scope: "internal", Display: raw}
-	if strings.HasPrefix(raw, "primop:") || !strings.Contains(raw, ":") {
+	if strings.HasPrefix(raw, "primop:") {
+		fi.Name = raw
+		return fi
+	}
+	if isRuntimePseudoPath(raw) {
+		fi.Scope = "runtime"
+		fi.Name = raw
+		return fi
+	}
+	if !strings.Contains(raw, ":") {
 		fi.Name = raw
 		return fi
 	}
@@ -481,9 +492,58 @@ func buildFrameInfo(raw, file string, line, col int, name, workDir string) Frame
 	}
 }
 
-// normalizeFilePath converts `/nix/store/<hash>-<name>/sub/path` into `<name>/sub/path`
-// and relativizes paths inside workDir so LLM reports are short and clear.
+func isRuntimePseudoPath(p string) bool {
+	return strings.HasPrefix(p, "«none»") ||
+		strings.HasPrefix(p, "«unknown»") ||
+		strings.HasPrefix(p, "«nix-internal»") ||
+		strings.HasPrefix(p, "«derivation-internal»") ||
+		strings.HasPrefix(p, "«importRaw»")
+}
+
+// normalizeFilePath converts `/nix/store/<hash>-<name>/sub/path` into `<name>/sub/path`,
+// classifies Nix 2.35 virtual flake paths (`«github:...»/...`) and runtime pseudo-frames
+// (`«none»`, `«nix-internal»`, `«derivation-internal»`), and relativizes user paths inside workDir.
 func normalizeFilePath(path string, workDir string) (norm string, scope string) {
+	if path == "" || strings.HasPrefix(path, "«string»") {
+		return "<expr>", "expr"
+	}
+	if isRuntimePseudoPath(path) {
+		return path, "runtime"
+	}
+	if strings.HasPrefix(path, "«") {
+		if end := strings.Index(path, "»/"); end > 0 {
+			inner := path[len("«"):end]
+			subPath := path[end+len("»/"):]
+			lowInner := strings.ToLower(inner)
+			if strings.HasPrefix(lowInner, "github:nixos/nixpkgs") ||
+				strings.HasPrefix(lowInner, "gitlab:nixos/nixpkgs") ||
+				strings.HasPrefix(lowInner, "flake:nixpkgs") {
+				return path, "nixpkgs"
+			}
+			if strings.HasPrefix(inner, "path:") && workDir != "" {
+				localRoot := strings.TrimPrefix(inner, "path:")
+				if filepath.Clean(localRoot) == filepath.Clean(workDir) {
+					return subPath, "user"
+				}
+			}
+			return path, "flake"
+		}
+		return path, "runtime"
+	}
+	if strings.HasPrefix(path, "/nix/store/") && workDir != "" {
+		rest := path[len("/nix/store/"):]
+		slash := strings.IndexByte(rest, '/')
+		if slash > 33 && rest[32] == '-' {
+			drvName := rest[33:slash]
+			subPath := rest[slash+1:]
+			if drvName == "source" && subPath != "" {
+				candidate := filepath.Join(workDir, subPath)
+				if st, err := os.Stat(candidate); err == nil && !st.IsDir() {
+					return subPath, "user"
+				}
+			}
+		}
+	}
 	return report.NormalizeFilePathWithScope(path, workDir)
 }
 

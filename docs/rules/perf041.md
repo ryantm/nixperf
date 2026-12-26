@@ -6,39 +6,39 @@
 | **Slug** | `head-of-reverse-list` |
 | **Severity** | `warning` |
 | **Category** | `memory` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `iets-amplified` |
 | **Suppress** | `# nixperf: ignore[PERF041]` |
 
-## Overview
+## Why it hurts
 
-`builtins.head (lib.reverseList xs)` reverses the entire list in O(n) time and memory just to read its final element.
+Nix lists are contiguous `O(1)` random-access arrays, yet `builtins.head (lib.reverseList xs)` calls `lib.reverseList` (`builtins.genList (i: elemAt xs (l - i - 1)) l`), allocating a brand-new `n`-element array and `n` `elemAt` thunks solely to read index `0` of the reversed copy:
 
-## Why this is slow
+- **C++ Nix**: Measured across `n = 5..500`, indexing directly with `builtins.elemAt xs (builtins.length xs - 1)` (or `lib.last xs`) cuts **63%–92% GC allocations** and **28%–58% thunks**, turning `O(n)` allocation into `O(1)` lookup.
+- **`iets`**: The entire `n`-element reversed array and its `n - 1` unused `elemAt` thunks remain permanently pinned in bump-allocated worker arenas without mid-eval GC ([RT031](#rt031)).
 
-`lib.reverseList` allocates a brand-new N-element list of reversed `elemAt` thunks via `builtins.genList`. Reading the last element directly with `builtins.elemAt xs (builtins.length xs - 1)` (or `lib.last xs`) is O(1) with zero list allocation.
-
-**Evaluation impact:** Measured across n=5..500: **63%–92% less GC allocation** and **28%–58% fewer thunks**.
-
-## Bad
+## Before (slow)
 
 ```nix
+# Allocates an O(n) reversed list just to read the final element
 builtins.head (lib.reverseList parts)
 ```
 
-## Good
+## After (fast)
 
 ```nix
+# O(1) direct random-access indexing with zero list allocation (works without `lib`)
 builtins.elemAt parts (builtins.length parts - 1)
+
+# Equivalent helper when `lib` is in scope:
+lib.last parts
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Replace with `builtins.elemAt xs (builtins.length xs - 1)` or `lib.last xs`. Safe deterministic rewrite via `nixperf lint -fix`.
+- **Empty lists**: Both `builtins.head (lib.reverseList [ ])` and `builtins.elemAt [ ] (0 - 1)` / `lib.last [ ]` throw an evaluation error on empty lists (though the exact error message text differs).
+- **`lib` in scope**: Prefer `builtins.elemAt xs (builtins.length xs - 1)` in standalone files where `lib` is not in scope, or when `xs` is a simple variable (if `xs` is a complex expression, bind it once with `let` or use `lib.last xs` so `xs` is not evaluated twice). Suppress unusual cases with `# nixperf: ignore[PERF041]`.
 
-## Caveats
+## See also
 
-Both throw an error on empty lists (`[ ]`).
-
-## Related
-
-[PERF025](#perf025)
+[RT031](#rt031), [PERF025](#perf025), [PERF234](#perf234)

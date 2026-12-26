@@ -6,39 +6,53 @@
 | **Slug** | `head-of-filter` |
 | **Severity** | `warning` |
 | **Category** | `evaluation` |
-| **Auto-Fixable** | No (manual refactor) |
+| **Auto-fixable** | No (manual refactor) |
+| **Evaluator impact** | `iets-amplified` |
 | **Suppress** | `# nixperf: ignore[PERF007]` |
 
-## Overview
+## Why it hurts
 
-Calling `builtins.head (builtins.filter pred xs)` evaluates the predicate on every element and allocates all matching elements just to take the first.
+Because Nix lists are strict in their spine (contiguous `Value*` arrays), `builtins.filter` cannot produce elements lazily on demand. Calling `builtins.head (builtins.filter pred xs)` evaluates `pred` across all `n` elements and allocates a fresh array holding every match solely to read index `0`:
 
-## Why this is slow
+- **C++ Nix**: Wastes `O(n)` predicate invocations and allocates the entire match list on the Boehm GC heap, even when the first element matches.
+- **`iets`**: Every discarded match array and excess predicate thunk stays permanently in the bump-allocated arena ([RT031](#rt031)).
 
-Because `builtins.filter` is strict in the list spine, `head (filter pred xs)` cannot stop after the first match — it evaluates `pred` on all `n` items and builds the full match list.
+Observed across 9 sites in `nixpkgs` (100% sampled precision).
 
-**Evaluation impact:** Evaluates expensive predicates across all elements and allocates all matches unnecessarily.
-
-## Bad
+## Before (slow)
 
 ```nix
+# Evaluates expensiveCheck on every item and allocates all matches
 builtins.head (builtins.filter (x: expensiveCheck x) items)
 ```
 
-## Good
+## After (fast)
 
 ```nix
+# Skips evaluating expensiveCheck once the first match is found
 lib.findFirst (x: expensiveCheck x) (throw "not found") items
+
+# For zero-overhead early exit on huge lists without scanning the tail:
+let
+  len = builtins.length items;
+  go =
+    i:
+    if i == len then
+      throw "not found"
+    else
+      let
+        x = builtins.elemAt items i;
+      in
+      if expensiveCheck x then x else go (i + 1);
+in
+go 0
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-When `pred` is expensive or matches many elements, use `lib.findFirst pred default xs` (which skips calling `pred` once a match is found) or an indexed recursive helper that returns immediately on match.
+- **Cheap predicates vs `lib.findFirst`**: In Nixpkgs, `lib.lists.findFirst` is implemented with `builtins.foldl'`, which skips calling `pred` after finding a match but still steps through the remaining list in pure Nix checking `acc.found`. For trivial `O(1)` predicates (e.g., `x: x.name == target`) on lists with few matches, native C++ `builtins.filter` can allocate *less* than `lib.findFirst`. Benchmark with `nixperf compare` before rewriting cheap-predicate hot paths, or use the indexed helper above.
+- **Empty-match error message**: `builtins.head [ ]` throws `"cannot take head of an empty list"`; supply an explicit default or `throw` to `lib.findFirst`. Suppress intentional cases with `# nixperf: ignore[PERF007]`.
 
-## Caveats
+## See also
 
-In Nixpkgs, `lib.lists.findFirst` is implemented with `builtins.foldl'`, which still steps through the remaining list elements (checking `!acc.found`) in pure Nix. For very cheap predicates (like `!set.${k}`) on lists with few matches, C++ `builtins.filter` can allocate slightly less memory than `lib.findFirst`. Benchmark with `nixperf compare` before changing hot cheap-predicate calls.
-
-## Related
-
-[PERF006](#perf006)
+[RT031](#rt031), [PERF006](#perf006), [PERF028](#perf028)

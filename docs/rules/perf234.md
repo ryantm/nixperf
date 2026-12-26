@@ -1,23 +1,21 @@
-# PERF234: Single-use `let` binding allocates an intermediate collection before a fusable consumer (cross-`let` deforestation) {#perf234}
+# PERF234 — Single-use `let` binding allocates an intermediate collection before a fusable consumer (cross-`let` deforestation) {#perf234}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF234` |
-| **Slug** | `let-deforestation-fusion` |
+| **Rule ID** | `PERF234` (`let-deforestation-fusion`) |
 | **Severity** | `info` |
 | **Category** | `memory` |
-| **Auto-Fixable** | Yes |
-| **Suppress** | `# nixperf: ignore[PERF234]` |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `iets-amplified` |
 
-## Overview
+## Why it hurts
 
-Using **demand/usage cardinality analysis** (`0 | 1 | ω`, Sergey, Peyton Jones, Vytiniotis, POPL 2014) and **shortcut deforestation** (Gill, Launchbury, Peyton Jones, FPCA 1993), `PERF234` identifies non-recursive `let` bindings used **exactly once** (linear cardinality `1`, outside lambdas/loops) that allocate an intermediate collection (`map`, `filter`, `attrNames`, `filterAttrs`, `unique`, `reverseList`) directly consumed by a fusable operation (`concatLists`, `elem`, `any`, `all`, `filter`, `length`, `== [ ]`, `attrNames`/`attrValues`).
+Using demand/usage cardinality analysis (`0 | 1 | ω`, Sergey, Peyton Jones, Vytiniotis, POPL 2014) and shortcut deforestation, `PERF234` detects non-recursive `let` bindings used **exactly once** (linear cardinality `1`, outside lambdas) whose producer (`map`, `filter`, `attrNames`, `filterAttrs`, `unique`, `reverseList`) flows directly into a fusable consumer (`concatLists`, `elem`, `any`, `all`, `filter`, `length`, `== [ ]`, `attrNames`/`attrValues`). Splitting a producer and consumer across a single-use `let` variable does not stop Nix from materializing the entire intermediate list or attrset.
 
-## Why this is slow
+- **C++ Nix**: Deforesting the intermediate binding eliminates temporary list/attrset allocations (**-22.5% to -95% GC allocations**), reduces thunk and `Env` churn, and unlocks early short-circuiting (`any`/`all`) or `O(log n)` lookup (`hasAttr`).
+- **`iets` (`iets-amplified`)**: Because `iets` never reclaims dead intermediate allocations mid-evaluation, every deforested single-use collection directly reduces permanent bump-arena bytes and peak RSS.
 
-Unlike directly nested expressions, splitting a producer and consumer across a single-use `let` binding hides fusion opportunities from naive AST rules while still allocating the entire intermediate list or attrset (-22.5% to -95% allocations when fused).
-
-## Bad
+## Before (slow)
 
 ```nix
 let
@@ -28,25 +26,27 @@ builtins.concatLists mapped
 
 ```nix
 let
-  keys = builtins.attrNames s;
+  keys = builtins.attrNames attrs;
 in
-builtins.elem k keys
+builtins.elem targetKey keys
 ```
 
-## Good
+## After (fast)
 
 ```nix
 builtins.concatMap f xs
 ```
 
 ```nix
-builtins.hasAttr k s
+builtins.hasAttr targetKey attrs
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Run `nixperf lint -fix` (auto-fixes clean single-binding `let` pipelines) or fuse the producer and consumer directly.
+- **Multi-use bindings**: Bindings referenced more than once (`ω` cardinality) or captured inside a lambda are automatically skipped so work is never duplicated.
+- **Readability / naming complex subexpressions**: If an intermediate `let` name serves primarily as documentation on a small cold collection, suppress with `# nixperf: ignore[PERF234]`.
+- **Short-circuiting edge cases**: When fusing `filter` into `any`/`all`, elements after the first deciding element are no longer evaluated (faster, unless you relied on forcing errors in later elements).
 
-## Related
+## See also
 
-[PERF006](#perf006), [PERF008](#perf008), [PERF009](#perf009), [PERF033](#perf033), [PERF060](#perf060)
+[PERF006](#perf006), [PERF008](#perf008), [PERF009](#perf009), [PERF033](#perf033), [PERF239](#perf239), [RT031](#rt031)

@@ -1,38 +1,40 @@
-# PERF087: `mapAttrsRecursive`/`filterAttrsRecursive`/`collect` on `pkgs`/`nixpkgs` descends into derivations {#perf087}
+# PERF087 — `mapAttrsRecursive`/`filterAttrsRecursive`/`collect` on `pkgs`/`nixpkgs` descends into derivations {#perf087}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF087` |
-| **Slug** | `unbounded-recursive-attrset-walk` |
+| **Rule ID** | `PERF087` (`unbounded-recursive-attrset-walk`) |
 | **Severity** | `warning` |
 | **Category** | `complexity` |
-| **Auto-Fixable** | No |
+| **Auto-fixable** | No |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF087]` |
 
-## Overview
+## Why it hurts
 
-Calling `lib.mapAttrsRecursive`, `lib.filterAttrsRecursive`, or `lib.collect` directly on `pkgs`, `nixpkgs`, `final`, `prev`, `super`, or `self` walks recursively into every nested package set and derivation attribute without stopping at derivations.
+`lib.mapAttrsRecursive`, `lib.filterAttrsRecursive`, and `lib.collect` descend unconditionally into every nested attribute set. In Nixpkgs, top-level package sets (`pkgs`, `nixpkgs`, `final`, `prev`, `super`, `self`) contain tens of thousands of derivations, each of which is itself an attrset containing `passthru`, `override`, `drvAttrs`, `stdenv`, and cyclic references back into `pkgs` (such as `pkgs.pkgs` or `pkgs.stdenv.cc.pkgs`).
 
-## Why this is slow
+Walking `pkgs` without a stopping predicate forces huge swathes of the Nixpkgs fixpoint and can recurse infinitely into cyclic package-set references—triggering multi-gigabyte memory explosions or stack overflows in C++ Nix, and exhausting bump-allocated worker arenas in `iets`.
 
-Derivations in Nixpkgs are attrsets containing `pkgs`, `out`, `drvAttrs`, `override`, and recursive references back into the full package set. An unbounded recursive walk forces evaluation of thousands of unrelated packages and frequently triggers stack overflows or multi-gigabyte OOM crashes.
-
-## Bad
+## Before (slow)
 
 ```nix
-lib.mapAttrsRecursive (path: v: v) pkgs
+lib.mapAttrsRecursive (path: v: if lib.isDerivation v then v.name else v) pkgs
 ```
 
-## Good
+## After (fast)
 
 ```nix
-lib.mapAttrsRecursiveCond (as: !(lib.isDerivation as)) (path: v: v) myPackageSubset
+lib.mapAttrsRecursiveCond
+  (as: !(lib.isDerivation as) && (as.recurseForDerivations or false))
+  (path: v: v.name)
+  myPackageSet
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Use `lib.mapAttrsRecursiveCond (as: !(lib.isDerivation as))` (or `lib.recurseIntoAttrs` guards) and narrow the traversal to the specific sub-attrset you need.
+- **Use `Cond` variants or narrow subsets**: Prefer `lib.mapAttrsRecursiveCond (as: !(lib.isDerivation as))` (and check `recurseForDerivations or false` for package scopes) or run the traversal over a small, non-cyclic leaf attrset rather than `pkgs`/`final`/`prev`.
+- **Shadowed variable names**: If a local parameter happens to be named `self` or `prev` but holds a small non-cyclic plain attrset (not a Nixpkgs fixpoint or flake), suppress with `# nixperf: ignore[PERF087]`.
 
-## Related
+## See also
 
-[PERF070](#perf070), [PERF085](#perf085)
+[PERF070](#perf070), [PERF085](#perf085), [RT004](#rt004), [RT019](#rt019)

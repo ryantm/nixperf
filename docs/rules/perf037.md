@@ -6,41 +6,42 @@
 | **Slug** | `elem-any-all-of-map` |
 | **Severity** | `warning` |
 | **Category** | `evaluation` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `iets-amplified` |
 | **Suppress** | `# nixperf: ignore[PERF037]` |
 
-## Overview
+## Why it hurts
 
-Calling `any pred (map f xs)` or `all pred (map f xs)` allocates an entire mapped list before scanning. (See [PERF135](#perf135) for `elem target (map f xs)`.)
+Calling `builtins.any pred (builtins.map f xs)` or `builtins.all pred (builtins.map f xs)` forces `builtins.map` to allocate a full `n`-element array of application thunks up front before `any`/`all` inspects even element `0`:
 
-## Why this is slow
+- **C++ Nix**: Measured across `n = 5..500`, fusing into `builtins.any (x: pred (f x)) xs` / `builtins.all (x: pred (f x)) xs` eliminates **41%–87% GC allocations**, **60%–99% thunks** ([RT009](#rt009)), and up to **46% CPU** on early matches — and simplifies `any (x: x) (map check xs)` straight to `builtins.any check xs`.
+- **`iets`**: The intermediate `map` list and all unforced trailing element thunks remain permanently resident in bump-allocated worker arenas without mid-eval GC ([RT031](#rt031)), amplifying the RSS savings of fusion.
 
-`builtins.map f xs` allocates an N-element array of thunks upfront even if `any`/`all` finds its answer on element 0. Fusing into `builtins.any (x: pred (f x)) xs` or `builtins.all (x: pred (f x)) xs` allocates zero intermediate lists and short-circuits immediately.
+See [PERF135](#perf135) for the related `builtins.elem target (builtins.map f xs)` pattern.
 
-**Evaluation impact:** Measured across n=5..500: **41%–87% less GC allocation**, **60%–99% fewer thunks**, and up to **46% less CPU** on early matches.
-
-## Bad
+## Before (slow)
 
 ```nix
+# Allocates an entire mapped list even if element 0 decides the answer
 builtins.any (x: x) (builtins.map checkItem items)
+
 builtins.all isValid (builtins.map (e: e.value) entries)
 ```
 
-## Good
+## After (fast)
 
 ```nix
+# Zero intermediate list allocation; short-circuits on the first deciding element
 builtins.any checkItem items
+
 builtins.all (e: isValid e.value) entries
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Fuse into `builtins.any` or `builtins.all`. Safe deterministic rewrite via `nixperf lint -fix`.
+- **Semantic equivalence**: Both forms short-circuit on the same deciding element and never force `f x` for trailing elements; fusion is strictly better in both time and memory.
+- **Reused mapped list**: Only keep `map` separate if the mapped list is bound to a `let` variable and consumed by multiple expressions. Suppress rare cases with `# nixperf: ignore[PERF037]`.
 
-## Caveats
+## See also
 
-Strictly lazier on elements after the deciding element.
-
-## Related
-
-[PERF006](#perf006), [PERF036](#perf036), [PERF135](#perf135)
+[RT009](#rt009), [RT031](#rt031), [PERF006](#perf006), [PERF036](#perf036), [PERF135](#perf135), [PERF234](#perf234), [PERF238](#perf238)

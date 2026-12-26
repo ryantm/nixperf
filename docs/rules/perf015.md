@@ -6,39 +6,47 @@
 | **Slug** | `repeated-pkgs-extend` |
 | **Severity** | `error` |
 | **Category** | `nixpkgs` |
-| **Auto-Fixable** | No (manual refactor) |
+| **Auto-fixable** | No (manual refactor) |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF015]` |
 
-## Overview
+## Why it hurts
 
-Each `pkgs.extend` or `pkgs.appendOverlays` call re-evaluates the entire Nixpkgs fixpoint.
+Every `pkgs.extend overlay` or `pkgs.appendOverlays [ ... ]` constructs a brand-new Nixpkgs fixed point over all 25,000+ package bindings. Chaining `(pkgs.extend overlayA).extend overlayB` evaluates an intermediate Nixpkgs fixpoint solely to throw it away and build another:
 
-## Why this is slow
+- **C++ Nix**: Each extra `extend`/`appendOverlays` adds **100–300 MiB Peak RSS** and hundreds of milliseconds of CPU while pinning the intermediate fixpoint's closure environments in Boehm GC memory ([RT004](#rt004), [RT005](#rt005)).
+- **`iets`**: All intermediate fixpoint tables and package thunks are bump-allocated permanently in worker arenas, multiplying memory footprint and redundant parallel thunk evaluation.
 
-`pkgs.extend` creates a new fixed point over all of Nixpkgs, discarding memoized package thunks from the prior `pkgs` instance and duplicating live memory.
-
-**Evaluation impact:** 100–300 MiB RSS and hundreds of milliseconds per extra `extend` call; triggers [RT004](#rt004) and [RT005](#rt005).
-
-## Bad
+## Before (slow)
 
 ```nix
+# Evaluates two separate Nixpkgs fixpoints in sequence
 (pkgs.extend overlayA).extend overlayB
+
+# Even worse: chaining appendOverlays across multiple layers
+(pkgs.appendOverlays [ overlayA ]).appendOverlays [ overlayB overlayC ]
 ```
 
-## Good
+## After (fast)
 
 ```nix
-pkgs.extend (lib.composeExtensions overlayA overlayB)
+# Compose overlays first so only one Nixpkgs fixpoint is constructed
+pkgs.extend (lib.composeManyExtensions [ overlayA overlayB ])
+
+# Best: pass all overlays once at Nixpkgs instantiation time
+import nixpkgs {
+  inherit system;
+  overlays = [ overlayA overlayB overlayC ];
+}
 ```
 
-## How to fix
+In NixOS modules, declare overlays via `nixpkgs.overlays = [ ... ];` instead of calling `pkgs.extend` inside individual modules.
 
-Compose overlays once with `lib.composeManyExtensions` (or pass all overlays in `import nixpkgs { overlays = [ ... ]; }` / `nixpkgs.overlays`).
+## When to ignore / Edge cases
 
-## Caveats
+- **Small local fixpoints**: Calling `.extend` on a tiny user-defined `lib.makeExtensible` scope (a few dozen attributes) is cheap compared to extending full `pkgs`. If a variable happens to be named `pkgs` but holds a small custom scope, suppress with `# nixperf: ignore[PERF015]`.
+- **Overlay order**: `lib.composeManyExtensions [ a b ]` applies `a` then `b`, matching `(pkgs.extend a).extend b`.
 
-In NixOS configurations, prefer declaring overlays via `nixpkgs.overlays` so only a single Nixpkgs fixpoint is evaluated.
+## See also
 
-## Related
-
-[PERF014](#perf014), [RT004](#rt004), [RT005](#rt005)
+[RT004](#rt004), [RT005](#rt005), [PERF014](#perf014)

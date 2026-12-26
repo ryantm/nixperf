@@ -4,7 +4,7 @@
 
 - **Documentation & Rule Reference**: https://ryantm.github.io/nixperf/ (built with [mmdoc](https://github.com/ryantm/mmdoc) — also available as agent-friendly [`llms.txt`](https://ryantm.github.io/nixperf/llms.txt) and [`llms-full.txt`](https://ryantm.github.io/nixperf/llms-full.txt))
 - **CLI Engines & Integrations**: https://ryantm.github.io/nixperf/cli-engines/ (`lint -cache/-watch`, `complexity -static`/`cost`, `refactor`, `closure`, `profile -dual/-live/-format pprof`, `superopt`, `bisect`, `duel`, `scale`, `graph`, `autotune`, `serve mcp|lsp`) and https://ryantm.github.io/nixperf/integrations/ (`nixperf.toml`, presets, `-diff-only`, GitHub Action, editors, `treefmt-nix`, `pre-commit`)
-- **Research & Case Studies**: https://ryantm.github.io/nixperf/research/ (37-case Nix 2.35 vs `iets 0.4.1` matrix & whole-`nixpkgs` results) and https://ryantm.github.io/nixperf/case-studies/ (verified `nixpkgs/lib` optimizations)
+- **Research, Case Studies & Verified Soundness**: https://ryantm.github.io/nixperf/research/ (37-case Nix 2.35 vs `iets 0.4.1` matrix & whole-`nixpkgs` results), https://ryantm.github.io/nixperf/case-studies/ (verified `nixpkgs/lib` optimizations), https://ryantm.github.io/nixperf/nixos-case-study/ (real multi-host NixOS evaluation audit), and [`benchmarks/soundness_report.md`](benchmarks/soundness_report.md) (**0 failures** across 1,000+ live Nix/`iets` differential fuzz checks)
 - **Rule Explanations**: https://ryantm.github.io/nixperf/rules/ (`PERF001`–`PERF242`, with Nix/`iets` `EvaluatorImpact` tags)
 - **Runtime Anomalies**: https://ryantm.github.io/nixperf/anomalies/ (`RT001`–`RT031`)
 
@@ -18,11 +18,11 @@
 
 | Command | Purpose |
 | --- | --- |
-| `nixperf lint` | Parallel static linter (**242 rules**, **183 deterministic auto-fixers**, **0 parse errors** & **0 same-span overlaps** across 45,995 `nixpkgs` files in ~1.05 s; **320 ms** warm with `-cache`) with incremental `.gob` `-cache`, continuous `-watch` mode, `nixperf.toml`, presets (`strict\|recommended\|minimal\|iets\|nixos`), git `-diff-only`/`-new-from-rev`, `-profile` PGO heat promotion, and `-format rich\|text\|llm\|json\|sarif\|github`. |
+| `nixperf lint` | Parallel static linter (**242 rules**, **185 auto-fixable**, **0 parse errors**, **0 same-span overlaps**, and **-4,068+ FPs eliminated** via precision calibration across 45,995 `nixpkgs` files in ~1.05 s; **320 ms** warm with `-cache`) with incremental `.gob` `-cache`, continuous `-watch` mode, `nixperf.toml`, presets (`strict\|recommended\|minimal\|iets\|nixos`), git `-diff-only`/`-new-from-rev`, `-profile` PGO heat promotion, and `-format rich\|text\|llm\|json\|sarif\|github`. |
 | `nixperf profile` | Dual-evaluator (`-evaluator nix\|iets`, `-profile-mode eval\|alloc`, `-dual` Time × Alloc correlation, `-live` ~10 Hz ANSI progress, `-scale [workers]`) profiler with `getrusage`, OOM-surviving `/proc` RSS timeline, NixOS module & option-path attribution, GC/bump-arena stats, Call-Graph Dominators, `RT001`–`RT031` anomalies, and `-format llm\|json\|html\|speedscope\|firefox\|pprof` exports. |
-| `nixperf optimize` | Combined profile + static lint + `PG001`–`PG014` dynamic hotspot diagnostics + optional profile-guided E-Graph superoptimization (`-superopt`) and closed-loop parity-verified `-autotune`. |
-| `nixperf compare` | Diff two profile JSON snapshots with `benchstat`-grade statistics (Welch's t-test, Mann-Whitney U, bootstrap 95% CI), Red/Blue Diff HTML (`-format html`), and CI regression gates — or run a live head-to-head Nix vs `iets` `-duel`. |
-| `nixperf complexity` | Deterministic empirical Big-O profiler, fast static symbolic cost & strictness abstract interpreter (`-static`, alias `nixperf cost`), autonomous library hunter (`-hunt`), and deterministic $O(\log C)$ git performance `-bisect`. |
+| `nixperf optimize` | Combined profile + static lint + `PG001`–`PG014` dynamic hotspot diagnostics + optional profile-guided E-Graph superoptimization (`-superopt`), All-in-One **Executive Performance Studio** (`-format html`), and closed-loop parity-verified `-autotune`. |
+| `nixperf compare` | Diff two profile JSON snapshots with `benchstat`-grade statistics (Welch's t-test, Mann-Whitney U, bootstrap 95% CI), Red/Blue Diff HTML (`-format html`), and CI regression gates — or run a live head-to-head Nix vs `iets` `-duel` with `-nix-args`/`-iets-args` and cross-evaluator frame canonicalization. |
+| `nixperf complexity` | Deterministic empirical Big-O profiler, whole-repo inter-procedural static symbolic cost & NixOS module abstract interpreter (`-static`, alias `nixperf cost`, propagating cross-file $O(N^3)$ call chains), autonomous library hunter (`-hunt`), and deterministic $O(\log C)$ git performance `-bisect`. |
 
 ### Inspect & Fix
 
@@ -83,9 +83,9 @@ nixperf lint -format llm .
 ### 2. Static Symbolic Cost & Deterministic Complexity (`complexity`, `cost`)
 
 ```bash
-# Instant static symbolic Big-O & WHNF thunk-tower abstract interpretation (zero evaluator required)
+# Instant whole-repo inter-procedural Big-O (cross-file O(N^3)), WHNF thunk-tower & NixOS static analysis (zero evaluator required)
 nixperf complexity -static ./lib
-nixperf cost -format json -fail-superlinear ./lib
+nixperf cost -format json -fail-superlinear ./modules
 
 # Sweep a parameterized Nix function across N=20,40,80,160 using exact counters
 nixperf complexity -evaluator iets -sizes 20,40,80,160 -expr 'n: builtins.foldl'\'' (a: b: a ++ [ b ]) [] (builtins.genList (i: i) n)'
@@ -140,16 +140,17 @@ nixperf graph -format mermaid -max-nodes 60 . > deps.mmd
 ### 6. Profile-Guided Optimization, Autotuning & Statistical Compare (`optimize`, `compare`)
 
 ```bash
-# Combined static + dynamic dossier with profile-guided E-Graph superoptimization
+# Combined static + dynamic dossier with profile-guided E-Graph superoptimization & All-in-One Executive Performance Studio HTML
 nixperf optimize -superopt -save-baseline before.json -file testdata/pathological.nix
+nixperf optimize -superopt -format html -out studio.html -file testdata/pathological.nix
 
 # Autonomous speculative candidate tournament with strict semantic parity verification (alias: nixperf autotune)
 nixperf optimize -autotune -file ./lib/transform.nix -eval-file ./bench.nix -dry-run
 
-# Compare before/after profiles with benchstat-grade stats, Red/Blue Diff HTML, or live Nix vs iets -duel
+# Compare before/after profiles with benchstat-grade stats, Red/Blue Diff HTML, or live Nix vs iets -duel (with per-evaluator args)
 nixperf compare -max-time-regression 10 -max-rss-regression 10 before.json after.json
 nixperf compare -format html before.json after.json > diff.html
-nixperf compare -duel -runs 3 -impure -expr 'let lib = import <nixpkgs/lib>; in lib.unique (builtins.genList (i: i) 2500)'
+nixperf compare -duel -runs 3 -impure -nix-args "--option warn-dirty false" -iets-args "--lint absolute-path-in-drv=off" -expr 'let lib = import <nixpkgs/lib>; in lib.unique (builtins.genList (i: i) 2500)'
 ```
 
 ### 7. AI Agent (MCP) & Editor (LSP) Servers (`serve`)
@@ -214,7 +215,7 @@ jobs:
 
 Ready-to-paste editor/agent configs live in [`editors/`](editors/) (Neovim, Helix, Zed, VS Code, Claude Code, MCP) and packaging/hook configs live in [`packaging/`](packaging/) (`pre-commit`, `treefmt-nix`, `nixpkgs`).
 
-See [docs/integrations.md](docs/integrations.md) for `nixperf.toml`, presets, CI, and editor setup; [docs/llm-workflow.md](docs/llm-workflow.md) for the autonomous LLM optimization loop; [docs/cli-engines.md](docs/cli-engines.md) for the complete engine guide; [docs/research.md](docs/research.md) for empirical Nix 2.35 vs `iets 0.4.1` benchmark findings; and [docs/case-studies.md](docs/case-studies.md) for verified real-world `nixpkgs/lib` optimizations.
+See [docs/integrations.md](docs/integrations.md) for `nixperf.toml`, presets, CI, and editor setup; [docs/llm-workflow.md](docs/llm-workflow.md) for the autonomous LLM optimization loop; [docs/cli-engines.md](docs/cli-engines.md) for the complete engine guide; [docs/research.md](docs/research.md) for empirical Nix 2.35 vs `iets 0.4.1` benchmark findings; [docs/case-studies.md](docs/case-studies.md) for verified `nixpkgs/lib` optimizations; [docs/nixos-case-study.md](docs/nixos-case-study.md) for the real-world multi-host NixOS evaluation case study; and [benchmarks/soundness_report.md](benchmarks/soundness_report.md) for differential soundness verification (0 failures across 1,000+ live Nix/`iets` fuzz checks).
 
 ## License
 

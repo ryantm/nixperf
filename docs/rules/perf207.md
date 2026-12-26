@@ -1,31 +1,43 @@
-# PERF207: `static-show-attr-path` {#perf207}
+# PERF207 — `lib.showAttrPath` on a constant string list formats the path at eval time {#perf207}
 
-- **Severity**: `info`
-- **Category**: `memory`
-- **Auto-fix**: Yes (`nixperf lint -fix`)
+| Field | Value |
+| --- | --- |
+| **Rule ID** | `PERF207` (`static-show-attr-path`) |
+| **Severity** | `info` |
+| **Category** | `memory` |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
 
-## Problem
+## Why it hurts
 
-Calling `lib.showAttrPath [ "a" "b" "c" ]` on a static list of string literals executes pure-Nix identifier escaping (`escapeNixIdentifier`) and string joining at evaluation time for a compile-time constant string.
+`lib.showAttrPath` is a pure-Nix helper that maps `lib.strings.escapeNixIdentifier` over every path segment (running `builtins.match` regex checks and keyword lookups on each segment) and joins them with `builtins.concatStringsSep "."`. When the input is a constant list of string literals, the evaluator pays for regex matching, intermediate list construction, closure `Env` frames, and string assembly on every evaluation just to produce a compile-time constant string. Both C++ Nix (Boehm GC churn) and `iets` (non-reclaimed bump-arena bytes) pay for every transient list and string allocated along the way.
+
+Measured with `NIX_SHOW_STATS=1 NIX_COUNT_CALLS=1` across `n ∈ {50, 500, 2000}`: **-92.8% to -98.2% GC allocations**, **-99.9% to -100.0% thunks**, **-87.5% to -88.1% `Env` frames and function calls**, and **-98.3% to -100.0% lookups**.
+
+## Before (slow)
 
 ```nix
-# Unnecessary eval-time pure-Nix attr-path formatting
-label = lib.showAttrPath [ "services" "nginx" "enable" ];
+{
+  optionLabel = lib.showAttrPath [ "services" "nginx" "enable" ];
+  quotedLabel = lib.showAttrPath [ "users" "extra-users" "root" ];
+}
 ```
 
-## Fix
-
-Replace with the formatted attribute path string literal directly:
+## After (fast)
 
 ```nix
-label = "services.nginx.enable";
+{
+  optionLabel = "services.nginx.enable";
+  quotedLabel = "users.\"extra-users\".root";
+}
 ```
 
-## Benchmark Evidence
+## When to ignore / Edge cases
 
-Measured with `NIX_SHOW_STATS=1 NIX_COUNT_CALLS=1` subtracting pre-forced input baselines across $n \in \{50, 500, 2000\}$:
+- **Module/error paths constructed once**: If a module calls `lib.showAttrPath` once on a static error message that is rarely forced (e.g., inside an `assertions` failure message), the runtime cost is zero unless the assertion triggers.
+- **Unit tests**: Tests specifically validating `lib.showAttrPath` quoting behavior should suppress with `# nixperf: ignore[PERF207]`.
+- Keep `lib.showAttrPath` whenever any path segment is dynamic or parameterized.
 
-- **GC Allocations**: `-92.8%` to `-98.2%`
-- **Thunks**: `-99.9%` to `-100.0%`
-- **Envs / Function Calls**: `-87.5%` to `-88.1%`
-- **Lookups**: `-98.3%` to `-100.0%`
+## See also
+
+[PERF208](#perf208), [PERF220](#perf220), [RT011](#rt011), [RT016](#rt016)

@@ -14,19 +14,21 @@ import (
 // DuelOptions configures a head-to-head differential benchmark of the same Nix evaluation
 // across Determinate/upstream `nix` and `iets`.
 type DuelOptions struct {
-	Expr         string        // --expr
-	File         string        // --file
-	Installable  string        // flake installable, e.g. .#attr
-	ExtraNixArgs []string      // shared extra flags
-	UseEvalCache bool          // default false (disables eval cache on both evaluators)
-	Impure       bool          // pass --impure to both evaluators
-	Runs         int           // measured runs per evaluator (default 3)
-	Warmup       int           // warmup runs per evaluator (default 0)
-	Freq         int           // sampling Hz for nix (default 99); iets uses max(Freq, 999)
-	TopN         int           // hotspots to include (default 15)
-	ProfileMode  string        // iets profile mode: "eval" (default) or "alloc"
-	WorkDir      string        // working directory (default cwd)
-	Timeout      time.Duration // optional overall timeout
+	Expr          string        // --expr
+	File          string        // --file
+	Installable   string        // flake installable, e.g. .#attr
+	ExtraNixArgs  []string      // shared extra flags
+	NixExtraArgs  []string      // extra flags passed only to `nix`
+	IetsExtraArgs []string      // extra flags passed only to `iets`
+	UseEvalCache  bool          // default false (disables eval cache on both evaluators)
+	Impure        bool          // pass --impure to both evaluators
+	Runs          int           // measured runs per evaluator (default 3)
+	Warmup        int           // warmup runs per evaluator (default 0)
+	Freq          int           // sampling Hz for nix (default 99); iets uses max(Freq, 999)
+	TopN          int           // hotspots to include (default 15)
+	ProfileMode   string        // iets profile mode: "eval" (default) or "alloc"
+	WorkDir       string        // working directory (default cwd)
+	Timeout       time.Duration // optional overall timeout
 }
 
 // ArenaVsGCComparison contrasts upstream Nix Boehm GC allocation against `iets` bump-arena allocation.
@@ -65,6 +67,11 @@ type DuelResult struct {
 	ThunkCallDiff    ThunkCallComparison    `json:"thunk_call_diff"`
 	OutputEquivalent bool                   `json:"output_equivalent"`
 	OutputNote       string                 `json:"output_note"`
+	NixExitCode      int                    `json:"nix_exit_code"`
+	IetsExitCode     int                    `json:"iets_exit_code"`
+	NixStderr        string                 `json:"nix_stderr,omitempty"`
+	IetsStderr       string                 `json:"iets_stderr,omitempty"`
+	EvalFailed       bool                   `json:"eval_failed,omitempty"`
 	WallStats        *stats.StatDiff        `json:"wall_stats,omitempty"`
 	RSSStats         *stats.StatDiff        `json:"rss_stats,omitempty"`
 	NixProfile       *profile.ProfileResult `json:"nix_profile"`
@@ -98,7 +105,9 @@ func RunDuel(ctx context.Context, opts DuelOptions) (*DuelResult, error) {
 	// `nix eval` is strict by default and rejects `--strict`, while `iets eval` prints `<CODE>`
 	// for lazy thunks unless `--strict` (or `--json`/`--raw`) is passed. Align them automatically.
 	nixExtra := filterOutFlag(opts.ExtraNixArgs, "--strict")
+	nixExtra = append(nixExtra, opts.NixExtraArgs...)
 	ietsExtra := append([]string(nil), opts.ExtraNixArgs...)
+	ietsExtra = append(ietsExtra, opts.IetsExtraArgs...)
 	if !containsAnyFlag(ietsExtra, "--strict", "--json", "--raw") {
 		ietsExtra = append(ietsExtra, "--strict")
 	}
@@ -155,8 +164,19 @@ func BuildDuelResult(target string, runs int, nixRes, ietsRes *profile.ProfileRe
 	}
 	comp := Compare(nixRes, ietsRes, Thresholds{})
 
-	speedup := 1.0
-	if ietsRes.WallMs > 0 && nixRes.WallMs > 0 {
+	equiv, outNote := checkOutputEquivalence(nixRes, ietsRes)
+	nixExit, ietsExit := nixRes.ExitCode, ietsRes.ExitCode
+	evalFailed := nixExit != 0 || ietsExit != 0
+	var nixStderr, ietsStderr string
+	if nixExit != 0 {
+		nixStderr = strings.TrimSpace(nixRes.StderrPreview)
+	}
+	if ietsExit != 0 {
+		ietsStderr = strings.TrimSpace(ietsRes.StderrPreview)
+	}
+
+	speedup := 0.0
+	if !evalFailed && equiv && ietsRes.WallMs > 0 && nixRes.WallMs > 0 {
 		speedup = nixRes.WallMs / ietsRes.WallMs
 	}
 	wallDelta := ietsRes.WallMs - nixRes.WallMs
@@ -204,12 +224,12 @@ func BuildDuelResult(target string, runs int, nixRes, ietsRes *profile.ProfileRe
 		tc.CallRatio = float64(tc.IetsFunctionCalls) / float64(tc.NixFunctionCalls)
 	}
 
-	equiv, outNote := checkOutputEquivalence(nixRes, ietsRes)
-
 	winner := "tie"
 	switch {
-	case !equiv:
+	case nixExit != ietsExit || !equiv:
 		winner = "mismatch"
+	case evalFailed:
+		winner = "error"
 	case speedup >= 1.05:
 		winner = "iets"
 	case speedup <= 0.95:
@@ -217,7 +237,7 @@ func BuildDuelResult(target string, runs int, nixRes, ietsRes *profile.ProfileRe
 	}
 
 	var wallStats, rssStats *stats.StatDiff
-	if runs >= 2 && nixRes != nil && ietsRes != nil &&
+	if !evalFailed && equiv && runs >= 2 && nixRes != nil && ietsRes != nil &&
 		nixRes.MultiRun != nil && ietsRes.MultiRun != nil &&
 		len(nixRes.MultiRun.IndividualRuns) >= 2 && len(ietsRes.MultiRun.IndividualRuns) >= 2 {
 		nixWalls := make([]float64, len(nixRes.MultiRun.IndividualRuns))
@@ -252,6 +272,11 @@ func BuildDuelResult(target string, runs int, nixRes, ietsRes *profile.ProfileRe
 		ThunkCallDiff:    tc,
 		OutputEquivalent: equiv,
 		OutputNote:       outNote,
+		NixExitCode:      nixExit,
+		IetsExitCode:     ietsExit,
+		NixStderr:        nixStderr,
+		IetsStderr:       ietsStderr,
+		EvalFailed:       evalFailed,
 		WallStats:        wallStats,
 		RSSStats:         rssStats,
 		NixProfile:       nixRes,
@@ -265,7 +290,7 @@ func checkOutputEquivalence(nixRes, ietsRes *profile.ProfileResult) (bool, strin
 		return false, fmt.Sprintf("MISMATCH: exit codes differ (`nix`=%d vs `iets`=%d)", nixRes.ExitCode, ietsRes.ExitCode)
 	}
 	if nixRes.ExitCode != 0 {
-		return true, fmt.Sprintf("Both evaluators exited with non-zero code %d", nixRes.ExitCode)
+		return false, fmt.Sprintf("FAILED: both evaluators exited with non-zero code %d", nixRes.ExitCode)
 	}
 	if nixRes.StdoutHash != "" && ietsRes.StdoutHash != "" {
 		if nixRes.StdoutHash == ietsRes.StdoutHash {
@@ -284,11 +309,16 @@ func checkOutputEquivalence(nixRes, ietsRes *profile.ProfileResult) (bool, strin
 // FormatDuelLLM renders a crisp Markdown differential benchmark report comparing `nix` vs `iets`.
 func FormatDuelLLM(d *DuelResult) string {
 	var b strings.Builder
+	invalidSpeedup := d.EvalFailed || !d.OutputEquivalent
 	badge := strings.ToUpper(d.Winner)
-	if d.Winner == "iets" {
-		badge = fmt.Sprintf("iets %.2fx faster", d.SpeedupFactor)
-	} else if d.Winner == "nix" && d.SpeedupFactor > 0 {
-		badge = fmt.Sprintf("nix %.2fx faster", 1.0/d.SpeedupFactor)
+	if !invalidSpeedup {
+		if d.Winner == "iets" && d.SpeedupFactor > 0 {
+			badge = fmt.Sprintf("iets %.2fx faster", d.SpeedupFactor)
+		} else if d.Winner == "nix" && d.SpeedupFactor > 0 {
+			badge = fmt.Sprintf("nix %.2fx faster", 1.0/d.SpeedupFactor)
+		}
+	} else if d.EvalFailed && d.Winner != "mismatch" {
+		badge = "EVAL ERROR"
 	}
 	fmt.Fprintf(&b, "# Cross-Evaluator Differential Benchmark (`nix` vs `iets`) — **%s**\n\n", badge)
 
@@ -300,10 +330,27 @@ func FormatDuelLLM(d *DuelResult) string {
 			d.NixProfile.NixVersion, d.IetsProfile.NixVersion, d.Runs)
 	}
 	eqTag := "PASS"
-	if !d.OutputEquivalent {
+	if !d.OutputEquivalent || d.EvalFailed {
 		eqTag = "FAIL"
 	}
 	fmt.Fprintf(&b, "- **Output Equivalence**: **%s** — %s\n\n", eqTag, d.OutputNote)
+
+	if d.EvalFailed {
+		b.WriteString("> **Evaluator Failure** — Speedup comparison suppressed because at least one evaluator exited non-zero.\n")
+		if d.NixExitCode != 0 {
+			fmt.Fprintf(&b, "> - **`nix` exit code**: `%d`\n", d.NixExitCode)
+			if d.NixStderr != "" {
+				fmt.Fprintf(&b, "> ```\n> %s\n> ```\n", strings.ReplaceAll(d.NixStderr, "\n", "\n> "))
+			}
+		}
+		if d.IetsExitCode != 0 {
+			fmt.Fprintf(&b, "> - **`iets` exit code**: `%d`\n", d.IetsExitCode)
+			if d.IetsStderr != "" {
+				fmt.Fprintf(&b, "> ```\n> %s\n> ```\n", strings.ReplaceAll(d.IetsStderr, "\n", "\n> "))
+			}
+		}
+		b.WriteString("\n")
+	}
 
 	// 1. Headline side-by-side table
 	b.WriteString("## 1. Headline Comparison (`nix` baseline vs `iets` candidate)\n\n")
@@ -323,12 +370,16 @@ func FormatDuelLLM(d *DuelResult) string {
 		ietsRSS = float64(d.IetsProfile.Process.PeakRSSBytes) / (1024.0 * 1024.0)
 		ietsCPU = d.IetsProfile.Derived.EvalCPUMs
 	}
-	wallExtra := ""
-	if d.WallStats != nil {
-		wallExtra = " · " + d.WallStats.FormatBenchstat()
+	if invalidSpeedup {
+		fmt.Fprintf(&b, "| Wall Time | %.1f ms | %.1f ms | N/A (comparison invalid) |\n", nixWall, ietsWall)
+	} else {
+		wallExtra := ""
+		if d.WallStats != nil {
+			wallExtra = " · " + d.WallStats.FormatBenchstat()
+		}
+		fmt.Fprintf(&b, "| Wall Time | %.1f ms | %.1f ms | %+.1f ms (**%.2fx** speedup)%s |\n",
+			nixWall, ietsWall, d.WallDeltaMs, d.SpeedupFactor, wallExtra)
 	}
-	fmt.Fprintf(&b, "| Wall Time | %.1f ms | %.1f ms | %+.1f ms (**%.2fx** speedup)%s |\n",
-		nixWall, ietsWall, d.WallDeltaMs, d.SpeedupFactor, wallExtra)
 	fmt.Fprintf(&b, "| Eval CPU Time | %.1f ms | %.1f ms | %+.1f ms |\n",
 		nixCPU, ietsCPU, ietsCPU-nixCPU)
 	rssExtra := ""
@@ -347,7 +398,7 @@ func FormatDuelLLM(d *DuelResult) string {
 		d.ThunkCallDiff.NixFunctionCalls, d.ThunkCallDiff.IetsFunctionCalls, d.ThunkCallDiff.CallRatio)
 	b.WriteString("\n")
 
-	if d.WallStats != nil || d.RSSStats != nil {
+	if !invalidSpeedup && (d.WallStats != nil || d.RSSStats != nil) {
 		b.WriteString("### Statistical Confidence\n\n")
 		if d.WallStats != nil {
 			sig := "not significant"
@@ -411,13 +462,17 @@ func FormatDuelLLM(d *DuelResult) string {
 			}
 			b.WriteString("\n")
 		}
-		if len(d.Comparison.ResolvedAnomalies) > 0 || len(d.Comparison.NewAnomalies) > 0 {
+		if len(d.Comparison.ResolvedAnomalies) > 0 || len(d.Comparison.NewAnomalies) > 0 || d.Comparison.SkippedIncomparableAnomalies > 0 {
 			b.WriteString("## 5. Anomaly Differences\n\n")
 			for _, a := range d.Comparison.ResolvedAnomalies {
 				fmt.Fprintf(&b, "- **Only on `nix`**: %s\n", a)
 			}
 			for _, a := range d.Comparison.NewAnomalies {
 				fmt.Fprintf(&b, "- **Only on `iets`**: %s\n", a)
+			}
+			if d.Comparison.SkippedIncomparableAnomalies > 0 {
+				fmt.Fprintf(&b, "- *Note: %d evaluator-specific primop-counter anomaly(ies) omitted from cross-evaluator diff because `iets` does not emit per-primop counters.*\n",
+					d.Comparison.SkippedIncomparableAnomalies)
 			}
 			b.WriteString("\n")
 		}

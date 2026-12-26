@@ -1,40 +1,43 @@
-# PERF223: `any`/`all` over `filter` allocates an intermediate list instead of fusing into short-circuiting `builtins.any`/`builtins.all` {#perf223}
+# PERF223 — `any`/`all` over `filter` allocates an intermediate list instead of fusing into short-circuiting `builtins.any`/`builtins.all` {#perf223}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF223` |
-| **Slug** | `any-all-of-filter` |
+| **Rule ID** | `PERF223` (`any-all-of-filter`) |
 | **Severity** | `warning` |
 | **Category** | `evaluation` |
-| **Auto-Fixable** | Yes |
-| **Suppress** | `# nixperf: ignore[PERF223]` |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `iets-amplified` |
 
-## Overview
+## Why it hurts
 
-Calling `builtins.any pred (builtins.filter cond xs)` or `builtins.all pred (builtins.filter cond xs)` evaluates `cond` across all N elements and allocates a filtered list before `any`/`all` can inspect the first element or short-circuit.
+`builtins.filter` is strict in the spine of the list: it evaluates `cond` for **all `N` elements** and allocates a brand-new intermediate list of matching elements before `builtins.any` or `builtins.all` can even inspect element 0. Fusing the condition directly into `builtins.any` (`cond && pred`) or `builtins.all` (`!cond || pred`) eliminates the intermediate list completely and restores early short-circuit termination on the very first deciding element.
 
-## Why this is slow
+- **C++ Nix**: Cuts **50% of thunks** and **33%–96% of function calls and `Env` allocations**, with the largest wins when an early element satisfies `any` or falsifies `all`.
+- **`iets` (`iets-amplified`)**: Eliminating the intermediate `builtins.filter` list avoids permanent bump-arena allocations that `iets` cannot reclaim during evaluation, directly reducing peak RSS.
 
-Fusing `any pred (filter cond xs)` into `builtins.any (x: (cond) && (pred)) xs` and `all pred (filter cond xs)` into `builtins.all (x: !(cond) || (pred)) xs` preserves identical short-circuiting (`pred` is never evaluated when `cond` is false) while avoiding the intermediate filtered list — cutting **50% of thunks** and **33%–96% of function calls and environments**.
-
-## Bad
-
-```nix
-builtins.any (x: x > 10) (builtins.filter (x: x > 5) xs)
-builtins.all isValid (builtins.filter (x: x.enable) items)
-```
-
-## Good
+## Before (slow)
 
 ```nix
-builtins.any (x: (x > 5) && (x > 10)) xs
-builtins.all (x: !(x.enable) || (isValid x)) items
+{
+  hasBig = builtins.any (x: x > 10) (builtins.filter (x: x > 5) xs);
+  allValid = builtins.all isValid (builtins.filter (x: x.enable) items);
+}
 ```
 
-## How to fix
+## After (fast)
 
-Run `nixperf lint -fix` or fuse the filter predicate directly into `builtins.any` / `builtins.all`.
+```nix
+{
+  hasBig = builtins.any (x: (x > 5) && (x > 10)) xs;
+  allValid = builtins.all (x: !(x.enable) || (isValid x)) items;
+}
+```
 
-## Related
+## When to ignore / Edge cases
 
-[PERF037](#perf037), [PERF135](#perf135), [PERF136](#perf136)
+- **Short-circuit & error semantics**: Both `&&` and `||` in Nix are short-circuiting, so `pred` is still never evaluated when `cond` is `false`. However, because the fused form stops scanning `xs` as soon as a deciding element is found, it will **not** evaluate `cond` on later elements—which is faster, unless you intentionally relied on `filter` throwing an error on a malformed element later in `xs`.
+- **Shared filtered list**: If the filtered list is reused multiple times via a `let` binding, do not fuse—computing `filter` once and reusing it avoids re-evaluating `cond` (suppress with `# nixperf: ignore[PERF223]` if needed).
+
+## See also
+
+[PERF006](#perf006), [PERF037](#perf037), [PERF135](#perf135), [PERF238](#perf238), [RT031](#rt031)

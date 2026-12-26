@@ -1,31 +1,42 @@
-# PERF188: `concat-lists-of-literal-lists` {#perf188}
+# PERF188 — `builtins.concatLists` on nested literal lists {#perf188}
 
-- **Severity**: `info`
-- **Category**: `memory`
-- **Auto-fix**: Yes (`nixperf lint -fix`)
+| Field | Value |
+| --- | --- |
+| **Rule ID** | `PERF188` |
+| **Slug** | `concat-lists-of-literal-lists` |
+| **Severity** | `info` |
+| **Category** | `memory` |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
+| **Suppress** | `# nixperf: ignore[PERF188]` |
 
-## Problem
+## Why it hurts
 
-Passing a literal list whose elements are all literal lists—such as `builtins.concatLists [ [ a b ] [ c d ] ]`—allocates every inner list, allocates per-element thunks, and calls the `concatLists` primop to build a list that can be written directly as one flat literal.
+Passing a literal list whose elements are all literal lists — such as `builtins.concatLists [ [ a b ] [ c d ] ]` — allocates the outer list array, allocates each inner list array plus thunks for its elements, invokes `builtins.concatLists`, and copies all `Value*` pointers into yet another freshly allocated flat array.
+
+- **C++ Nix**: Writing the flat list literal `[ a b c d ]` directly allocates a single list array with zero intermediate lists or primop calls, eliminating **up to 45% of GC allocations** and **99.3%–100% of thunks and lookups** when evaluated inside a loop or repeated function call.
+- **`iets`**: Avoids permanently retaining the dead outer and inner literal list arrays in worker bump arenas.
+
+## Before (slow)
 
 ```nix
-# Slow: allocates 3 lists and calls concatLists
-builtins.concatLists [ [ a b ] [ c d ] ]
+builtins.concatLists [
+  [ "foo" "bar" ]
+  [ "baz" "qux" ]
+]
 ```
 
-## Fix
-
-Flatten the literal lists into a single list literal:
+## After (fast)
 
 ```nix
-# Fast: single flat list literal with zero intermediate allocations
-[ a b c d ]
+[ "foo" "bar" "baz" "qux" ]
 ```
 
-## Benchmark Evidence
+## When to ignore / Edge cases
 
-Measured with `NIX_SHOW_STATS=1 NIX_COUNT_CALLS=1` subtracting pre-forced input baselines across $n \in \{50, 500, 2000\}$:
+- **Mixed dynamic/literal lists**: `builtins.concatLists [ [ a b ] dynamicList [ c d ] ]` is genuinely useful (and often faster than chained `++`, see [PERF038](#perf038)); `PERF188` only fires when *every* element of the outer literal list is itself a literal list.
+- **Visual grouping in cold top-level definitions**: If nested lists are used solely for visual grouping in a single top-level configuration list (evaluated once), comments inside a flat list are cleaner and faster; otherwise suppress with `# nixperf: ignore[PERF188]`.
 
-- **GC Allocations**: up to `-45.4%` (`0.0%` at `n=50`, `-44.6%` at `n=500`, `-45.4%` at `n=2000`)
-- **Thunks**: `-99.3%` to `-100.0%`
-- **Lookups**: `-98.0%` to `-100.0%`
+## See also
+
+[PERF038](#perf038), [PERF156](#perf156), [PERF172](#perf172), [PERF201](#perf201), [RT002](#rt002)

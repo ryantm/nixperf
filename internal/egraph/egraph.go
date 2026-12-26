@@ -65,23 +65,27 @@ func (n ENode) Key() string {
 
 // ClassData stores lattice / analysis metadata for an E-Class.
 type ClassData struct {
-	HasStringLit   bool
-	StringLit      string
-	HasIntLit      bool
-	IntLit         int64
-	HasBoolLit     bool
-	BoolLit        bool
-	IsEmptyList    bool
-	IsNonEmptyList bool
-	HasListLen     bool
-	ListLen        int
-	IsEmptyAttr    bool
-	IsListExpr     bool
-	IsAttrExpr     bool
-	IsStringExpr   bool
-	IsIntExpr      bool
-	IsBoolExpr     bool
-	IsStrictLam    bool
+	HasStringLit    bool
+	StringLit       string
+	HasIntLit       bool
+	IntLit          int64
+	HasBoolLit      bool
+	BoolLit         bool
+	IsEmptyList     bool
+	IsNonEmptyList  bool
+	HasListLen      bool
+	ListLen         int
+	IsEmptyAttr     bool
+	IsNonEmptyAttr  bool
+	IsListExpr      bool
+	IsAttrExpr      bool
+	IsStringExpr    bool
+	IsIntExpr       bool
+	IsBoolExpr      bool
+	IsStrictLam     bool
+	AllElemsAttrSet bool
+	AllElemsString  bool
+	IsPure          bool
 }
 
 // EClass holds all equivalent E-Nodes in an equivalence class.
@@ -117,7 +121,7 @@ type EGraph struct {
 	OuterScope  map[string]bool // variables shadowed or bound in enclosing scopes
 
 	// Limits to guarantee bounded runtime and memory.
-	MaxNodes int
+	MaxNodes  int
 	NodeCount int
 
 	// Fresh variable counter for capture-avoiding alpha-renaming.
@@ -406,38 +410,81 @@ func (g *EGraph) computeNodeData(n ENode) ClassData {
 		d.HasStringLit = true
 		d.StringLit = n.Label
 		d.IsStringExpr = true
+		d.IsPure = true
 	case OpInt:
 		if v, err := strconv.ParseInt(n.Label, 10, 64); err == nil {
 			d.HasIntLit = true
 			d.IntLit = v
 			d.IsIntExpr = true
 		}
+		d.IsPure = true
+	case OpFloat, OpNull, OpPath:
+		d.IsPure = true
 	case OpBool:
 		d.HasBoolLit = true
 		d.BoolLit = (n.Label == "true")
 		d.IsBoolExpr = true
+		d.IsPure = true
 	case OpList:
 		d.IsListExpr = true
 		d.HasListLen = true
 		d.ListLen = len(n.Children)
+		d.IsPure = true // List literal is already in WHNF (elements are lazy thunks).
 		if len(n.Children) == 0 {
 			d.IsEmptyList = true
 		} else {
 			d.IsNonEmptyList = true
 		}
+		allAttr := true
+		allStr := true
+		for _, ch := range n.Children {
+			cc := g.Class(ch)
+			if cc == nil || !cc.Data.IsAttrExpr {
+				allAttr = false
+			}
+			if cc == nil || !cc.Data.IsStringExpr {
+				allStr = false
+			}
+		}
+		d.AllElemsAttrSet = allAttr
+		d.AllElemsString = allStr
 	case OpAttr:
 		d.IsAttrExpr = true
+		d.IsPure = true // Non-rec attrset literal is already in WHNF (values are lazy thunks).
 		if len(n.Children) == 0 {
 			d.IsEmptyAttr = true
+		} else {
+			d.IsNonEmptyAttr = true
 		}
-	case OpHasAttr, OpHasAttrDyn:
+	case OpHasAttr:
 		d.IsBoolExpr = true
+		if len(n.Children) == 1 {
+			if c := g.Class(n.Children[0]); c != nil && c.Data.IsPure {
+				d.IsPure = true
+			}
+		}
+	case OpHasAttrDyn:
+		d.IsBoolExpr = true
+		if len(n.Children) == 2 {
+			c0, c1 := g.Class(n.Children[0]), g.Class(n.Children[1])
+			if c0 != nil && c1 != nil && c0.Data.IsPure && c1.Data.IsPure && c1.Data.IsStringExpr {
+				d.IsPure = true
+			}
+		}
 	case OpUnary:
 		if n.Label == "!" {
 			d.IsBoolExpr = true
+			if len(n.Children) == 1 {
+				if c := g.Class(n.Children[0]); c != nil && c.Data.IsPure && c.Data.IsBoolExpr {
+					d.IsPure = true
+				}
+			}
 		} else if n.Label == "-" && len(n.Children) == 1 {
 			if c := g.Class(n.Children[0]); c != nil && c.Data.IsIntExpr {
 				d.IsIntExpr = true
+				if c.Data.IsPure {
+					d.IsPure = true
+				}
 			}
 		}
 	case OpBin:
@@ -463,41 +510,91 @@ func (g *EGraph) computeNodeData(n ENode) ClassData {
 				d.HasListLen = true
 				d.ListLen = ld.ListLen + rd.ListLen
 			}
+			d.AllElemsAttrSet = ld.AllElemsAttrSet && rd.AllElemsAttrSet
+			d.AllElemsString = ld.AllElemsString && rd.AllElemsString
+			if ld.IsPure && rd.IsPure && ld.IsListExpr && rd.IsListExpr {
+				d.IsPure = true
+			}
 		case "//":
 			d.IsAttrExpr = true
 			if ld.IsEmptyAttr && rd.IsEmptyAttr {
 				d.IsEmptyAttr = true
 			}
+			if ld.IsNonEmptyAttr || rd.IsNonEmptyAttr {
+				d.IsNonEmptyAttr = true
+			}
+			if ld.IsPure && rd.IsPure && ld.IsAttrExpr && rd.IsAttrExpr {
+				d.IsPure = true
+			}
 		case "+":
 			if ld.IsIntExpr && rd.IsIntExpr {
 				d.IsIntExpr = true
+				if ld.IsPure && rd.IsPure {
+					d.IsPure = true
+				}
 			}
 			if ld.IsStringExpr && rd.IsStringExpr {
 				d.IsStringExpr = true
+				if ld.IsPure && rd.IsPure {
+					d.IsPure = true
+				}
 			}
-		case "-", "*", "/":
+		case "-", "*":
 			if ld.IsIntExpr && rd.IsIntExpr {
 				d.IsIntExpr = true
+				if ld.IsPure && rd.IsPure {
+					d.IsPure = true
+				}
 			}
-		case "&&", "||", "->", "==", "!=", "<", "<=", ">", ">=":
+		case "/":
+			if ld.IsIntExpr && rd.IsIntExpr {
+				d.IsIntExpr = true
+				if ld.IsPure && rd.IsPure && rd.HasIntLit && rd.IntLit != 0 {
+					d.IsPure = true
+				}
+			}
+		case "&&", "||", "->":
 			d.IsBoolExpr = true
+			if ld.IsPure && ld.IsBoolExpr && rd.IsPure && rd.IsBoolExpr {
+				d.IsPure = true
+			}
+		case "==", "!=":
+			d.IsBoolExpr = true
+			if ld.IsPure && rd.IsPure &&
+				((ld.IsIntExpr && rd.IsIntExpr) || (ld.IsStringExpr && rd.IsStringExpr) || (ld.IsBoolExpr && rd.IsBoolExpr)) {
+				d.IsPure = true
+			}
+		case "<", "<=", ">", ">=":
+			d.IsBoolExpr = true
+			if ld.IsPure && rd.IsPure &&
+				((ld.IsIntExpr && rd.IsIntExpr) || (ld.IsStringExpr && rd.IsStringExpr)) {
+				d.IsPure = true
+			}
 		}
 	case OpIf:
 		if len(n.Children) == 3 {
-			tc, ec := g.Class(n.Children[1]), g.Class(n.Children[2])
+			cc, tc, ec := g.Class(n.Children[0]), g.Class(n.Children[1]), g.Class(n.Children[2])
 			if tc != nil && ec != nil {
 				td, ed := tc.Data, ec.Data
 				d.IsListExpr = td.IsListExpr && ed.IsListExpr
-				d.IsNonEmptyList = td.IsNonEmptyList && ed.IsNonEmptyList
-				d.IsEmptyList = td.IsEmptyList && ed.IsEmptyList
 				d.IsAttrExpr = td.IsAttrExpr && ed.IsAttrExpr
-				d.IsEmptyAttr = td.IsEmptyAttr && ed.IsEmptyAttr
 				d.IsStringExpr = td.IsStringExpr && ed.IsStringExpr
 				d.IsIntExpr = td.IsIntExpr && ed.IsIntExpr
 				d.IsBoolExpr = td.IsBoolExpr && ed.IsBoolExpr
-				if td.HasListLen && ed.HasListLen && td.ListLen == ed.ListLen {
-					d.HasListLen = true
-					d.ListLen = td.ListLen
+				d.AllElemsAttrSet = td.AllElemsAttrSet && ed.AllElemsAttrSet
+				d.AllElemsString = td.AllElemsString && ed.AllElemsString
+				// Only propagate value/cardinality/purity facts when condition is pure & boolean
+				// so `length (if (throw "boom") then [ 1 ] else [ 2 ])` never swallows the throw.
+				if cc != nil && cc.Data.IsBoolExpr && cc.Data.IsPure {
+					d.IsNonEmptyList = td.IsNonEmptyList && ed.IsNonEmptyList
+					d.IsEmptyList = td.IsEmptyList && ed.IsEmptyList
+					d.IsEmptyAttr = td.IsEmptyAttr && ed.IsEmptyAttr
+					d.IsNonEmptyAttr = td.IsNonEmptyAttr && ed.IsNonEmptyAttr
+					if td.HasListLen && ed.HasListLen && td.ListLen == ed.ListLen {
+						d.HasListLen = true
+						d.ListLen = td.ListLen
+					}
+					d.IsPure = td.IsPure && ed.IsPure
 				}
 			}
 		}
@@ -505,9 +602,18 @@ func (g *EGraph) computeNodeData(n ENode) ClassData {
 		if len(n.Children) == 2 {
 			if bc := g.Class(n.Children[1]); bc != nil {
 				d = bc.Data
+				// Preserve purity only if bound value is also pure (or unused).
+				if d.IsPure {
+					if vc := g.Class(n.Children[0]); vc == nil || !vc.Data.IsPure {
+						if g.ClassFreeVars(n.Children[1])[n.Label] {
+							d.IsPure = false
+						}
+					}
+				}
 			}
 		}
 	case OpLam:
+		d.IsPure = true // A lambda is already in WHNF.
 		if len(n.Children) == 1 {
 			if g.isStrictIn(n.Children[0], n.Label) {
 				d.IsStrictLam = true
@@ -525,6 +631,12 @@ func (g *EGraph) computeNodeData(n ENode) ClassData {
 						d.IsEmptyList = xc.Data.IsEmptyList
 						d.HasListLen = xc.Data.HasListLen
 						d.ListLen = xc.Data.ListLen
+						if fc := g.Class(args[0]); fc != nil && fc.Data.IsPure && xc.Data.IsPure && xc.Data.IsListExpr {
+							d.IsPure = true
+						}
+					}
+					if g.lamBodyReturnsAttr(args[0]) {
+						d.AllElemsAttrSet = true
 					}
 				}
 			case "reverseList":
@@ -535,6 +647,11 @@ func (g *EGraph) computeNodeData(n ENode) ClassData {
 						d.IsEmptyList = xc.Data.IsEmptyList
 						d.HasListLen = xc.Data.HasListLen
 						d.ListLen = xc.Data.ListLen
+						d.AllElemsAttrSet = xc.Data.AllElemsAttrSet
+						d.AllElemsString = xc.Data.AllElemsString
+						if xc.Data.IsPure && xc.Data.IsListExpr {
+							d.IsPure = true
+						}
 					}
 				}
 			case "sort":
@@ -545,6 +662,8 @@ func (g *EGraph) computeNodeData(n ENode) ClassData {
 						d.IsEmptyList = xc.Data.IsEmptyList
 						d.HasListLen = xc.Data.HasListLen
 						d.ListLen = xc.Data.ListLen
+						d.AllElemsAttrSet = xc.Data.AllElemsAttrSet
+						d.AllElemsString = xc.Data.AllElemsString
 					}
 				}
 			case "unique":
@@ -553,6 +672,8 @@ func (g *EGraph) computeNodeData(n ENode) ClassData {
 					if xc := g.Class(args[0]); xc != nil {
 						d.IsNonEmptyList = xc.Data.IsNonEmptyList
 						d.IsEmptyList = xc.Data.IsEmptyList
+						d.AllElemsAttrSet = xc.Data.AllElemsAttrSet
+						d.AllElemsString = xc.Data.AllElemsString
 					}
 				}
 			case "genList":
@@ -564,20 +685,97 @@ func (g *EGraph) computeNodeData(n ENode) ClassData {
 						d.IsEmptyList = nc.Data.IntLit == 0
 						d.IsNonEmptyList = nc.Data.IntLit > 0
 					}
+					if g.lamBodyReturnsAttr(args[0]) {
+						d.AllElemsAttrSet = true
+					}
 				}
-			case "concatLists", "attrNames", "attrValues", "flatten", "tail":
+			case "attrNames":
+				if len(args) == 1 {
+					d.IsListExpr = true
+					d.AllElemsString = true
+					if xc := g.Class(args[0]); xc != nil && xc.Data.IsPure && xc.Data.IsAttrExpr {
+						d.IsPure = true
+					}
+				}
+			case "tail":
+				if len(args) == 1 {
+					d.IsListExpr = true
+					if xc := g.Class(args[0]); xc != nil {
+						d.AllElemsAttrSet = xc.Data.AllElemsAttrSet
+						d.AllElemsString = xc.Data.AllElemsString
+					}
+				}
+			case "concatLists", "attrValues", "flatten":
 				if len(args) == 1 {
 					d.IsListExpr = true
 				}
-			case "filter", "concatMap", "catAttrs", "optional", "optionals", "mapAttrsToList":
+			case "filter":
+				if len(args) == 2 {
+					d.IsListExpr = true
+					if xc := g.Class(args[1]); xc != nil {
+						d.AllElemsAttrSet = xc.Data.AllElemsAttrSet
+						d.AllElemsString = xc.Data.AllElemsString
+					}
+				}
+			case "optional":
+				if len(args) == 2 {
+					d.IsListExpr = true
+					if vc := g.Class(args[1]); vc != nil {
+						d.AllElemsAttrSet = vc.Data.IsAttrExpr
+						d.AllElemsString = vc.Data.IsStringExpr
+					}
+				}
+			case "optionals":
+				if len(args) == 2 {
+					d.IsListExpr = true
+					if xc := g.Class(args[1]); xc != nil {
+						d.AllElemsAttrSet = xc.Data.AllElemsAttrSet
+						d.AllElemsString = xc.Data.AllElemsString
+					}
+				}
+			case "mapAttrsToList":
+				if len(args) == 2 {
+					d.IsListExpr = true
+					if g.twoArgLamBodyReturnsAttr(args[0]) {
+						d.AllElemsAttrSet = true
+					}
+				}
+			case "concatMap", "catAttrs":
 				if len(args) == 2 {
 					d.IsListExpr = true
 				}
-			case "listToAttrs", "mergeAttrsList":
+			case "listToAttrs":
+				if len(args) == 1 {
+					d.IsAttrExpr = true
+					if xc := g.Class(args[0]); xc != nil {
+						d.IsEmptyAttr = xc.Data.IsEmptyList
+						d.IsNonEmptyAttr = xc.Data.IsNonEmptyList
+					}
+				}
+			case "mergeAttrsList":
 				if len(args) == 1 {
 					d.IsAttrExpr = true
 				}
-			case "mapAttrs", "filterAttrs", "intersectAttrs", "removeAttrs", "groupBy", "partition":
+			case "mapAttrs":
+				if len(args) == 2 {
+					d.IsAttrExpr = true
+					if sc := g.Class(args[1]); sc != nil {
+						d.IsEmptyAttr = sc.Data.IsEmptyAttr
+						d.IsNonEmptyAttr = sc.Data.IsNonEmptyAttr
+						if fc := g.Class(args[0]); fc != nil && fc.Data.IsPure && sc.Data.IsPure && sc.Data.IsAttrExpr {
+							d.IsPure = true
+						}
+					}
+				}
+			case "intersectAttrs":
+				if len(args) == 2 {
+					d.IsAttrExpr = true
+					c0, c1 := g.Class(args[0]), g.Class(args[1])
+					if c0 != nil && c1 != nil && c0.Data.IsPure && c0.Data.IsAttrExpr && c1.Data.IsPure && c1.Data.IsAttrExpr {
+						d.IsPure = true
+					}
+				}
+			case "filterAttrs", "removeAttrs", "groupBy", "partition":
 				if len(args) == 2 {
 					d.IsAttrExpr = true
 				}
@@ -596,6 +794,9 @@ func (g *EGraph) computeNodeData(n ENode) ClassData {
 			case "length":
 				if len(args) == 1 {
 					d.IsIntExpr = true
+					if xc := g.Class(args[0]); xc != nil && xc.Data.IsPure && xc.Data.IsListExpr {
+						d.IsPure = true
+					}
 				}
 			case "count":
 				if len(args) == 2 {
@@ -604,8 +805,19 @@ func (g *EGraph) computeNodeData(n ENode) ClassData {
 			case "isList", "isAttrs", "isString", "isInt", "isBool", "isNull":
 				if len(args) == 1 {
 					d.IsBoolExpr = true
+					if xc := g.Class(args[0]); xc != nil && xc.Data.IsPure {
+						d.IsPure = true
+					}
 				}
-			case "hasAttr", "elem", "any", "all":
+			case "hasAttr":
+				if len(args) == 2 {
+					d.IsBoolExpr = true
+					c0, c1 := g.Class(args[0]), g.Class(args[1])
+					if c0 != nil && c1 != nil && c0.Data.IsPure && c0.Data.IsStringExpr && c1.Data.IsPure && c1.Data.IsAttrExpr {
+						d.IsPure = true
+					}
+				}
+			case "elem", "any", "all":
 				if len(args) == 2 {
 					d.IsBoolExpr = true
 				}
@@ -613,6 +825,149 @@ func (g *EGraph) computeNodeData(n ENode) ClassData {
 		}
 	}
 	return d
+}
+
+// lamBodyReturnsAttr returns true if id contains a 1-arg lambda whose body is statically an attrset.
+func (g *EGraph) lamBodyReturnsAttr(id EClassID) bool {
+	ec := g.Class(id)
+	if ec == nil {
+		return false
+	}
+	for _, n := range ec.Nodes {
+		if n.Op == OpLam && len(n.Children) == 1 {
+			if bc := g.Class(n.Children[0]); bc != nil && bc.Data.IsAttrExpr {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// twoArgLamBodyReturnsAttr returns true if id contains a 2-arg lambda whose body is statically an attrset.
+func (g *EGraph) twoArgLamBodyReturnsAttr(id EClassID) bool {
+	ec := g.Class(id)
+	if ec == nil {
+		return false
+	}
+	for _, l1 := range ec.Nodes {
+		if l1.Op == OpLam && len(l1.Children) == 1 {
+			if g.lamBodyReturnsAttr(l1.Children[0]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isPurePredicate returns true if predClass contains a 1-arg lambda whose body cannot
+// execute throw/abort/assert or unknown function calls (so fusing filter into short-circuiting
+// any/all cannot swallow an error from a throwing predicate on later elements).
+func (g *EGraph) isPurePredicate(predClass EClassID) bool {
+	ec := g.Class(predClass)
+	if ec == nil {
+		return false
+	}
+	for _, n := range ec.Nodes {
+		if n.Op == OpLam && len(n.Children) == 1 {
+			params := map[string]bool{n.Label: true}
+			visited := make(map[EClassID]bool)
+			if g.isPurePredicateBody(n.Children[0], params, visited, 0) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (g *EGraph) isPurePredicateBody(id EClassID, pureParams map[string]bool, visited map[EClassID]bool, depth int) bool {
+	if depth > 24 || id == InvalidClass || visited[id] {
+		return false
+	}
+	id = g.Find(id)
+	ec := g.classes[id]
+	if ec == nil {
+		return false
+	}
+	if ec.Data.IsPure {
+		return true
+	}
+	visited[id] = true
+	defer delete(visited, id)
+
+	for _, n := range ec.Nodes {
+		switch n.Op {
+		case OpInt, OpFloat, OpString, OpBool, OpNull, OpPath:
+			return true
+		case OpIdent:
+			if pureParams[n.Label] {
+				return true
+			}
+		case OpHasAttr:
+			if len(n.Children) == 1 && g.isPurePredicateBody(n.Children[0], pureParams, visited, depth+1) {
+				return true
+			}
+		case OpHasAttrDyn:
+			if len(n.Children) == 2 &&
+				g.isPurePredicateBody(n.Children[0], pureParams, visited, depth+1) &&
+				g.isPurePredicateBody(n.Children[1], pureParams, visited, depth+1) {
+				return true
+			}
+		case OpUnary:
+			if len(n.Children) == 1 && (n.Label == "!" || n.Label == "-") &&
+				g.isPurePredicateBody(n.Children[0], pureParams, visited, depth+1) {
+				return true
+			}
+		case OpBin:
+			if len(n.Children) == 2 {
+				switch n.Label {
+				case "==", "!=", "<", "<=", ">", ">=", "&&", "||", "->", "+", "-", "*", "++", "//":
+					if g.isPurePredicateBody(n.Children[0], pureParams, visited, depth+1) &&
+						g.isPurePredicateBody(n.Children[1], pureParams, visited, depth+1) {
+						return true
+					}
+				case "/":
+					if rc := g.Class(n.Children[1]); rc != nil && rc.Data.HasIntLit && rc.Data.IntLit != 0 &&
+						g.isPurePredicateBody(n.Children[0], pureParams, visited, depth+1) {
+						return true
+					}
+				}
+			}
+		case OpIf:
+			if len(n.Children) == 3 &&
+				g.isPurePredicateBody(n.Children[0], pureParams, visited, depth+1) &&
+				g.isPurePredicateBody(n.Children[1], pureParams, visited, depth+1) &&
+				g.isPurePredicateBody(n.Children[2], pureParams, visited, depth+1) {
+				return true
+			}
+		case OpLet:
+			if len(n.Children) == 2 && g.isPurePredicateBody(n.Children[0], pureParams, visited, depth+1) {
+				nextParams := copyBoolMap(pureParams)
+				nextParams[n.Label] = true
+				if g.isPurePredicateBody(n.Children[1], nextParams, visited, depth+1) {
+					return true
+				}
+			}
+		case OpList, OpAttr:
+			return true
+		case OpApp:
+			if fnName, args := g.decomposeAppSimple(n); fnName != "" {
+				switch fnName {
+				case "isList", "isAttrs", "isString", "isInt", "isBool", "isNull",
+					"length", "attrNames", "attrValues", "toString":
+					if len(args) == 1 && g.isPurePredicateBody(args[0], pureParams, visited, depth+1) {
+						return true
+					}
+				case "hasAttr", "elem":
+					if len(args) == 2 &&
+						g.isPurePredicateBody(args[0], pureParams, visited, depth+1) &&
+						g.isPurePredicateBody(args[1], pureParams, visited, depth+1) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 // isStrictIn returns true if evaluating e-class `id` to WHNF is guaranteed to force `param` to WHNF
@@ -797,12 +1152,16 @@ func mergeClassData(a, b ClassData) ClassData {
 	out.IsEmptyList = a.IsEmptyList || b.IsEmptyList
 	out.IsNonEmptyList = a.IsNonEmptyList || b.IsNonEmptyList
 	out.IsEmptyAttr = a.IsEmptyAttr || b.IsEmptyAttr
+	out.IsNonEmptyAttr = a.IsNonEmptyAttr || b.IsNonEmptyAttr
 	out.IsListExpr = a.IsListExpr || b.IsListExpr
 	out.IsAttrExpr = a.IsAttrExpr || b.IsAttrExpr
 	out.IsStringExpr = a.IsStringExpr || b.IsStringExpr
 	out.IsIntExpr = a.IsIntExpr || b.IsIntExpr
 	out.IsBoolExpr = a.IsBoolExpr || b.IsBoolExpr
 	out.IsStrictLam = a.IsStrictLam || b.IsStrictLam
+	out.AllElemsAttrSet = a.AllElemsAttrSet || b.AllElemsAttrSet
+	out.AllElemsString = a.AllElemsString || b.AllElemsString
+	out.IsPure = a.IsPure || b.IsPure
 	return out
 }
 

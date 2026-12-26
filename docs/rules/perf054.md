@@ -1,42 +1,53 @@
-# PERF054: Redundant O(n^2) `lib.unique` on an already-unique list (`attrNames` or nested `unique`) {#perf054}
+# PERF054 — Redundant O(n^2) `lib.unique` on an already-unique list (`attrNames` or nested `unique`) {#perf054}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF054` |
-| **Slug** | `redundant-unique` |
+| **Rule ID** | `PERF054` (`redundant-unique`) |
 | **Severity** | `warning` |
 | **Category** | `complexity` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `iets-amplified` (C++ Nix & `iets`) |
 | **Suppress** | `# nixperf: ignore[PERF054]` |
 
-## Overview
+## Why it hurts
 
-Wrapping `builtins.attrNames s` or another `lib.unique` call in `lib.unique` performs a quadratic no-op over elements that are already guaranteed duplicate-free.
-
-## Why this is slow
-
-`lib.unique` is implemented in pure Nix as `builtins.foldl' (acc: e: if builtins.elem e acc then acc else acc ++ [ e ]) [ ]`, which runs in O(n^2) time and O(n^2) list-concat allocations. Because Nix attribute sets cannot hold duplicate keys, `builtins.attrNames s` is already sorted and strictly unique; likewise `lib.unique` is idempotent.
-
-**Evaluation impact:** Measured across n=5..500: **63%–87% less GC allocation** (7.6x less memory at n=500) and **up to 82% fewer thunks**.
-
-## Bad
+`lib.unique` in `nixpkgs/lib` is implemented in pure Nix as:
 
 ```nix
-lib.unique (builtins.attrNames cfg.datasets)
-lib.unique (lib.unique items)
+builtins.foldl' (acc: e: if builtins.elem e acc then acc else acc ++ [ e ]) [ ]
 ```
 
-## Good
+Because Nix attribute sets cannot hold duplicate keys, `builtins.attrNames s` is already sorted and strictly duplicate-free; likewise `lib.unique` is idempotent (`lib.unique (lib.unique xs) == lib.unique xs`). Wrapping either in `lib.unique` pays O(N^2) time and memory for an exact no-op.
+
+- **C++ Nix:** Runs `N * (N - 1) / 2` `builtins.elem` comparisons and allocates `N` progressively larger `acc ++ [ e ]` list copies (O(N^2) `Value*` pointers) on the Boehm GC heap, burning CPU and GC cycles to return the identical elements in identical order.
+- **`iets`:** All `N` intermediate growing list arrays (O(N^2) pointers) remain permanently allocated in `iets`'s bump-allocated worker arena with no mid-eval reclamation.
+
+Measured across `n = 5..500`: **63%–87% fewer GC allocations** (7.6x less memory at `n = 500`) and **up to 82% fewer thunks**. Occurs in `nixpkgs` (e.g., `sanoid.nix`).
+
+## Before (slow)
 
 ```nix
-builtins.attrNames cfg.datasets
-lib.unique items
+{
+  datasets = lib.unique (builtins.attrNames cfg.datasets);
+  deduped = lib.unique (lib.unique items);
+}
 ```
 
-## How to fix
+## After (fast)
 
-Remove the redundant outer `lib.unique` call. Safe deterministic rewrite via `nixperf lint -fix`.
+```nix
+{
+  datasets = builtins.attrNames cfg.datasets;
+  deduped = lib.unique items;
+}
+```
 
-## Related
+## When to ignore / Edge cases
 
-[PERF055](#perf055)
+- **Order and laziness:** `lib.unique (builtins.attrNames s)` preserves the exact sorted order of `builtins.attrNames s`. Removing it changes nothing about output order or values.
+- **Uniqueness of `attrValues`:** Note that `builtins.attrValues s` *can* contain duplicate values (different keys mapping to the same value), so `lib.unique (builtins.attrValues s)` is **not** redundant and is not flagged by this rule.
+- Suppress exceptions with `# nixperf: ignore[PERF054]`.
+
+## See also
+
+[PERF055](#perf055), [PERF060](#perf060), [PERF071](#perf071), [RT002](#rt002), [RT031](#rt031)

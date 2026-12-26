@@ -287,11 +287,11 @@ func FormatFirefoxProfiler(r *ProfileResult) (string, error) {
 		switch sc {
 		case "user":
 			return 1
-		case "store":
+		case "store", "nixpkgs", "flake":
 			return 2
 		case "expr":
 			return 3
-		case "internal":
+		case "internal", "runtime":
 			return 4
 		default:
 			return 0

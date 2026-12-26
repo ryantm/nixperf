@@ -1251,29 +1251,70 @@ func TestDeterministicAutoFixesPreserveNixSemantics(t *testing.T) {
 		return strings.TrimSpace(string(out))
 	}
 
+	// liftMockLibToFormal rewrites self-contained test harnesses `let lib = { ... }; rest... in body`
+	// into `({ lib }: let rest... in body) (let lib = { ... }; in { inherit lib; })` so `lib` is passed
+	// as a standard Nixpkgs `{ lib }:` formal parameter rather than a shadowed local `let lib = { ... };`.
+	liftMockLibToFormal := func(expr string) string {
+		f := nixparse.ParseBytes("harness.nix", []byte(expr))
+		le, ok := nixparse.UnwrapParen(f.Root).(*nixparse.LetExpr)
+		if !ok || len(le.Bindings) == 0 {
+			return expr
+		}
+		libIdx := -1
+		var libValSrc string
+		for i, b := range le.Bindings {
+			if ab, ok := b.(*nixparse.AttrBinding); ok && len(ab.Path) == 1 && !ab.Path[0].IsDynamic && ab.Path[0].Static == "lib" {
+				if _, isAS := nixparse.UnwrapParen(ab.Value).(*nixparse.AttrSetExpr); isAS {
+					libIdx = i
+					libValSrc = f.Slice(ab.Value.GetSpan())
+					break
+				}
+			}
+		}
+		if libIdx < 0 {
+			return expr
+		}
+		bodySrc := f.Slice(le.Body.GetSpan())
+		var inner string
+		if len(le.Bindings) == 1 {
+			inner = bodySrc
+		} else {
+			var rest []string
+			for i, b := range le.Bindings {
+				if i == libIdx {
+					continue
+				}
+				rest = append(rest, strings.TrimSpace(f.Slice(b.GetSpan())))
+			}
+			inner = fmt.Sprintf("let %s in %s", strings.Join(rest, " "), bodySrc)
+		}
+		return fmt.Sprintf("({ lib }: %s) (let lib = %s; in { inherit lib; })", inner, libValSrc)
+	}
+
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			diags := lintString(t, tc.expr)
+			expr := liftMockLibToFormal(tc.expr)
+			diags := lintString(t, expr)
 			if !hasRule(diags, tc.rule) {
-				t.Fatalf("expected rule %s on %q", tc.rule, tc.expr)
+				t.Fatalf("expected rule %s on %q", tc.rule, expr)
 			}
-			fixed, applied, _ := ApplyFixes([]byte(tc.expr), diags, tc.includeUnsafe)
+			fixed, applied, _ := ApplyFixes([]byte(expr), diags, tc.includeUnsafe)
 			if applied == 0 {
 				t.Fatalf("expected deterministic fix to be applied for %s", tc.rule)
 			}
 			// Re-parse and ensure rule is resolved.
 			afterDiags := lintString(t, string(fixed))
 			if hasRule(afterDiags, tc.rule) {
-				t.Fatalf("rule %s still triggered after fix!\nbefore: %s\nafter:  %s", tc.rule, tc.expr, string(fixed))
+				t.Fatalf("rule %s still triggered after fix!\nbefore: %s\nafter:  %s", tc.rule, expr, string(fixed))
 			}
 			// Prove semantic equivalence with real Nix evaluator!
-			beforeVal := evalJSON(t, tc.expr)
+			beforeVal := evalJSON(t, expr)
 			afterVal := evalJSON(t, string(fixed))
 			if beforeVal != afterVal {
 				t.Fatalf("semantic mismatch after fix!\nbefore (%s): %s\nafter  (%s): %s",
-					tc.expr, beforeVal, string(fixed), afterVal)
+					expr, beforeVal, string(fixed), afterVal)
 			}
-			t.Logf("verified %s: %q -> %q == %s", tc.rule, tc.expr, string(fixed), afterVal)
+			t.Logf("verified %s: %q -> %q == %s", tc.rule, expr, string(fixed), afterVal)
 		})
 	}
 }
@@ -1612,12 +1653,15 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 		t.Errorf("unexpected PERF092 on buildLayeredImage: %+v", diags)
 	}
 
-	// PERF093: leaveDotGit / fetchSubmodules
+	// PERF093: leaveDotGit = true (fetchSubmodules = true is not flagged by default)
 	if diags := lintString(t, `fetchFromGitHub { owner = "o"; repo = "r"; rev = "v1"; leaveDotGit = true; }`); !hasRule(diags, "PERF093") {
 		t.Errorf("expected PERF093 on leaveDotGit = true")
 	}
-	if diags := lintString(t, `fetchFromGitHub { owner = "o"; repo = "r"; rev = "v1"; fetchSubmodules = true; }`); !hasRule(diags, "PERF093") {
-		t.Errorf("expected PERF093 on fetchSubmodules = true")
+	if diags := lintString(t, `fetchFromGitHub { owner = "o"; repo = "r"; rev = "v1"; leaveDotGit = true; postFetch = "rm -rf $out/.git"; }`); hasRule(diags, "PERF093") {
+		t.Errorf("unexpected PERF093 when postFetch strips .git: %+v", diags)
+	}
+	if diags := lintString(t, `fetchFromGitHub { owner = "o"; repo = "r"; rev = "v1"; fetchSubmodules = true; }`); hasRule(diags, "PERF093") {
+		t.Errorf("unexpected PERF093 on fetchSubmodules = true: %+v", diags)
 	}
 	if diags := lintString(t, `fetchFromGitHub { owner = "o"; repo = "r"; rev = "v1"; fetchSubmodules = false; }`); hasRule(diags, "PERF093") {
 		t.Errorf("unexpected PERF093 on fetchSubmodules = false: %+v", diags)
@@ -2422,8 +2466,8 @@ func TestFlakeLockDuplicateNixpkgsAndCrossFileGraph(t *testing.T) {
 	// PERF079: cross-file repeated `import nixpkgs` and parameterized local imports
 	dir2 := t.TempDir()
 	files := map[string]string{
-		"a.nix":   `let pkgs = import <nixpkgs> {}; h = import ./helper.nix { inherit pkgs; }; in h`,
-		"b.nix":   `let pkgs = import <nixpkgs> {}; h1 = import ./helper.nix { inherit pkgs; }; h2 = import ./helper.nix { inherit pkgs; }; in [ h1 h2 ]`,
+		"a.nix":      `let pkgs = import <nixpkgs> {}; h = import ./helper.nix { inherit pkgs; }; in h`,
+		"b.nix":      `let pkgs = import <nixpkgs> {}; h1 = import ./helper.nix { inherit pkgs; }; h2 = import ./helper.nix { inherit pkgs; }; in [ h1 h2 ]`,
 		"helper.nix": `{ pkgs }: pkgs.hello`,
 	}
 	for name, content := range files {
@@ -2789,5 +2833,246 @@ in {
 }`
 	if diags := lintString(t, modGood); hasRule(diags, "PERF242") {
 		t.Errorf("unexpected PERF242 when readDir is only used lazily inside mkIf config: %+v", diags)
+	}
+}
+
+func TestWave10SoundnessAndPrecisionCalibration(t *testing.T) {
+	// P0.1: Lexical & `with` shadowing safety
+	shadowedCases := []struct {
+		name string
+		rule string
+		src  string
+	}{
+		{"PERF076_map_let", "PERF076", `let map = f: xs: [ 999 ]; in map (x: x) [ 1 2 3 ]`},
+		{"PERF120_lib_let", "PERF120", `let lib = { singleton = x: [ x x ]; }; in lib.singleton 1`},
+		{"PERF120_lib_with", "PERF120", `with { lib = { singleton = x: [ x x ]; }; }; lib.singleton 1`},
+		{"PERF009_elem_let", "PERF009", `let elem = a: b: false; in elem "a" (builtins.attrNames { a = 1; })`},
+		{"PERF098_forEach_lib_let", "PERF098", `let lib = { forEach = xs: f: [ 99 ]; }; in lib.forEach [ 1 2 ] (x: x + 1)`},
+		{"PERF098_forEach_local_nsd", "PERF098", `{ lib }: let forEach = pre: l: lib.concatMapStrings (x: pre + x) l; in forEach "  k: " [ "a" ]`},
+		{"PERF152_replicate_local", "PERF152", `{ lib }: let replicate = n: c: lib.concatStrings (builtins.genList (_: c) n); in replicate 4 " "`},
+		{"PERF136_filter_let", "PERF136", `let filter = p: xs: [ 42 ]; in filter (x: x > 1) (filter (x: x < 5) [ 1 2 3 ])`},
+		{"PERF006_filter_with", "PERF006", `with { filter = p: xs: [ ]; }; builtins.length (filter (x: x > 0) [ 1 2 ]) > 0`},
+	}
+	for _, tc := range shadowedCases {
+		t.Run("shadow_"+tc.name, func(t *testing.T) {
+			diags := lintString(t, tc.src)
+			if hasRule(diags, tc.rule) {
+				t.Errorf("shadowed call must NOT trigger %s: %+v", tc.rule, diags)
+			}
+		})
+	}
+	// Standard `let lib = pkgs.lib;` and `inherit (lib) forEach;` MUST still be recognized (NOT shadowed).
+	if diags := lintString(t, `{ pkgs }: let lib = pkgs.lib; in lib.singleton 1`); !hasRule(diags, "PERF120") {
+		t.Errorf("expected PERF120 through standard `let lib = pkgs.lib;` alias")
+	}
+	if diags := lintString(t, `{ lib }: let inherit (lib) forEach; in forEach [ 1 2 ] (x: x + 1)`); !hasRule(diags, "PERF098") {
+		t.Errorf("expected PERF098 through standard `inherit (lib) forEach;` alias")
+	}
+
+	// P0.2: Proper unescaping of double-quoted & indented `''...''` strings in auto-fixes
+	strFixCases := []struct {
+		name string
+		rule string
+		src  string
+		want string
+	}{
+		{
+			name: "PERF159_escaped_quote",
+			rule: "PERF159",
+			src:  `{ lib }: builtins.map (s: lib.hasPrefix "\"" s && s != "") xs`,
+			want: `{ lib }: builtins.map (s: builtins.substring 0 1 s == "\"" && s != "") xs`,
+		},
+		{
+			name: "PERF164_escaped_quote",
+			rule: "PERF164",
+			src:  `{ lib }: builtins.map (s: lib.hasSuffix "\"" s && s != "") xs`,
+			want: `{ lib }: builtins.map (s: builtins.match ".*\"" s != null && s != "") xs`,
+		},
+		{
+			name: "PERF146_backslash_and_tab",
+			rule: "PERF146",
+			src:  `{ lib }: lib.stringToCharacters "\\a\t"`,
+			want: `{ lib }: [ "\\" "a" "\t" ]`,
+		},
+		{
+			name: "PERF173_indented_replaceStrings",
+			rule: "PERF173",
+			src:  "{ lib }: builtins.replaceStrings [ \"\\n\" ] [ \"\" ] ''\n    a\n    b\n  ''",
+			want: `{ lib }: "ab"`,
+		},
+		{
+			name: "PERF161_indented_optionalString",
+			rule: "PERF161",
+			src:  "{ lib, flag }: lib.optionalString flag ''\n  foo\n'' + lib.optionalString flag ''\n  bar\n''",
+			want: `{ lib, flag }: lib.optionalString flag "foo\nbar\n"`,
+		},
+	}
+	for _, tc := range strFixCases {
+		t.Run(tc.name, func(t *testing.T) {
+			diags := lintString(t, tc.src)
+			if !hasRule(diags, tc.rule) {
+				t.Fatalf("expected %s on %q, got %+v", tc.rule, tc.src, diags)
+			}
+			fixed, applied, _ := ApplyFixes([]byte(tc.src), diags, false)
+			if applied == 0 {
+				t.Fatalf("expected Safe fix for %s", tc.rule)
+			}
+			if string(fixed) != tc.want {
+				t.Errorf("%s fix mismatch:\n got: %s\nwant: %s", tc.rule, string(fixed), tc.want)
+			}
+		})
+	}
+
+	// P0.3: PERF002 must NOT emit `lib.mergeAttrsList` fix when `lib` is not in scope
+	diagsNoLib := lintString(t, `{ pkgs }: let inherit (pkgs.lib) foldl' mergeAttrs; in foldl' mergeAttrs {} xs`)
+	if !hasRule(diagsNoLib, "PERF002") {
+		t.Fatalf("expected PERF002 advisory even without `lib` in scope")
+	}
+	for _, d := range diagsNoLib {
+		if d.RuleID == "PERF002" && d.Fix != nil {
+			t.Errorf("PERF002 must NOT emit a Fix referencing undefined `lib`: %+v", d.Fix)
+		}
+	}
+
+	// P0.4: Empty-attrset laziness safety (`PERF031`, `PERF032`, `PERF066`, `PERF166`)
+	lazyThrowCases := []string{
+		`{ lib, emptyAttrs }: lib.filterAttrs (k: _: builtins.hasAttr k (throw "boom")) emptyAttrs`,
+		`{ lib, emptyAttrs }: lib.filterAttrs (k: _: !(builtins.hasAttr k (throw "boom"))) emptyAttrs`,
+		`{ lib, emptyAttrs }: lib.overrideExisting emptyAttrs (throw "boom")`,
+	}
+	for _, src := range lazyThrowCases {
+		diags := lintString(t, src)
+		fixed, applied, _ := ApplyFixes([]byte(src), diags, false)
+		if applied != 0 || string(fixed) != src {
+			t.Errorf("must NOT auto-fix throwing rhs on potentially empty attrset:\n orig: %s\nfixed: %s", src, string(fixed))
+		}
+	}
+
+	// P1: Precision calibration checks
+	// PERF018: skip leaf metadata `with` namespaces inside outer `with`
+	if diags := lintString(t, `{ lib }: with lib; { meta = { licenses = with lib.licenses; [ mit ]; maintainers = with maintainers; [ alice ]; }; type = with types; nullOr str; }`); hasRule(diags, "PERF018") {
+		t.Errorf("unexpected PERF018 on leaf metadata with scopes: %+v", diags)
+	}
+	// PERF014: exact `<nixpkgs>` only, skip `<nixpkgs/...>` subpaths and formal defaults
+	if diags := lintString(t, `xs: map (x: import <nixpkgs/nixos/modules/testing/test-instrumentation.nix> x) xs`); hasRule(diags, "PERF014") {
+		t.Errorf("unexpected PERF014 on <nixpkgs/...> subpath: %+v", diags)
+	}
+	if diags := lintString(t, `{ pkgs ? import <nixpkgs> {} }: pkgs`); hasRule(diags, "PERF014") {
+		t.Errorf("unexpected PERF014 on formal default: %+v", diags)
+	}
+	// PERF090: skip dontBuild = true and stdenvNoCC
+	if diags := lintString(t, `{ stdenv }: stdenv.mkDerivation { pname = "x"; version = "1"; dontUnpack = true; dontBuild = true; installPhase = "true"; }`); hasRule(diags, "PERF090") {
+		t.Errorf("unexpected PERF090 when dontBuild = true: %+v", diags)
+	}
+	if diags := lintString(t, `{ stdenvNoCC }: stdenvNoCC.mkDerivation { pname = "x"; version = "1"; dontUnpack = true; installPhase = "true"; }`); hasRule(diags, "PERF090") {
+		t.Errorf("unexpected PERF090 on stdenvNoCC: %+v", diags)
+	}
+	// PERF104: skip top-level file lambdas and finalAttrs lambdas
+	if diags := lintString(t, `{ stdenv, arch }: stdenv.mkDerivation (finalAttrs: { name = "x"; f = { x86 = 1; arm = 2; }.${arch}; })`); hasRule(diags, "PERF104") {
+		t.Errorf("unexpected PERF104 in finalAttrs lambda: %+v", diags)
+	}
+	// PERF023: exclude optional-dependencies
+	if diags := lintString(t, `{ lib, finalAttrs }: lib.flatten (builtins.attrValues finalAttrs.passthru.optional-dependencies)`); hasRule(diags, "PERF023") {
+		t.Errorf("unexpected PERF023 on optional-dependencies: %+v", diags)
+	}
+	// PERF081: skip formal default `system ? builtins.currentSystem`
+	if diags := lintString(t, `{ system ? builtins.currentSystem }: system`); hasRule(diags, "PERF081") {
+		t.Errorf("unexpected PERF081 on formal default system ? builtins.currentSystem: %+v", diags)
+	}
+	if diags := lintString(t, `let s = builtins.currentSystem; in s`); !hasRule(diags, "PERF081") {
+		t.Errorf("expected PERF081 on unconditional builtins.currentSystem")
+	}
+	// PERF123: count flags per wrapProgram invocation
+	multiWrap := "''\nwrapProgram $out/bin/a --prefix PATH : x --prefix PATH : y\nwrapProgram $out/bin/b --prefix PATH : z --prefix PATH : w\n''"
+	if diags := lintString(t, multiWrap); hasRule(diags, "PERF123") {
+		t.Errorf("unexpected PERF123 across separate wrapProgram invocations: %+v", diags)
+	}
+	// PERF016: skip `src = ./.;` inside cleanSourceWith / fileset.toSource
+	if diags := lintString(t, `{ lib }: lib.cleanSourceWith { src = ./.; filter = p: t: true; }`); hasRule(diags, "PERF016") {
+		t.Errorf("unexpected PERF016 inside cleanSourceWith: %+v", diags)
+	}
+	// PERF004: skip tiny literal lists (len <= 3)
+	if diags := lintString(t, `{ lib }: builtins.foldl' lib.recursiveUpdate {} [ a b c ]`); hasRule(diags, "PERF004") {
+		t.Errorf("unexpected PERF004 on 3-element literal list: %+v", diags)
+	}
+	if diags := lintString(t, `{ lib }: builtins.foldl' lib.recursiveUpdate {} [ a b c d ]`); !hasRule(diags, "PERF004") {
+		t.Errorf("expected PERF004 on 4-element literal list")
+	}
+	// PERF229: track lexical binding scope (separate lambdas with same param name `value:`)
+	if diags := lintString(t, `[ (value: builtins.fromJSON value) (value: builtins.fromJSON value) ]`); hasRule(diags, "PERF229") {
+		t.Errorf("unexpected PERF229 across distinct lambda parameter scopes: %+v", diags)
+	}
+	// PERF021: constant-path `import ./const.nix` is memoized by Nix
+	if diags := lintString(t, `xs: builtins.map (x: import ./const.nix) xs`); hasRule(diags, "PERF021") {
+		t.Errorf("unexpected PERF021 on memoized constant-path import: %+v", diags)
+	}
+	// PERF070: also detect types.attrsOf types.str
+	if diags := lintString(t, `{ lib }: lib.types.attrsOf lib.types.str`); !hasRule(diags, "PERF070") {
+		t.Errorf("expected PERF070 on lib.types.attrsOf lib.types.str")
+	}
+
+	// P1: PERF079 cross-file precision (subpaths, formal defaults, different args)
+	dir79 := t.TempDir()
+	files79 := map[string]string{
+		"a.nix":       `{ pkgs ? import <nixpkgs> {} }: import ./factory.nix { v = "1"; }`,
+		"b.nix":       `{ pkgs ? import <nixpkgs> {} }: import ./factory.nix { v = "2"; }`,
+		"c.nix":       `import <nixpkgs/lib> {}`,
+		"d.nix":       `import <nixpkgs/nixos> {}`,
+		"e.nix":       `import ./factory.nix { v = "3"; }`,
+		"factory.nix": `{ v }: v`,
+	}
+	for name, body := range files79 {
+		if err := os.WriteFile(filepath.Join(dir79, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res79, err := RunPaths([]string{dir79}, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasRule(res79.Diagnostics, "PERF079") {
+		t.Errorf("unexpected PERF079 on subpaths/formal-defaults/different-args: %+v", res79.Diagnostics)
+	}
+
+	// P2: Metadata & comment hygiene
+	if m, ok := LookupRule("PERF058"); !ok || !m.AutoFixable {
+		t.Errorf("PERF058 AutoFixable should be true, got %+v", m)
+	}
+	if m, ok := LookupRule("PERF233"); !ok || !m.AutoFixable {
+		t.Errorf("PERF233 AutoFixable should be true, got %+v", m)
+	}
+	if m, ok := LookupRule("PERF078"); !ok || m.AutoFixable {
+		t.Errorf("PERF078 AutoFixable MUST remain false, got %+v", m)
+	}
+	if m, ok := LookupRule("PERF222"); !ok || m.Category != "complexity" {
+		t.Errorf("PERF222 Category should be complexity, got %+v", m)
+	}
+	if m, ok := LookupRule("PERF196"); !ok || m.Severity != SeverityInfo {
+		t.Errorf("PERF196 Severity should be info, got %+v", m)
+	}
+	// PERF043 must fire cleanly on its own BadExample
+	if m, ok := LookupRule("PERF043"); !ok || !hasRule(lintString(t, m.BadExample), "PERF043") {
+		t.Errorf("PERF043 must fire on its own BadExample %q", m.BadExample)
+	}
+	// Inline comment preservation: PERF038, PERF175, PERF069, PERF239 must skip auto-fix when comments sit inside span
+	commentFixCases := []struct {
+		rule string
+		src  string
+	}{
+		{"PERF038", "a ++ b ++ c ++\n# keep comment\nd ++ e ++ f ++ g"},
+		{"PERF175", "{ lib, c }: lib.optionalString c \"a\" +\n# keep comment\nlib.optionalString (!c) \"b\""},
+		{"PERF069", "{ lib, xs }: lib.pipe xs [\n# keep comment\n  (x: x + 1)\n]"},
+		{"PERF239", "{ lib, xs }: lib.pipe xs [\n# keep comment\n  (builtins.map (y: y + 1))\n  lib.reverseList\n  (builtins.filter (x: x > 4))\n  builtins.length\n] > 0"},
+	}
+	for _, tc := range commentFixCases {
+		diags := lintString(t, tc.src)
+		if !hasRule(diags, tc.rule) {
+			t.Errorf("expected advisory %s on commented span %q", tc.rule, tc.src)
+		}
+		for _, d := range diags {
+			if d.RuleID == tc.rule && d.Fix != nil {
+				t.Errorf("%s must skip auto-fix when inline comments exist inside replaced span", tc.rule)
+			}
+		}
 	}
 }

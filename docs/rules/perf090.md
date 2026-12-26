@@ -1,23 +1,21 @@
-# PERF090: `mkDerivation` with `dontUnpack`/`src = null` and `installPhase` still runs configure/build phases {#perf090}
+# PERF090 — `mkDerivation` with `dontUnpack`/`src = null` and `installPhase` still runs configure/build phases {#perf090}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF090` |
-| **Slug** | `mkderivation-missing-skip-phases` |
+| **Rule ID** | `PERF090` (`mkderivation-missing-skip-phases`) |
 | **Severity** | `info` |
 | **Category** | `build` |
-| **Auto-Fixable** | No |
+| **Auto-fixable** | No |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF090]` |
 
-## Overview
+## Why it hurts
 
-Wrapper derivations using `stdenv.mkDerivation` with `dontUnpack = true;` (or `src = null;`) and only an `installPhase` still run `configurePhase` and `buildPhase` setup hooks unless `dontConfigure = true; dontBuild = true;` (or an explicit `phases` list) is set, and pull in a full C compiler toolchain unless `stdenvNoCC.mkDerivation` is used.
+In Nixpkgs' generic builder (`stdenv/generic/setup.sh`), setting `dontUnpack = true` or `src = null` with a custom `installPhase` does **not** automatically skip `configurePhase` or `buildPhase`. Unless `dontConfigure = true; dontBuild = true;` (or an explicit `phases = [ "installPhase" "fixupPhase" ];`) is set, the builder still dispatches configure/build phase hooks, probes for Makefiles, and runs `preConfigure`/`postBuild` shell logic.
 
-## Why this is slow
+Additionally, using full `stdenv.mkDerivation` for pure wrapper or script-only derivations pulls the C compiler toolchain (`gcc`/`clang`, `bintools`, `glibc`) into the build-time closure, adding both evaluation-time `derivationStrict` input graph work (in C++ Nix and `iets`) and unnecessary build-time setup overhead compared to `stdenvNoCC.mkDerivation`.
 
-Skipping unused phases avoids shell hook execution during builds, and switching from `stdenv.mkDerivation` to `stdenvNoCC.mkDerivation` eliminates unnecessary C compiler dependencies from the build closure.
-
-## Bad
+## Before (slow)
 
 ```nix
 stdenv.mkDerivation {
@@ -31,7 +29,7 @@ stdenv.mkDerivation {
 }
 ```
 
-## Good
+## After (fast)
 
 ```nix
 stdenvNoCC.mkDerivation {
@@ -47,10 +45,12 @@ stdenvNoCC.mkDerivation {
 }
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Add `dontConfigure = true; dontBuild = true;` (or specify `phases = [ "installPhase" "fixupPhase" ];`) and switch to `stdenvNoCC.mkDerivation` when no compiler is needed.
+- **`stdenvNoCC` already in use**: In Nixpkgs (~30% of hits), `stdenvNoCC.mkDerivation` is already used—no C compiler is pulled in, so only adding `dontConfigure = true; dontBuild = true;` (if missing) applies.
+- **Setup hooks that rely on `configurePhase`/`buildPhase`**: Some language builders (e.g. `buildPythonApplication`, or hooks injected via `nativeBuildInputs`) hook into `configurePhase` or `buildPhase` even when `dontUnpack = true`. Verify hooks aren't skipped before disabling phases.
+- Suppress with `# nixperf: ignore[PERF090]`.
 
-## Related
+## See also
 
-[PERF022](#perf022), [PERF089](#perf089), [PERF091](#perf091)
+[PERF022](#perf022), [PERF089](#perf089), [PERF091](#perf091), [RT021](#rt021)

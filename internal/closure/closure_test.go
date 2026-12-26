@@ -583,3 +583,113 @@ func TestInspectOfflineAndErrorCases(t *testing.T) {
 		t.Fatalf("Inspect(DrvPaths) failed: rep=%+v err=%v", repFile, err)
 	}
 }
+
+func TestFormatStoreHashDisambiguation(t *testing.T) {
+	drvA := "/nix/store/11111111111111111111111111111111-app.drv"
+	rep := &Report{
+		Evaluator: "nix",
+		Summary: Summary{
+			TotalDrvs:         2,
+			TotalInputSrcs:    5,
+			ReadableInputSrcs: 3,
+		},
+		Graph: &DrvGraph{
+			Roots: []string{drvA},
+			Nodes: map[string]*Derivation{
+				drvA: {Path: drvA, Name: "app", RawSize: 1024},
+			},
+		},
+		TopBlastRadius: []SourceBlastRadius{
+			{
+				SourcePath:    "/nix/store/abcdef12000000000000000000000000-build.kaem",
+				SourceName:    "build.kaem",
+				DirectCount:   1,
+				AffectedCount: 2,
+				TotalDrvs:     2,
+				ImpactPct:     100.0,
+				DirectDrvs:    []string{drvA},
+				Summary:       "touching build.kaem invalidates 2/2",
+			},
+			{
+				SourcePath:    "/nix/store/98765432000000000000000000000000-build.kaem",
+				SourceName:    "build.kaem",
+				DirectCount:   1,
+				AffectedCount: 1,
+				TotalDrvs:     2,
+				ImpactPct:     50.0,
+				DirectDrvs:    []string{drvA},
+				Summary:       "touching build.kaem invalidates 1/2",
+			},
+			{
+				SourcePath:    "/nix/store/55555555000000000000000000000000-setup.sh",
+				SourceName:    "setup.sh",
+				DirectCount:   1,
+				AffectedCount: 1,
+				TotalDrvs:     2,
+				ImpactPct:     50.0,
+				DirectDrvs:    []string{drvA},
+				Summary:       "touching setup.sh invalidates 1/2",
+			},
+		},
+		HeavyInputSrcs: []InputSrcInfo{
+			{
+				Path:           "/nix/store/aaaa1111000000000000000000000000-source",
+				Name:           "source",
+				Readable:       true,
+				SizeBytes:      190 * 1024 * 1024,
+				FileCount:      4000,
+				TransitiveDrvs: 2,
+				ImpactPct:      100.0,
+			},
+			{
+				Path:           "/nix/store/bbbb2222000000000000000000000000-source",
+				Name:           "source",
+				Readable:       true,
+				SizeBytes:      370 * 1024,
+				FileCount:      20,
+				TransitiveDrvs: 1,
+				ImpactPct:      50.0,
+			},
+			{
+				Path:           "/nix/store/cccc3333000000000000000000000000-patch.diff",
+				Name:           "patch.diff",
+				Readable:       true,
+				SizeBytes:      4096,
+				FileCount:      1,
+				TransitiveDrvs: 1,
+				ImpactPct:      50.0,
+			},
+		},
+	}
+
+	llm := FormatLLM(rep)
+	for _, want := range []string{
+		"| `abcdef12-build.kaem` |",
+		"| `98765432-build.kaem` |",
+		"| `setup.sh` |",
+		"| `aaaa1111-source` |",
+		"| `bbbb2222-source` |",
+		"| `patch.diff` |",
+	} {
+		if !strings.Contains(llm, want) {
+			t.Errorf("FormatLLM missing %q:\n%s", want, llm)
+		}
+	}
+	if strings.Contains(llm, "55555555-setup.sh") || strings.Contains(llm, "cccc3333-patch.diff") {
+		t.Errorf("FormatLLM should NOT add hash prefix to unique basenames:\n%s", llm)
+	}
+
+	htmlOut := FormatHTML(rep)
+	for _, want := range []string{"abcdef12-build.kaem", "98765432-build.kaem"} {
+		if !strings.Contains(htmlOut, want) {
+			t.Errorf("FormatHTML missing %q", want)
+		}
+	}
+
+	mmd := FormatMermaid(rep, 20)
+	for _, want := range []string{"abcdef12-build.kaem", "98765432-build.kaem"} {
+		if !strings.Contains(mmd, want) {
+			t.Errorf("FormatMermaid missing %q:\n%s", want, mmd)
+		}
+	}
+}

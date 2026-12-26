@@ -1,56 +1,55 @@
-# PERF048: `concatMap` returning singleton/optional lists instead of `builtins.map` or `builtins.filter` {#perf048}
+# PERF048 — `concatMap` returning singleton/optional lists instead of `builtins.map` or `builtins.filter` {#perf048}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF048` |
-| **Slug** | `concat-map-singleton-or-filter` |
+| **Rule ID** | `PERF048` (`concat-map-singleton-or-filter`) |
 | **Severity** | `warning` |
 | **Category** | `evaluation` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `iets-amplified` (C++ Nix & `iets`) |
 | **Suppress** | `# nixperf: ignore[PERF048]` |
 
-## Overview
+## Why it hurts
 
-Using `builtins.concatMap` / `lib.concatMap` when the callback always produces a 1-element list (`x: [ expr ]`), a conditional singleton (`x: if cond then [ x ] else [ ]`), or `lib.optional cond ...` allocates N temporary tiny lists and flattens them where `builtins.map` or `builtins.filter` works directly.
+Using `builtins.concatMap` / `lib.concatMap` when the callback only ever returns a 0- or 1-element list (`x: [ expr ]`, `x: if cond then [ x ] else [ ]`, or `x: lib.optional cond expr`) forces the evaluator to allocate up to `N` tiny temporary lists and then flatten them back into one array.
 
-## Why this is slow
+- **C++ Nix:** `concatMap` evaluates the callback strictly for every element, allocates a separate 1-element list array per kept element (plus curried `lib.optional` closure `Env` frames when using `lib.optional`), and then copies all inner pointers into a newly allocated flattened list. Native `builtins.map` and `builtins.filter` produce the final list directly in C++ without per-element list allocations.
+- **`iets`:** Every single throwaway 1-element list and `lib.optional` closure frame stays live in `iets`'s bump-allocated arena until evaluation finishes, amplifying RSS overhead linearly with `N`.
 
-- `concatMap (x: [ expr ]) xs` allocates N 1-element list arrays, copies all N pointers into a flattened result array, and creates extra thunks compared to `builtins.map (x: expr) xs`.
-- `concatMap (x: if cond then [ x ] else [ ]) xs` allocates empty/singleton lists on every item instead of native `builtins.filter`.
-- `concatMap (x: lib.optional cond val) xs` additionally calls the pure-Nix curried `lib.optional` helper on every element before allocating and flattening temporary lists.
+Measured across `n = 5..2000`:
+- `concatMap (x: [ expr ])`: **10%–50% fewer GC allocations**, **71%–99.9% fewer thunks**.
+- `concatMap (x: lib.optional cond x)`: **36%–96% fewer GC allocations**, **50%–85% fewer thunks**.
+- `concatMap (x: lib.optional cond expr)`: **31%–94% fewer GC allocations**, **67%–84% fewer thunks**.
 
-**Evaluation impact:** Measured across n=5..2000:
+Appears **20 times** across `nixpkgs` with 100% precision.
 
-- `concatMap (x: [ expr ])`: **10%–50% less GC allocation** and **71%–99.9% fewer thunks**.
-- `concatMap (x: lib.optional cond x)`: **36%–96% less GC allocation** and **50%–85% fewer thunks**.
-- `concatMap (x: lib.optional cond expr)`: **31%–94% less GC allocation** and **67%–84% fewer thunks**.
-
-## Bad
+## Before (slow)
 
 ```nix
-builtins.concatMap (x: [ (x + 1) ]) xs
-builtins.concatMap (x: if x > 0 then [ x ] else [ ]) xs
-builtins.concatMap (x: lib.optional (x > 0) x) xs
-builtins.concatMap (x: lib.optional (x > 0) (x + 1)) xs
+{
+  bumped = builtins.concatMap (x: [ (x + 1) ]) xs;
+  positive = builtins.concatMap (x: if x > 0 then [ x ] else [ ]) xs;
+  enabled = builtins.concatMap (x: lib.optional x.enable x) services;
+  names = builtins.concatMap (x: lib.optional x.enable x.name) services;
+}
 ```
 
-## Good
+## After (fast)
 
 ```nix
-builtins.map (x: x + 1) xs
-builtins.filter (x: x > 0) xs
-builtins.filter (x: x > 0) xs
-builtins.map (x: x + 1) (builtins.filter (x: x > 0) xs)
+{
+  bumped = builtins.map (x: x + 1) xs;
+  positive = builtins.filter (x: x > 0) xs;
+  enabled = builtins.filter (x: x.enable) services;
+  names = builtins.map (x: x.name) (builtins.filter (x: x.enable) services);
+}
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Replace singleton-list `concatMap` with `builtins.map`, conditional-identity `concatMap` with `builtins.filter`, and `concatMap (x: lib.optional cond expr)` with `builtins.map (x: expr) (builtins.filter (x: cond) xs)`. Safe deterministic rewrite via `nixperf lint -fix`.
+- **Laziness preserved:** In `builtins.map (x: expr) (builtins.filter (x: cond) xs)`, `expr` is still evaluated only for elements where `cond` is `true` — and remains lazy inside the result list until forced, whereas `concatMap` forces the outer list structure strictly.
+- **Multi-element branches:** When a branch legitimately returns 2+ items (e.g., `lib.optionals cond [ a b ]`), `concatMap` is the right tool and this rule does not fire. Suppress if needed with `# nixperf: ignore[PERF048]`.
 
-## Caveats
+## See also
 
-In `builtins.map (x: expr) (builtins.filter (x: cond) xs)`, `expr` is still evaluated only for elements where `cond` is `true`, preserving lazy error behavior identically to `lib.optional`.
-
-## Related
-
-[PERF008](#perf008), [PERF023](#perf023)
+[PERF008](#perf008), [PERF023](#perf023), [PERF068](#perf068), [PERF075](#perf075), [RT031](#rt031)

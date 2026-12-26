@@ -33,10 +33,15 @@ func AnalyzeFile(f *nixparse.File, opts Options) []Diagnostic {
 		return nil
 	}
 	a := &analyzer{
-		file:    f,
-		opts:    opts,
-		supp:    parseSuppressions(f),
-		scopes:  []map[string]bool{{"builtins": true, "map": true, "import": true, "throw": true, "abort": true, "derivation": true}},
+		file:   f,
+		opts:   opts,
+		supp:   parseSuppressions(f),
+		scopes: []map[string]bool{{"builtins": true, "map": true, "import": true, "throw": true, "abort": true, "derivation": true}},
+		scopeFrames: []scopeFrame{{
+			id:       0,
+			kind:     scopeGlobal,
+			bindings: map[string]bool{"builtins": true, "map": true, "import": true, "throw": true, "abort": true, "derivation": true},
+		}},
 		parents: make([]nixparse.Expr, 0, 32),
 	}
 	a.visit(f.Root)
@@ -47,15 +52,18 @@ func AnalyzeFile(f *nixparse.File, opts Options) []Diagnostic {
 }
 
 type analyzer struct {
-	file    *nixparse.File
-	opts    Options
-	supp    *suppressions
-	diags   []Diagnostic
-	scopes  []map[string]bool
-	parents []nixparse.Expr
+	file        *nixparse.File
+	opts        Options
+	supp        *suppressions
+	diags       []Diagnostic
+	scopes      []map[string]bool
+	scopeFrames []scopeFrame
+	nextScopeID int
+	parents     []nixparse.Expr
 
 	lambdaDepth      int // total enclosing lambdas
-	innerLambdaDepth int // lambdas other than the file's top-level module function
+	innerLambdaDepth int // lambdas other than top-level file / fixpoint lambdas
+	inFormalDefault  int // inside LambdaExpr Formal.Default (`{ x ? ... }:`)
 	loopDepth        int // inside map/filter/fold/concatMap/mapAttrs/genList callback
 	foldDepth        int // inside foldl'/foldl/foldr/foldlAttrs callback
 	withDepth        int // inside `with`
@@ -86,8 +94,12 @@ func (a *analyzer) enclosingNonParenParent() nixparse.Expr {
 }
 
 func (a *analyzer) inScope(name string) bool {
-	for i := len(a.scopes) - 1; i >= 0; i-- {
-		if a.scopes[i][name] {
+	for i := len(a.scopeFrames) - 1; i >= 0; i-- {
+		f := a.scopeFrames[i]
+		if f.bindings[name] {
+			return true
+		}
+		if f.kind == scopeWith && name == "lib" && (f.withNS == "pkgs" || f.withNS == "nixpkgs" || strings.HasSuffix(f.withNS, ".pkgs")) {
 			return true
 		}
 	}
@@ -194,7 +206,8 @@ func (a *analyzer) visit(e nixparse.Expr) {
 		a.parents = append(a.parents, n)
 		// Track loop context when entering callback argument of traversal functions.
 		fn, args := nixparse.FlattenApp(n)
-		if a.isOutermostApp(n) && isTraversalFn(fn) && len(args) >= 2 {
+		fnName, hasStatic := nixparse.StaticCallPath(fn)
+		if a.isOutermostApp(n) && hasStatic && isTraversalFn(fn) && !a.isCallShadowed(fnName) && len(args) >= 2 {
 			// Visit fn and non-callback args normally, callback arg with loopDepth++.
 			a.visitTraversalApp(n, fn, args)
 		} else {
@@ -220,9 +233,19 @@ func (a *analyzer) visit(e nixparse.Expr) {
 		a.checkWith(n)
 		a.parents = append(a.parents, n)
 		a.visit(n.Namespace)
+		withNS, _ := nixparse.StaticCallPath(n.Namespace)
+		var withBindings map[string]bool
+		withLit := false
+		if as, ok := nixparse.UnwrapParen(n.Namespace).(*nixparse.AttrSetExpr); ok {
+			withLit = true
+			withBindings = make(map[string]bool, len(as.Bindings))
+			addBindingNames(as.Bindings, withBindings)
+		}
+		a.pushScopeFrame(scopeWith, withBindings, nil, false, withNS, withLit)
 		a.withDepth++
 		a.visit(n.Body)
 		a.withDepth--
+		a.popScopeFrame()
 		a.parents = a.parents[:len(a.parents)-1]
 		return
 
@@ -236,11 +259,14 @@ func (a *analyzer) visit(e nixparse.Expr) {
 		if n.Rec || n.Legacy {
 			sc := make(map[string]bool)
 			addBindingNames(n.Bindings, sc)
+			std := a.classifyStandardBindings(n.Bindings)
 			a.pushScope(sc)
+			a.pushScopeFrame(scopeRec, sc, std, false, "", false)
 			a.pushLoopLocals(sc)
 		}
 		a.visitBindings(n.Bindings)
 		if n.Rec || n.Legacy {
+			a.popScopeFrame()
 			a.popScope()
 		}
 		a.parents = a.parents[:len(a.parents)-1]
@@ -254,18 +280,22 @@ func (a *analyzer) visit(e nixparse.Expr) {
 		a.parents = append(a.parents, n)
 		sc := make(map[string]bool)
 		addBindingNames(n.Bindings, sc)
+		std := a.classifyStandardBindings(n.Bindings)
 		a.pushScope(sc)
+		a.pushScopeFrame(scopeLet, sc, std, false, "", false)
 		a.pushLoopLocals(sc)
 		a.buildAbsScope(n.Bindings)
 		a.visitBindings(n.Bindings)
 		a.visit(n.Body)
 		a.absScopes = a.absScopes[:len(a.absScopes)-1]
+		a.popScopeFrame()
 		a.popScope()
 		a.parents = a.parents[:len(a.parents)-1]
 		return
 
 	case *nixparse.LambdaExpr:
-		isTopFileLambda := len(a.parents) == 0
+		isTopFileLambda := a.enclosingNonParenParent() == nil
+		isOneShot := isTopFileLambda || a.isFixpointOrBuilderLambda(n)
 		a.parents = append(a.parents, n)
 		sc := make(map[string]bool)
 		if n.Param != "" {
@@ -274,22 +304,30 @@ func (a *analyzer) visit(e nixparse.Expr) {
 		for _, fm := range n.Formals {
 			sc[fm.Name] = true
 		}
+		kind := scopeLambda
+		if n.HasFormals {
+			kind = scopeFormal
+		}
 		a.pushScope(sc)
+		a.pushScopeFrame(kind, sc, nil, isTopFileLambda, "", false)
 		a.pushLoopLocals(sc)
 		for _, fm := range n.Formals {
 			if fm.Default != nil {
+				a.inFormalDefault++
 				a.visit(fm.Default)
+				a.inFormalDefault--
 			}
 		}
 		a.lambdaDepth++
-		if !isTopFileLambda {
+		if !isOneShot {
 			a.innerLambdaDepth++
 		}
 		a.visit(n.Body)
-		if !isTopFileLambda {
+		if !isOneShot {
 			a.innerLambdaDepth--
 		}
 		a.lambdaDepth--
+		a.popScopeFrame()
 		a.popScope()
 		a.parents = a.parents[:len(a.parents)-1]
 		return
@@ -388,8 +426,8 @@ func (a *analyzer) visitBindings(bindings []nixparse.Binding) {
 	for _, b := range bindings {
 		switch nb := b.(type) {
 		case *nixparse.AttrBinding:
-			// Check PERF016: src = ./. or ../.
-			if len(nb.Path) == 1 && !nb.Path[0].IsDynamic && nb.Path[0].Static == "src" {
+			// Check PERF016: src = ./. or ../. (skip when wrapped inside cleanSourceWith / fileset.toSource / filterSource)
+			if len(nb.Path) == 1 && !nb.Path[0].IsDynamic && nb.Path[0].Static == "src" && !a.isInsideSourceFilterAttrSet() {
 				if p, ok := nixparse.UnwrapParen(nb.Value).(*nixparse.PathExpr); ok {
 					if lit, static := p.StaticPath(); static && isRootOrParentPath(lit) {
 						a.emit("PERF016", nb.Span,
@@ -510,6 +548,11 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 	}
 
 	if !hasStaticFn {
+		return
+	}
+
+	// Soundness guard: never apply builtin/lib rewrite or lint rules when the callee is lexically or `with`-shadowed.
+	if a.isCallShadowed(fnName) {
 		return
 	}
 
@@ -1238,7 +1281,7 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 	}
 	if len(args) == 2 && isBuiltinOrLib(fnName, "elemAt") {
 		a.checkElemAtOfDrop(app, args[0], args[1])
-		if isIntLitZero(args[1]) {
+		if isIntLitValue(args[1], "0") {
 			a.checkHeadOfReverseList(app, args[0], true)
 		}
 		a.checkStaticLiteralListIndex(app, "elemAt", args[0], args[1])
@@ -1518,6 +1561,9 @@ func (a *analyzer) checkFold(app *nixparse.AppExpr, fnName string, stepFn, initE
 	if stepPath, ok := nixparse.StaticCallPath(stepFn); ok {
 		short := shortFnName(stepPath)
 		if short == "recursiveUpdate" {
+			if lst, ok := nixparse.UnwrapParen(listExpr).(*nixparse.ListExpr); ok && len(lst.Elems) <= 3 {
+				return
+			}
 			a.emit("PERF004", app.Span,
 				fmt.Sprintf("Folding `%s` over a list recursively clones nested attrsets in O(n^2 * depth).", stepPath),
 				"Use `lib.mkMerge` in NixOS/Home Manager modules, `lib.zipAttrsWith`, or a balanced binary merge.",
@@ -1538,11 +1584,11 @@ func (a *analyzer) checkFold(app *nixparse.AppExpr, fnName string, stepFn, initE
 		}
 		if short == "mergeAttrs" {
 			var fix *Fix
-			if isEmptyAttrSet(initExpr) {
+			if isEmptyAttrSet(initExpr) && a.inScope("lib") && !a.isCallShadowed("lib.mergeAttrsList") {
 				repl := a.maybeWrapExpr("lib.mergeAttrsList " + formatAsArg(a.file, listExpr))
 				fix = &Fix{
 					Title: "Replace quadratic `foldl' mergeAttrs` with `lib.mergeAttrsList`",
-					Safe:  a.inScope("lib"),
+					Safe:  true,
 					Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
 				}
 			}
@@ -1611,6 +1657,9 @@ func (a *analyzer) checkFold(app *nixparse.AppExpr, fnName string, stepFn, initE
 			short := shortFnName(cp)
 			if short == "recursiveUpdate" && len(callArgs) == 2 {
 				if isIdentNamed(callArgs[0], accParam) || isIdentNamed(callArgs[1], accParam) {
+					if lst, ok := nixparse.UnwrapParen(listExpr).(*nixparse.ListExpr); ok && len(lst.Elems) <= 3 {
+						return
+					}
 					a.emit("PERF004", app.Span,
 						"Folding `recursiveUpdate` inside a lambda clones nested attrsets quadratically.",
 						"Use `lib.mkMerge`, `lib.zipAttrsWith`, or a divide-and-conquer merge.",
@@ -1622,7 +1671,7 @@ func (a *analyzer) checkFold(app *nixparse.AppExpr, fnName string, stepFn, initE
 				if isIdentNamed(callArgs[0], accParam) || isIdentNamed(callArgs[1], accParam) {
 					var fix *Fix
 					suggestion := "Use `lib.mergeAttrsList` (O(n log n) binary merge) instead of folding `mergeAttrs`."
-					if isDirectBody && !isRight && isEmptyAttrSet(initExpr) && isIdentNamed(callArgs[0], accParam) && !usesIdent(callArgs[1], accParam) {
+					if isDirectBody && !isRight && isEmptyAttrSet(initExpr) && isIdentNamed(callArgs[0], accParam) && !usesIdent(callArgs[1], accParam) && a.inScope("lib") && !a.isCallShadowed("lib.mergeAttrsList") {
 						var repl string
 						if isIdentNamed(callArgs[1], elemParam) {
 							repl = fmt.Sprintf("lib.mergeAttrsList %s", formatAsArg(a.file, listExpr))
@@ -1633,7 +1682,7 @@ func (a *analyzer) checkFold(app *nixparse.AppExpr, fnName string, stepFn, initE
 						suggestion = fmt.Sprintf("Replace with `%s`.", repl)
 						fix = &Fix{
 							Title: "Replace quadratic `mergeAttrs` fold with `lib.mergeAttrsList`",
-							Safe:  a.inScope("lib"),
+							Safe:  true,
 							Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
 						}
 					}
@@ -1795,7 +1844,7 @@ func (a *analyzer) checkFold(app *nixparse.AppExpr, fnName string, stepFn, initE
 			if isIdentNamed(bin.Left, accParam) || isIdentNamed(bin.Right, accParam) {
 				var fix *Fix
 				suggestion := "Use `lib.mergeAttrsList` (O(n log n) binary merge) or `builtins.listToAttrs` when keys are unique."
-				if isDirectBody && !isRight && isIdentNamed(bin.Left, accParam) && isEmptyAttrSet(initExpr) && !usesIdent(bin.Right, accParam) {
+				if isDirectBody && !isRight && isIdentNamed(bin.Left, accParam) && isEmptyAttrSet(initExpr) && !usesIdent(bin.Right, accParam) && a.inScope("lib") && !a.isCallShadowed("lib.mergeAttrsList") {
 					var repl string
 					if isIdentNamed(bin.Right, elemParam) {
 						repl = fmt.Sprintf("lib.mergeAttrsList %s", formatAsArg(a.file, listExpr))
@@ -1806,7 +1855,7 @@ func (a *analyzer) checkFold(app *nixparse.AppExpr, fnName string, stepFn, initE
 					suggestion = fmt.Sprintf("Replace with `%s`.", repl)
 					fix = &Fix{
 						Title: "Replace quadratic `//` fold with `lib.mergeAttrsList`",
-						Safe:  a.inScope("lib"),
+						Safe:  true,
 						Edits: []TextEdit{{Start: app.Span.Start, End: app.Span.End, Replacement: repl}},
 					}
 				}
@@ -1960,7 +2009,7 @@ func leftMostPlusIs(b *nixparse.BinaryExpr, ident string) bool {
 
 func (a *analyzer) checkElem(app *nixparse.AppExpr, needle, haystack nixparse.Expr) {
 	// PERF009: `elem k (attrNames s)` -> `builtins.hasAttr k s`
-	if _, attrArgs, ok := matchCall(haystack, "attrNames"); ok && len(attrArgs) == 1 {
+	if _, attrArgs, ok := a.matchCall(haystack, "attrNames"); ok && len(attrArgs) == 1 {
 		repl := a.maybeWrapExpr(fmt.Sprintf("builtins.hasAttr %s %s", formatAsArg(a.file, needle), formatAsArg(a.file, attrArgs[0])))
 		a.emit("PERF009", app.Span,
 			"`elem k (attrNames s)` allocates a list of all attribute names and scans linearly.",
@@ -2256,9 +2305,9 @@ func (a *analyzer) checkFilterEmptiness(b *nixparse.BinaryExpr) bool {
 	// Case 1: `filter p xs == []` or `[] == filter p xs` (or !=)
 	if b.Op == nixparse.TokEq || b.Op == nixparse.TokNeq {
 		var filterArgs []nixparse.Expr
-		if _, args, ok := matchCall(b.Left, "filter"); ok && len(args) == 2 && isEmptyList(b.Right) {
+		if _, args, ok := a.matchCall(b.Left, "filter"); ok && len(args) == 2 && isEmptyList(b.Right) {
 			filterArgs = args
-		} else if _, args, ok := matchCall(b.Right, "filter"); ok && len(args) == 2 && isEmptyList(b.Left) {
+		} else if _, args, ok := a.matchCall(b.Right, "filter"); ok && len(args) == 2 && isEmptyList(b.Left) {
 			filterArgs = args
 		}
 		if filterArgs != nil {
@@ -2283,11 +2332,11 @@ func (a *analyzer) checkFilterEmptiness(b *nixparse.BinaryExpr) bool {
 
 	// Case 2: `length (filter p xs) == 0` / `!= 0` / `> 0` / `>= 1` (and symmetric)
 	checkSide := func(lenSide, numSide nixparse.Expr, op nixparse.TokenKind) (matched bool, isEmptyCheck bool) {
-		_, lenArgs, ok := matchCall(lenSide, "length")
+		_, lenArgs, ok := a.matchCall(lenSide, "length")
 		if !ok || len(lenArgs) != 1 {
 			return false, false
 		}
-		_, filterArgs, ok := matchCall(lenArgs[0], "filter")
+		_, filterArgs, ok := a.matchCall(lenArgs[0], "filter")
 		if !ok || len(filterArgs) != 2 {
 			return false, false
 		}
@@ -2592,11 +2641,14 @@ func (a *analyzer) checkGenListElemAt(app *nixparse.AppExpr, fnArg, lenArg nixpa
 }
 
 func (a *analyzer) checkImportNixpkgs(app *nixparse.AppExpr, args []nixparse.Expr) {
+	if a.inFormalDefault > 0 {
+		return
+	}
 	target := nixparse.UnwrapParen(args[0])
 	isNixpkgs := false
 	switch t := target.(type) {
 	case *nixparse.SearchPath:
-		if strings.HasPrefix(t.Raw, "<nixpkgs") {
+		if t.Raw == "<nixpkgs>" {
 			isNixpkgs = true
 		}
 	case *nixparse.Ident:
@@ -2669,7 +2721,7 @@ func (a *analyzer) checkPkgsExtend(app *nixparse.AppExpr, sel *nixparse.SelectEx
 func (a *analyzer) checkLoopInvariantIO(app *nixparse.AppExpr, fnName string, args []nixparse.Expr) {
 	var isIO bool
 	switch fnName {
-	case "builtins.readFile", "builtins.readDir", "builtins.fromTOML", "import":
+	case "builtins.readFile", "builtins.readDir", "builtins.fromTOML":
 		isIO = true
 	case "builtins.fromJSON":
 		// Flag `fromJSON (readFile ./const)` as a single finding rather than double-flagging.
@@ -2770,7 +2822,11 @@ func (a *analyzer) checkLibFlatten(app *nixparse.AppExpr, arg nixparse.Expr) {
 	}
 
 	// Pattern 3: `lib.flatten (attrValues s)` or `lib.flatten (concatMap f xs)`
-	if _, avArgs, ok := matchCall(arg, "attrValues"); ok && len(avArgs) == 1 {
+	if _, avArgs, ok := a.matchCall(arg, "attrValues"); ok && len(avArgs) == 1 {
+		// Python PEP 621 `optional-dependencies` frequently contain nested lists of extras.
+		if strings.Contains(a.file.Slice(avArgs[0].GetSpan()), "optional-dependencies") {
+			return
+		}
 		a.emit("PERF023", app.Span,
 			"`lib.flatten (attrValues ...)` recursively walks every element in pure Nix instead of single-level `builtins.concatLists`.",
 			fmt.Sprintf("If each attribute value is a 1-level list, replace with `builtins.concatLists %s`.", formatAsArg(a.file, arg)),
@@ -2862,8 +2918,74 @@ func isProvablyFlatListWithStrings(l *nixparse.ListExpr, stringParam string) boo
 	return true
 }
 
+func isLeafMetadataWithNS(ns nixparse.Expr) bool {
+	p, ok := nixparse.StaticCallPath(ns)
+	if !ok {
+		return false
+	}
+	switch shortFnName(p) {
+	case "maintainers", "licenses", "platforms", "sourceTypes", "types", "teams", "meta":
+		return true
+	}
+	return false
+}
+
+func (a *analyzer) isFixpointOrBuilderLambda(lam *nixparse.LambdaExpr) bool {
+	if !lam.HasFormals {
+		switch lam.Param {
+		case "finalAttrs", "prevAttrs", "oldAttrs":
+			return true
+		}
+	}
+	p := a.enclosingNonParenParent()
+	switch pn := p.(type) {
+	case *nixparse.AppExpr:
+		fn, _ := nixparse.FlattenApp(pn)
+		if fnPath, ok := nixparse.StaticCallPath(fn); ok {
+			sh := shortFnName(fnPath)
+			if isMkDerivationFn(fnPath) || sh == "overrideAttrs" || sh == "override" || sh == "overrideDerivation" || sh == "extend" {
+				return true
+			}
+		}
+	case *nixparse.LambdaExpr:
+		// Second parameter of a top-level overlay `final: prev:` or `overrideAttrs (finalAttrs: prevAttrs: ...)`.
+		if a.innerLambdaDepth == 0 && !lam.HasFormals {
+			switch lam.Param {
+			case "prev", "super", "prevAttrs", "oldAttrs", "old":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (a *analyzer) isInsideSourceFilterAttrSet() bool {
+	// Top of a.parents is the enclosing AttrSetExpr; inspect its enclosing non-paren parent.
+	for i := len(a.parents) - 2; i >= 0; i-- {
+		switch pn := a.parents[i].(type) {
+		case *nixparse.ParenExpr:
+			continue
+		case *nixparse.AppExpr:
+			fn, _ := nixparse.FlattenApp(pn)
+			if fnPath, ok := nixparse.StaticCallPath(fn); ok {
+				switch shortFnName(fnPath) {
+				case "cleanSourceWith", "toSource", "filterSource", "sourceByRegex", "sourceByGlobs", "sourceFilesBySuffices":
+					return true
+				}
+			}
+			return false
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 func (a *analyzer) checkWith(w *nixparse.WithExpr) {
 	if a.withDepth > 0 {
+		if w.Body != nil && isLeafMetadataWithNS(w.Namespace) && !containsLambda(w.Body) {
+			return
+		}
 		a.emit("PERF018", w.Span,
 			"Nested `with` scope chains dynamic attribute lookups and pins multiple attrsets in closures.",
 			"Replace nested `with` with explicit `let inherit (...) ...; in` bindings.",

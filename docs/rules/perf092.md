@@ -1,46 +1,49 @@
-# PERF092: `dockerTools.buildImage` packs everything into one monolithic layer instead of `buildLayeredImage` {#perf092}
+# PERF092 — `dockerTools.buildImage` packs everything into one monolithic layer instead of `buildLayeredImage` {#perf092}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF092` |
-| **Slug** | `docker-monolithic-build-image` |
+| **Rule ID** | `PERF092` (`docker-monolithic-build-image`) |
 | **Severity** | `info` |
 | **Category** | `build` |
-| **Auto-Fixable** | No |
+| **Auto-fixable** | No |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF092]` |
 
-## Overview
+## Why it hurts
 
-`pkgs.dockerTools.buildImage` creates a container image with all runtime store paths packed into a single monolithic tarball layer.
+`pkgs.dockerTools.buildImage` copies the entire runtime closure (libc, language runtimes, shared libraries, and application code) into a single tarball layer. Whenever a single byte of application code changes, Nix must rebuild the entire tarball from scratch, and container registries and hosts must upload, download, and unpack the full multi-hundred-megabyte layer with zero cache reuse.
 
-## Why this is slow
+`pkgs.dockerTools.buildLayeredImage` partitions store paths by popularity/closure rank into separate OCI/Docker layers (up to `maxLayers`, default 100), so stable base dependencies stay cached across builds, pushes, and deployments. Note that `buildLayeredImage` emits slightly more derivation metadata during Nix evaluation in both C++ Nix and `iets`, which is vastly outweighed by build and registry-transfer savings.
 
-Changing a single byte of your application invalidates the entire image layer, forcing Docker/Podman/OCI registries to re-archive, re-upload, and re-download hundreds of megabytes of unchanged dependencies (`glibc`, runtimes, libraries) on every deployment.
-
-## Bad
+## Before (slow)
 
 ```nix
 pkgs.dockerTools.buildImage {
-  name = "myapp";
+  name = "my-service";
   tag = "latest";
-  copyToRoot = [ myapp ];
+  copyToRoot = pkgs.buildEnv {
+    name = "image-root";
+    paths = [ myService pkgs.cacert ];
+  };
 }
 ```
 
-## Good
+## After (fast)
 
 ```nix
 pkgs.dockerTools.buildLayeredImage {
-  name = "myapp";
+  name = "my-service";
   tag = "latest";
-  contents = [ myapp ];
+  contents = [ myService pkgs.cacert ];
 }
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Switch to `pkgs.dockerTools.buildLayeredImage` (or `pkgs.dockerTools.streamLayeredImage`) so stable Nix store dependencies are placed in separate reusable OCI layers.
+- **`runAsRoot` and `fromImage` workflows**: `buildImage` supports `runAsRoot` inside a VM to mutate the root filesystem (creating `/etc/passwd`, running init scripts, etc.), whereas `buildLayeredImage` builds pure store-path layers (use `extraCommands` or `fakeRootCommands` instead). Integration tests specifically testing `buildImage` layer unpacking should stay on `buildImage`.
+- **Single-binary static containers**: Tiny scratch images containing only one static binary gain nothing from multi-layering.
+- Suppress intentional uses with `# nixperf: ignore[PERF092]`.
 
-## Related
+## See also
 
-[PERF089](#perf089), [PERF090](#perf090)
+[PERF089](#perf089), [PERF090](#perf090), [RT021](#rt021)

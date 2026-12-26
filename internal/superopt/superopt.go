@@ -115,7 +115,9 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		if err != nil {
 			return nil, err
 		}
-		if res.Improved && (res.OriginalCost-res.BestCost) >= opts.MinCostDrop {
+		candOpts := egraph.DefaultSuperoptCandidateOptions()
+		candOpts.MinCostDrop = opts.MinCostDrop
+		if egraph.MeetsCostDrop(res, candOpts) {
 			savedPct := 0.0
 			if res.OriginalCost > 0 {
 				savedPct = 100.0 * (res.OriginalCost - res.BestCost) / res.OriginalCost
@@ -207,6 +209,8 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 func superoptimizeParsedFile(f *nixparse.File, cfg egraph.SaturateConfig, minDrop float64, topK int) ([]Optimization, int) {
 	var out []Optimization
 	explored := 0
+	candOpts := egraph.DefaultSuperoptCandidateOptions()
+	candOpts.MinCostDrop = minDrop
 
 	var walk func(e nixparse.Expr, shadowed map[string]bool)
 	walk = func(e nixparse.Expr, shadowed map[string]bool) {
@@ -215,10 +219,10 @@ func superoptimizeParsedFile(f *nixparse.File, cfg egraph.SaturateConfig, minDro
 		}
 		e = nixparse.UnwrapParen(e)
 
-		if isSuperoptCandidate(e) {
+		if egraph.IsOptimizeCandidate(e, candOpts) {
 			explored++
 			res, err := egraph.OptimizeNixExpr(e, f.Src, shadowed, cfg, topK)
-			if err == nil && res.Improved && (res.OriginalCost-res.BestCost) >= minDrop && len(res.Stats.RulesFired) > 0 {
+			if err == nil && egraph.MeetsCostDrop(res, candOpts) && len(res.Stats.RulesFired) > 0 {
 				sp := e.GetSpan()
 				pos := f.Lines.LineCol(sp.Start)
 				ln, col := pos.Line, pos.Col
@@ -296,8 +300,17 @@ func superoptimizeParsedFile(f *nixparse.File, cfg egraph.SaturateConfig, minDro
 			if n.Rec {
 				next = copyShadow(shadowed)
 				for _, b := range n.Bindings {
-					if ab, ok := b.(*nixparse.AttrBinding); ok && len(ab.Path) == 1 && !ab.Path[0].IsDynamic {
-						next[ab.Path[0].Static] = true
+					switch nb := b.(type) {
+					case *nixparse.AttrBinding:
+						if len(nb.Path) == 1 && !nb.Path[0].IsDynamic {
+							next[nb.Path[0].Static] = true
+						}
+					case *nixparse.InheritBinding:
+						for _, seg := range nb.Attrs {
+							if !seg.IsDynamic {
+								next[seg.Static] = true
+							}
+						}
 					}
 				}
 			}
@@ -334,7 +347,12 @@ func superoptimizeParsedFile(f *nixparse.File, cfg egraph.SaturateConfig, minDro
 			}
 		case *nixparse.WithExpr:
 			walk(n.Namespace, shadowed)
-			walk(n.Body, shadowed)
+			next := copyShadow(shadowed)
+			// `with <expr>; body` can shadow any non-global identifier (such as `lib` or bare `filter`).
+			// Propagate with-scope taint so egraph never rewrites `lib.*` or non-builtin calls inside `Body`.
+			next["lib"] = true
+			next[egraph.WithScopeShadowKey] = true
+			walk(n.Body, next)
 		case *nixparse.AssertExpr:
 			walk(n.Cond, shadowed)
 			walk(n.Body, shadowed)
@@ -343,67 +361,6 @@ func superoptimizeParsedFile(f *nixparse.File, cfg egraph.SaturateConfig, minDro
 
 	walk(f.Root, map[string]bool{})
 	return out, explored
-}
-
-// isSuperoptCandidate is an ultra-fast O(1) AST trigger so we only invoke the E-Graph on
-// expressions that can plausibly participate in algebraic/collection/fold/let optimizations.
-func isSuperoptCandidate(e nixparse.Expr) bool {
-	switch n := e.(type) {
-	case *nixparse.AppExpr:
-		fn, args := nixparse.FlattenApp(n)
-		if len(args) == 0 {
-			return false
-		}
-		path, ok := nixparse.StaticCallPath(fn)
-		if !ok {
-			return false
-		}
-		switch path {
-		case "map", "builtins.map", "filter", "builtins.filter",
-			"builtins.concatLists", "lib.concatLists", "lib.lists.concatLists",
-			"builtins.concatMap", "lib.concatMap", "lib.lists.concatMap",
-			"builtins.foldl'", "lib.foldl'", "lib.foldl", "lib.lists.foldl", "lib.foldr", "lib.lists.foldr",
-			"builtins.elem", "lib.elem", "lib.lists.elem",
-			"builtins.any", "lib.any", "lib.lists.any",
-			"builtins.all", "lib.all", "lib.lists.all",
-			"builtins.length", "lib.length",
-			"builtins.head", "lib.head",
-			"builtins.tail", "lib.tail",
-			"builtins.elemAt", "lib.elemAt",
-			"builtins.attrNames", "lib.attrNames",
-			"builtins.attrValues", "lib.attrValues",
-			"builtins.hasAttr", "lib.hasAttr",
-			"builtins.mapAttrs", "lib.mapAttrs",
-			"builtins.listToAttrs", "lib.listToAttrs",
-			"lib.filterAttrs", "lib.attrsets.filterAttrs",
-			"lib.mapAttrsToList", "lib.attrsets.mapAttrsToList",
-			"lib.reverseList", "lib.lists.reverseList",
-			"lib.pipe", "lib.trivial.pipe",
-			"lib.concatMapStrings", "lib.concatMapStringsSep":
-			return true
-		}
-	case *nixparse.BinaryExpr:
-		if n.Op == nixparse.TokConcat {
-			// Check for 3+ way concat chain
-			if lb, ok := nixparse.UnwrapParen(n.Left).(*nixparse.BinaryExpr); ok && lb.Op == nixparse.TokConcat {
-				return true
-			}
-			if rb, ok := nixparse.UnwrapParen(n.Right).(*nixparse.BinaryExpr); ok && rb.Op == nixparse.TokConcat {
-				return true
-			}
-		}
-		if n.Op == nixparse.TokEq || n.Op == nixparse.TokNeq || n.Op == nixparse.TokGt || n.Op == nixparse.TokLt || n.Op == nixparse.TokGeq || n.Op == nixparse.TokLeq {
-			if isSuperoptCandidate(n.Left) || isSuperoptCandidate(n.Right) {
-				return true
-			}
-		}
-	case *nixparse.LetExpr:
-		// Small acyclic let blocks whose body is a collection expression
-		if len(n.Bindings) >= 1 && len(n.Bindings) <= 6 && isSuperoptCandidate(n.Body) {
-			return true
-		}
-	}
-	return false
 }
 
 func copyShadow(m map[string]bool) map[string]bool {

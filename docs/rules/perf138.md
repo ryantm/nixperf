@@ -6,33 +6,34 @@
 | **Slug** | `concat-lines-of-map-string` |
 | **Severity** | `info` |
 | **Category** | `memory` |
-| **Auto-Fixable** | Yes |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | iets-amplified (C++ Nix & iets) |
 | **Suppress** | `# nixperf: ignore[PERF138]` |
 
-## Overview
+## Why it hurts
 
-`lib.concatLines` appends `"\n"` to every element via an extra pass before concatenating, so `lib.concatLines (map (x: "...") xs)` allocates two intermediate string lists.
+`lib.concatLines` is defined in Nixpkgs as `list: builtins.concatStringsSep "\n" list + "\n"` (or `concatMapStrings (s: s + "\n")` in older/variant helpers — note that `concatLines [ ]` returns `""` while non-empty lists append a trailing `\n`). When paired with `builtins.map (x: "...") xs`, `lib.concatLines` adds a pure-Nix function call and extra string-concatenation pass over the mapped list, allocating intermediate string buffers and thunks before the final join.
 
-## Why this is slow
+Embedding `\n` directly at the end of each mapped string and joining with `builtins.concatStringsSep ""` computes the exact output in one native C++ pass (including returning `""` for `[ ]`). In **C++ Nix**, this cuts **16%–23% of GC allocations** and extra thunks across all input sizes. In **`iets`**, avoiding the extra intermediate string copy/thunk pass reduces permanent bump-arena memory retention.
 
-Embedding `\n` directly at the end of the string literal inside a single `builtins.map` and joining with `builtins.concatStringsSep ""` eliminates the second list allocation and `lib.concatLines` wrapper — cutting **16%–23% of GC allocations** across all input sizes while preserving `""` on empty lists.
-
-## Bad
+## Before (slow)
 
 ```nix
-lib.concatLines (builtins.map (host: "kdc = ${host}:88") cfg.backupServers)
+lib.concatLines (builtins.map (h: "kdc = ${h}:88") servers)
 ```
 
-## Good
+## After (fast)
 
 ```nix
-builtins.concatStringsSep "" (builtins.map (host: "kdc = ${host}:88\n") cfg.backupServers)
+builtins.concatStringsSep "" (builtins.map (h: "kdc = ${h}:88\n") servers)
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Run `nixperf lint -fix` or embed `\n` in the mapped string literal and pass directly to `builtins.concatStringsSep ""`.
+- **Empty list semantics**: Both `lib.concatLines [ ]` and `builtins.concatStringsSep "" (builtins.map (h: "...\n") [ ])` evaluate to `""`, and for non-empty lists both produce every line terminated by `\n`.
+- **Indented multi-line strings (`''...''`)**: `nixperf` skips indented strings because stripping common indentation makes appending `\n` subtler; only standard `"..."` string literals are auto-fixed.
+- **Readability in cold config files**: As an `info` rule, the allocation savings matter most for large lists or frequently evaluated modules. Suppress individual sites with `# nixperf: ignore[PERF138]`.
 
-## Related
+## See also
 
-[PERF003](#perf003), [PERF049](#perf049), [PERF099](#perf099)
+[PERF003](#perf003), [PERF049](#perf049), [PERF099](#perf099), [PERF160](#perf160)

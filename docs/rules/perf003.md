@@ -6,39 +6,43 @@
 | **Slug** | `quadratic-string-concat` |
 | **Severity** | `error` |
 | **Category** | `complexity` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `iets-amplified` |
 | **Suppress** | `# nixperf: ignore[PERF003]` |
 
-## Overview
+## Why it hurts
 
-Concatenating strings with `+` or string interpolation inside a fold reallocates and copies the entire growing string on every step.
+Nix strings are immutable flat byte buffers paired with an optional string-context set (tracking derivation dependencies). Each `acc + piece` or `"${acc}${piece}"` allocates a fresh buffer of size `len(acc) + len(piece)`, copies both halves byte-for-byte, and merges their string contexts:
 
-## Why this is slow
+- **C++ Nix**: Folding across `n` segments performs `O(n²)` byte copies and repeated string-context set merges, inflating Boehm GC heap traffic and collection pauses ([RT003](#rt003)).
+- **`iets`**: Bump-allocated worker arenas never reclaim intermediate prefix strings during evaluation, so `O(n²)` cumulative bytes remain allocated in RSS until exit ([RT031](#rt031)).
 
-Nix strings are immutable flat buffers plus an optional string-context set. Evaluating `acc + piece` allocates a new string of size `len(acc) + len(piece)`, copies both halves, and merges their string contexts. Repeating this inside a fold takes O(n^2) time and memory.
+Observed across 6 sites in `nixpkgs` (100% sampled precision).
 
-**Evaluation impact:** O(n^2) string buffer copies and repeated string-context merges.
-
-## Bad
+## Before (slow)
 
 ```nix
+# Reallocates and copies the entire growing string on every step: O(n^2)
 builtins.foldl' (acc: x: acc + x + "\n") "" lines
 ```
 
-## Good
+## After (fast)
 
 ```nix
+# Computes total byte length once in C++ / iets and copies each segment once: O(n)
 builtins.concatStringsSep "\n" lines
+
+# When transforming each element before joining:
+builtins.concatStringsSep "\n" (builtins.map (x: "${x.key}=${x.val}") entries)
 ```
 
-## How to fix
+Note: `builtins.foldl' (acc: x: acc + x + "\n") "" lines` appends a trailing `"\n"`, whereas `concatStringsSep "\n" lines` places `"\n"` only *between* elements; use `lib.concatMapStrings (x: "${x}\n") lines` or append `"\n"` when the trailing newline matters.
 
-Build a list of string segments (e.g. with `builtins.map` or `builtins.filter`) and join once with `builtins.concatStringsSep` (or `lib.concatMapStringsSep`), which computes the total byte length in a single C++ pass.
+## When to ignore / Edge cases
 
-## Caveats
+- **String context preservation**: If replacing a character-by-character fold with `builtins.split` + `builtins.concatStringsSep`, note that `builtins.split` strips string context — restore it via `lib.strings.addContextFrom orig result` if store paths are embedded.
+- **Tiny fixed lists**: Folding 2–4 short strings has negligible cost; suppress intentional cases with `# nixperf: ignore[PERF003]`.
 
-When replacing per-character folds with `builtins.split` + `builtins.concatStringsSep`, note that `builtins.split` strips string context; use `lib.strings.addContextFrom orig result` if string context must be preserved.
+## See also
 
-## Related
-
-[PERF024](#perf024), [RT003](#rt003)
+[RT003](#rt003), [RT023](#rt023), [RT031](#rt031), [PERF024](#perf024), [PERF237](#perf237)

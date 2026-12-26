@@ -1,42 +1,44 @@
-# PERF113: `mapAttrs'` over `filterAttrs` ignores keys and allocates two throwaway attrsets {#perf113}
+# PERF113 — `mapAttrs'` over `filterAttrs` ignores keys and allocates two throwaway attrsets {#perf113}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF113` |
-| **Slug** | `map-attrs-prime-of-filter-attrs-unused-key` |
+| **Rule ID** | `PERF113` (`map-attrs-prime-of-filter-attrs-unused-key`) |
 | **Severity** | `warning` |
 | **Category** | `memory` |
-| **Auto-Fixable** | Yes |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `iets-amplified` |
 | **Suppress** | `# nixperf: ignore[PERF113]` |
 
-## Overview
+## Why it hurts
 
-Chaining `lib.mapAttrs' (_: v: body) (lib.filterAttrs (_: v: pred) s)` when neither lambda uses the attribute key allocates two full throwaway intermediate attrsets (`filterAttrs` via `removeAttrs`, then `mapAttrs'` via `mapAttrs` + `attrValues`) before feeding `builtins.listToAttrs`.
+`lib.mapAttrs' (_: v: body) (lib.filterAttrs (_: v: pred) s)` builds **two** completely throwaway intermediate attribute sets before producing its final result: `lib.filterAttrs` allocates a key list, runs pure-Nix filtering, and calls `builtins.removeAttrs` to build a filtered attrset; then `lib.mapAttrs'` calls `builtins.mapAttrs` to build a second attrset of `{ name; value; }` records, extracts `attrValues`, and re-sorts them in `builtins.listToAttrs`.
 
-## Why this is slow
+Because neither predicate nor mapper uses the input keys, operating directly on `builtins.attrValues s` with native `builtins.filter`, `builtins.map`, and `builtins.listToAttrs` eliminates both throwaway attrsets—cutting GC allocations by 34%–51%, thunks by 50%–61%, and closure `Env` frames/calls by ~63% in C++ Nix. In `iets`, the memory savings are amplified because dead intermediate attrsets are never reclaimed from bump-allocated worker arenas.
 
-Multi-size pre-forced benchmarks (`n = 50..2000`) show filtering and mapping `builtins.attrValues s` directly reduces GC allocations by **34%–51%**, thunks by **50%–61%**, closure `Env` frames by **~63%**, and lookups by **~33%**.
-
-## Bad
+## Before (slow)
 
 ```nix
-lib.mapAttrs' (_: v: { name = v.id; value = v; }) (lib.filterAttrs (_: v: v.enable) items)
+lib.mapAttrs'
+  (_: v: { name = v.id; value = v; })
+  (lib.filterAttrs (_: v: v.enable) services)
 ```
 
-## Good
+## After (fast)
 
 ```nix
 builtins.listToAttrs (
-  builtins.map (v: { name = v.id; value = v; }) (
-    builtins.filter (v: v.enable) (builtins.attrValues items)
-  )
+  builtins.map
+    (v: { name = v.id; value = v; })
+    (builtins.filter (v: v.enable) (builtins.attrValues services))
 )
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Filter and map `builtins.attrValues s` directly and pass the result to `builtins.listToAttrs`. Run `nixperf lint -fix` to rewrite automatically.
+- **Duplicate output keys**: Both `lib.mapAttrs'` and `builtins.listToAttrs` follow Nix's first-wins rule in sorted input-key order (`attrValues` returns values in sorted key order), so semantics are identical even if two items emit the same `name`.
+- **Input keys actually used**: If either callback references the input attribute name, `PERF113` does not apply.
+- Suppress with `# nixperf: ignore[PERF113]`.
 
-## Related
+## See also
 
-[PERF056](#perf056), [PERF057](#perf057), [PERF033](#perf033)
+[PERF033](#perf033), [PERF034](#perf034), [PERF056](#perf056), [PERF057](#perf057), [RT009](#rt009), [RT031](#rt031)

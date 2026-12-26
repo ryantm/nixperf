@@ -6,33 +6,34 @@
 | **Slug** | `lib-is-derivation-in-loop` |
 | **Severity** | `info` |
 | **Category** | `evaluation` |
-| **Auto-Fixable** | Yes |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | C++ Nix & iets |
 | **Suppress** | `# nixperf: ignore[PERF131]` |
 
-## Overview
+## Why it hurts
 
-`lib.isDerivation value` is defined in Nixpkgs as `value: value.type or null == "derivation"`.
+`lib.isDerivation` is defined in Nixpkgs as `value: value.type or null == "derivation"`. Nix's attribute-selection-with-default operator (`x.type or null`) is a single native C++ bytecode/AST check that safely returns `null` even when `x` is not an attribute set. Wrapping that check in `lib.isDerivation` inside a hot traversal (`map`, `filter`, `foldl'`, `mapAttrs`, `concatMap`, etc.) forces the evaluator to look up `isDerivation`, allocate an `Env` frame, bind `value`, and execute a Nix closure call on every single element (22 hits across `nixpkgs`).
 
-## Why this is slow
+In **C++ Nix**, inlining `(x.type or null) == "derivation"` inside loops cuts **up to 29% of GC allocations** and **50% of `Env` frames and Nix function calls** (helping relieve `Env`-allocation hot spots surfaced by [RT016](#rt016)). In **`iets`**, avoiding per-element `Env` allocations directly reduces permanent worker-arena memory usage over large package sets.
 
-Calling `lib.isDerivation` inside a traversal callback (`map`, `filter`, `mapAttrs`, `filterAttrs`, `foldl'`, `any`, `all`) dispatches a pure-Nix function call and allocates an `Env` frame on every element. Inlining `(x.type or null) == "derivation"` is semantically identical for all Nix values (including non-attrsets such as `null`, integers, strings, lists, and functions) while saving **up to 29% of GC allocations** and **50% of `Env` frames and function calls**.
-
-## Bad
+## Before (slow)
 
 ```nix
 builtins.filter (x: lib.isDerivation x) items
 ```
 
-## Good
+## After (fast)
 
 ```nix
 builtins.filter (x: (x.type or null) == "derivation") items
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Run `nixperf lint -fix` or inline `(x.type or null) == "derivation"` inside hot traversal callbacks.
+- **Non-attrset elements**: `(x.type or null) == "derivation"` has the **exact same semantics** as `lib.isDerivation x` for every Nix value — including `null`, integers, strings, lists, and functions — because `.type or null` returns `null` when `x` is not an attrset.
+- **Outside loops & point-free usage**: `nixperf` only flags `lib.isDerivation` when called inside a traversal loop body. Top-level one-off checks and point-free `builtins.filter lib.isDerivation items` are left alone.
+- **Readability**: As an `info` rule, suppress in non-hot loops if you prefer the named helper: `# nixperf: ignore[PERF131]`.
 
-## Related
+## See also
 
 [PERF068](#perf068), [PERF126](#perf126), [PERF127](#perf127), [RT016](#rt016)

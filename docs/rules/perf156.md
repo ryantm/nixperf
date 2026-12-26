@@ -6,33 +6,35 @@
 | **Slug** | `concat-lists-two-elem-literal` |
 | **Severity** | `info` |
 | **Category** | `memory` |
-| **Auto-Fixable** | Yes |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | C++ Nix & iets |
 | **Suppress** | `# nixperf: ignore[PERF156]` |
 
-## Overview
+## Why it hurts
 
-Calling `builtins.concatLists [ a b ]` (or `lib.concatLists [ a b ]`) on a 2-element list literal allocates an outer 2-element list, two element thunks, and a primop lookup instead of running C++ `a ++ b` directly.
+While `builtins.concatLists` is the right choice for flattening **three or more** lists (avoiding repeated intermediate copies from chained `++` operators), calling it on a **2-element** literal list `[ a b ]` does strictly more work than `a ++ b`: Nix must look up `concatLists`, allocate a 2-element outer list array, wrap `a` and `b` in list-element thunks, and dispatch the `concatLists` primop before performing the exact same single array copy that the native C++ `++` operator executes directly.
 
-## Why this is slow
+Replacing `builtins.concatLists [ a b ]` with `a ++ b` eliminates **55%–89% of GC allocations**, **99.3%–100% of wrapper thunks**, and **33% of lookups** in **C++ Nix**. In **`iets`**, avoiding the throwaway 2-element outer list and primop call keeps bump-allocated worker arenas cleaner.
 
-Replacing `builtins.concatLists [ a b ]` with `a ++ b` eliminates **55%–89% of GC allocations**, **99.3%–100% of thunks**, and **33% of lookups** (note: for 3+ lists, `concatLists` avoids repeated copying of earlier elements and remains preferred).
-
-## Bad
+## Before (slow)
 
 ```nix
-builtins.concatLists [ listA listB ]
+allInputs = builtins.concatLists [ listA listB ];
 ```
 
-## Good
+## After (fast)
 
 ```nix
-listA ++ listB
+allInputs = listA ++ listB;
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Run `nixperf lint -fix` or replace 2-element `concatLists [ a b ]` with `a ++ b`.
+- **3 or more lists**: Do **not** rewrite `builtins.concatLists [ a b c ... ]` into `a ++ b ++ c ++ ...` — for longer chains, `builtins.concatLists` avoids O(K) intermediate array copies and is actively recommended by [PERF038](#perf038). `nixperf` triggers `PERF156` *only* on exact 2-element list literals.
+- **0 or 1 element**: `builtins.concatLists [ ]` (`[ ]`) and `builtins.concatLists [ a ]` (`a`) are simplified separately by [PERF076](#perf076).
+- **Operator precedence**: `++` binds looser than function application, so `f (builtins.concatLists [ a b ])` becomes `f (a ++ b)` (`nixperf lint -fix` handles parenthesization automatically).
+- Suppress specific cases (e.g., a list expected to grow to 3+ items) with `# nixperf: ignore[PERF156]`.
 
-## Related
+## See also
 
 [PERF038](#perf038), [PERF061](#perf061), [PERF076](#perf076)

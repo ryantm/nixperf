@@ -1,47 +1,51 @@
-# PERF050: Testing `intersectLists`/`subtractLists` emptiness instead of short-circuiting `builtins.any`/`builtins.all` {#perf050}
+# PERF050 — Testing `intersectLists`/`subtractLists` emptiness instead of short-circuiting `builtins.any`/`builtins.all` {#perf050}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF050` |
-| **Slug** | `intersect-or-subtract-lists-empty-check` |
+| **Rule ID** | `PERF050` (`intersect-or-subtract-lists-empty-check`) |
 | **Severity** | `warning` |
 | **Category** | `evaluation` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF050]` |
 
-## Overview
+## Why it hurts
 
-Testing `lib.intersectLists a b == [ ]` / `!= [ ]` or `lib.subtractLists a b == [ ]` / `!= [ ]` allocates and evaluates the full O(n * m) filtered list even when the answer is decided by the very first element.
+`lib.intersectLists a b` and `lib.subtractLists a b` both run `builtins.filter` over the entire second list `b`, checking `builtins.elem x a` for every element and materializing the full filtered output list before comparing it to `[ ]`.
 
-## Why this is slow
+- **C++ Nix:** Pays O(`|a| * |b|`) comparisons and allocates an intermediate result list on the Boehm GC heap even when the very first element of `b` already decides the boolean result. Replacing with `builtins.any` / `builtins.all` short-circuits in C++ at the first witness and allocates zero lists.
+- **`iets`:** Avoids both evaluating unnecessary `elem` thunks across the remaining tail of `b` and leaving a discarded filtered list permanently allocated in the bump-allocated worker arena.
 
-Both `lib.intersectLists` and `lib.subtractLists` run `builtins.filter` over the entire second list, performing `builtins.elem` scans against the first list and allocating a result list of all matches or differences. Using `builtins.any` (for overlap) or `builtins.all` (for subset/emptiness of difference) short-circuits immediately on the first witness and allocates zero intermediate lists.
+Measured across `n = 5..500`: **65%–93% fewer GC allocations** on early matches/failures (and **5%–81% fewer** even on full worst-case scans) with **~94% fewer thunks**. Appears **22 times** across `nixpkgs` with 100% precision.
 
-**Evaluation impact:** Measured across n=5..500: **65%–93% less GC allocation** on early matches/failures (and **5%–81% less** even in worst-case full scans) with **~94% fewer thunks**.
-
-## Bad
-
-```nix
-lib.intersectLists hostapdInterfaces wirelessInterfaces != [ ]
-lib.subtractLists supportedLocales requestedLocales == [ ]
-```
-
-## Good
+## Before (slow)
 
 ```nix
-builtins.any (x: builtins.elem x hostapdInterfaces) wirelessInterfaces
-builtins.all (x: builtins.elem x supportedLocales) requestedLocales
+{
+  hasOverlap = lib.intersectLists hostapdInterfaces wirelessInterfaces != [ ];
+  isSubset = lib.subtractLists supportedLocales requestedLocales == [ ];
+}
 ```
 
-## How to fix
+## After (fast)
 
-- `lib.intersectLists a b != [ ]` → `builtins.any (x: builtins.elem x a) b`
-- `lib.intersectLists a b == [ ]` → `!(builtins.any (x: builtins.elem x a) b)`
-- `lib.subtractLists a b == [ ]` → `builtins.all (x: builtins.elem x a) b`
-- `lib.subtractLists a b != [ ]` → `!(builtins.all (x: builtins.elem x a) b)`
+```nix
+{
+  hasOverlap = builtins.any (x: builtins.elem x hostapdInterfaces) wirelessInterfaces;
+  isSubset = builtins.all (x: builtins.elem x supportedLocales) requestedLocales;
+}
+```
 
-Safe deterministic rewrite via `nixperf lint -fix` (automatically picks a fresh lambda variable to avoid shadowing variables in `a`).
+## When to ignore / Edge cases
 
-## Related
+- **Rewrite table:**
+  - `lib.intersectLists a b != [ ]` → `builtins.any (x: builtins.elem x a) b`
+  - `lib.intersectLists a b == [ ]` → `!(builtins.any (x: builtins.elem x a) b)`
+  - `lib.subtractLists a b == [ ]` → `builtins.all (x: builtins.elem x a) b`
+  - `lib.subtractLists a b != [ ]` → `!(builtins.all (x: builtins.elem x a) b)`
+- **Argument order & shadowing:** `nixperf lint -fix` preserves exact `a`/`b` evaluation behavior and chooses a fresh lambda parameter if `x` appears free in `a`.
+- **Large string lists:** If both lists are large sets of strings, converting `a` to an attrset (or probing an existing attrset directly with `builtins.hasAttr`) drops complexity further from O(N * M) to O(M log N); see [PERF039](#perf039) and [PERF063](#perf063). Suppress exceptions with `# nixperf: ignore[PERF050]`.
 
-[PERF006](#perf006), [PERF039](#perf039)
+## See also
+
+[PERF006](#perf006), [PERF039](#perf039), [PERF063](#perf063), [RT014](#rt014)

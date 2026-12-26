@@ -52,6 +52,7 @@ func TestSuperoptFileFixAndDiff(t *testing.T) {
 	src := `{ lib, objs, xs }:
 {
   foos = builtins.map (x: x.foo) (builtins.filter (x: x ? foo) objs);
+  staticFoos = builtins.map (x: x.foo) (builtins.filter (x: x ? foo) [ { foo = 1; } { bar = 2; } ]);
   hasBig = builtins.length (builtins.filter (x: x > 100) (lib.reverseList (builtins.map (y: y * 2) xs))) > 0;
 }
 `
@@ -68,16 +69,19 @@ func TestSuperoptFileFixAndDiff(t *testing.T) {
 	if err != nil {
 		t.Fatalf("superopt file fix failed: %v", err)
 	}
-	if rep.AppliedFixes != 2 {
-		t.Fatalf("expected 2 applied fixes, got %d (opts=%+v)", rep.AppliedFixes, rep.Optimizations)
+	if rep.AppliedFixes != 3 {
+		t.Fatalf("expected 3 applied fixes, got %d (opts=%+v)", rep.AppliedFixes, rep.Optimizations)
 	}
 	updated, err := os.ReadFile(fpath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := string(updated)
-	if !strings.Contains(got, `builtins.catAttrs "foo" objs`) {
-		t.Errorf("expected catAttrs rewrite in %s", got)
+	if !strings.Contains(got, `builtins.concatMap`) {
+		t.Errorf("expected safe concatMap fusion for unknown objs in %s", got)
+	}
+	if !strings.Contains(got, `builtins.catAttrs "foo" [ { foo = 1; } { bar = 2; } ]`) {
+		t.Errorf("expected sound catAttrs rewrite for static attrset list in %s", got)
 	}
 	if !strings.Contains(got, `builtins.any`) || strings.Contains(got, `reverseList`) {
 		t.Errorf("expected multi-step deforestation in %s", got)
@@ -120,8 +124,8 @@ func TestSynthesizePreludeAndZeroPreludeLiveVerify(t *testing.T) {
 		`builtins.length (builtins.filter (x: x > 10) (lib.reverseList (builtins.map (y: y * 2) xs))) == 0`,
 		`builtins.map (x: x.foo) (builtins.filter (x: x ? foo) objs)`,
 		`builtins.concatMap (x: lib.optional (x ? bar) x.bar) objs`,
-		`lib.filterAttrs (k: _: builtins.hasAttr k mask) attrs`,
-		`lib.filterAttrs (k: _: !(builtins.elem k dropKeys)) attrs`,
+		`lib.filterAttrs (k: _: builtins.hasAttr k { b = true; d = true; }) attrs`,
+		`lib.filterAttrs (k: _: !(builtins.elem k [ "a" "c" ])) attrs`,
 		`builtins.elem "b" (builtins.attrNames attrs)`,
 		`builtins.map (k: s.${k}) (builtins.attrNames s)`,
 		`builtins.head (builtins.map (x: x.name) items)`,
@@ -203,5 +207,41 @@ func TestSuperoptDualTargetsIetsVsNix(t *testing.T) {
 		if bc == nil || !bc.Verified || !bc.IetsVerified {
 			t.Fatalf("Target=iets live verification failed: %+v", bc)
 		}
+	}
+}
+
+func TestSuperoptWithShadowingSoundness(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "with shadows bare filter",
+			src:  `with { filter = p: xs: [ ]; }; builtins.length (filter (x: x > 0) [ 1 2 ]) > 0`,
+		},
+		{
+			name: "with shadows lib",
+			src:  `with { lib = { reverseList = xs: [ 99 ]; }; }; lib.reverseList (lib.reverseList [ 1 2 ])`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			fpath := filepath.Join(tmp, "shadow.nix")
+			if err := os.WriteFile(fpath, []byte(tc.src+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			rep, err := Run(context.Background(), Options{
+				Paths:       []string{fpath},
+				MinCostDrop: 15.0,
+				Fix:         true,
+			})
+			if err != nil {
+				t.Fatalf("superopt.Run failed: %v", err)
+			}
+			if rep.AppliedFixes != 0 || len(rep.Optimizations) != 0 {
+				t.Fatalf("expected 0 optimizations under with-shadowing, got %d (%+v)", len(rep.Optimizations), rep.Optimizations)
+			}
+		})
 	}
 }

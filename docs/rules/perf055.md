@@ -1,40 +1,41 @@
-# PERF055: O(n^2) `lib.unique` called inside a fold accumulator causes O(n^3) blowup {#perf055}
+# PERF055 — O(n^2) `lib.unique` called inside a fold accumulator causes O(n^3) blowup {#perf055}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF055` |
-| **Slug** | `cubic-unique-in-fold` |
+| **Rule ID** | `PERF055` (`cubic-unique-in-fold`) |
 | **Severity** | `error` |
 | **Category** | `complexity` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `iets-amplified` (C++ Nix & `iets`) |
 | **Suppress** | `# nixperf: ignore[PERF055]` |
 
-## Overview
+## Why it hurts
 
-Calling `lib.unique` on the growing accumulator inside `foldl'` / `foldl` / `foldr` / `foldlAttrs` (for example, `foldl' (acc: x: lib.unique (acc ++ x)) [ ] lists`) re-runs an O(n^2) deduplication pass on every iteration, escalating total evaluation cost to **O(n^3)**.
+`lib.unique` runs in O(k^2) time and O(k^2) list-concat allocations on a list of length `k`. Calling `lib.unique` on the growing accumulator inside `foldl'`, `foldl`, `foldr`, or `foldlAttrs` executes that O(k^2) pass at every step `k = 1, 2, ..., n`, escalating total evaluation complexity to **O(n^3)**.
 
-## Why this is slow
+- **C++ Nix:** Every fold step copies `acc ++ x`, then `lib.unique` re-scans and re-copies the entire prefix quadratically via `elem` and `++`, flooding `list.concats`, `list.bytes`, and Boehm GC mark-sweep pauses. Concatenating once in O(n) with `builtins.concatLists` / `builtins.concatMap` and deduplicating once outside the fold drops complexity by an entire order of magnitude.
+- **`iets`:** Because bump-allocated worker arenas never reclaim dead intermediate lists mid-evaluation, O(n^3) dead list allocations permanently exhaust gigabytes of RSS even for moderate `n`.
 
-`lib.unique` itself performs O(k^2) `elem` scans and `++` list copies on a list of length `k`. Running `lib.unique` inside a fold over `n` items invokes O(k^2) work for `k = 1, 2, ..., n`, resulting in O(n^3) CPU and allocation blowup. Collecting all items first with O(n) `builtins.concatLists` / `builtins.concatMap` and calling `lib.unique` once outside the fold drops complexity by an entire order of magnitude.
+Measured across `n = 5..200`: **94.0% fewer GC allocations at `n = 50`** (16.6x) and **97.9% fewer GC allocations at `n = 200`** (48.5x — 13.7 MiB → 0.28 MiB).
 
-**Evaluation impact:** Measured across n=5..200: **94.0% less GC allocation at n=50** (16.6x) and **97.9% less GC allocation at n=200** (48.5x — 13.7 MiB → 0.28 MiB).
-
-## Bad
-
-```nix
-builtins.foldl' (acc: x: lib.unique (acc ++ x)) [ ] lists
-```
-
-## Good
+## Before (slow)
 
 ```nix
-lib.unique (builtins.concatLists lists)
+builtins.foldl' (acc: x: lib.unique (acc ++ x)) [ ] packageGroups
 ```
 
-## How to fix
+## After (fast)
 
-Hoist `lib.unique` outside the fold and concatenate once using `builtins.concatLists` or `builtins.concatMap`. Safe deterministic rewrite via `nixperf lint -fix` for direct `foldl' (acc: x: lib.unique (acc ++ ...)) [ ] xs` folds.
+```nix
+lib.unique (builtins.concatLists packageGroups)
+```
 
-## Related
+## When to ignore / Edge cases
 
-[PERF001](#perf001), [PERF054](#perf054)
+- **String-only lists:** If the elements are strings and `n` is large (hundreds+), you can drop even the outer O(n^2) `lib.unique` to O(n log n) via `builtins.attrNames (builtins.groupBy (x: x) (builtins.concatLists groups))` (note that `attrNames` returns strings in sorted order rather than first-seen order).
+- **Order preservation:** `lib.unique (builtins.concatLists lists)` preserves the exact first-occurrence order of `foldl' (acc: x: lib.unique (acc ++ x)) [ ] lists`.
+- **High-duplication degenerate case:** Only if a fold merges thousands of copies of the exact same 3-element list so `|acc|` stays tiny while raw `concatLists` would grow huge could per-step deduplication hold a smaller list — even then, deduplicating per-chunk or using an attrset set representation is dramatically faster. Suppress rare cases with `# nixperf: ignore[PERF055]`.
+
+## See also
+
+[PERF001](#perf001), [PERF054](#perf054), [PERF060](#perf060), [PERF071](#perf071), [RT002](#rt002), [RT031](#rt031)

@@ -869,18 +869,136 @@ func TestAuditFlakeLock_RealNixfiles(t *testing.T) {
 	if rep.TotalNodes < 20 {
 		t.Errorf("expected large real flake.lock (>20 nodes), got %d", rep.TotalNodes)
 	}
-	if rep.DistinctNixpkgsRevs < 2 || rep.DuplicateNixpkgsCount < 1 {
-		t.Errorf("expected duplicate nixpkgs in nixfiles flake.lock, got %+v", rep)
+	// /home/ryantm/p/nixfiles/flake.nix suppresses PERF078 on `determinate` via `# nixperf: ignore[PERF078]`.
+	// Verify sibling flake.nix suppression is honored when present.
+	if rep.SuppressedNixpkgsCount == 0 && rep.DuplicateNixpkgsCount == 0 {
+		t.Errorf("expected either suppressed or duplicate nixpkgs entries in nixfiles flake.lock, got %+v", rep)
 	}
-	if rep.EstimatedRAMSaveCppMin <= 0 || rep.EstimatedRAMSaveIetsMin <= 0 {
-		t.Errorf("expected positive RAM savings estimate, got %+v", rep)
+
+	// Without sibling flake.nix, test-fixture inputs under `nix` (`nixpkgs-23-11`, `nixpkgs-regression`, etc.)
+	// must be distinguished in TestFixtureDuplicates rather than inflating active RAM savings.
+	raw, err := os.ReadFile(realLock)
+	if err != nil {
+		t.Fatalf("read %s: %v", realLock, err)
 	}
-	t.Logf("nixfiles/flake.lock: %d total nodes, %d nixpkgs nodes (%d distinct revs, %d duplicates), est save %d-%d MiB (C++ Nix) / %d-%d MiB (iets)",
-		rep.TotalNodes, rep.TotalNixpkgsNodes, rep.DistinctNixpkgsRevs, rep.DuplicateNixpkgsCount,
-		rep.EstimatedRAMSaveCppMin, rep.EstimatedRAMSaveCppMax, rep.EstimatedRAMSaveIetsMin, rep.EstimatedRAMSaveIetsMax)
-	for _, dup := range rep.NixpkgsDuplicates {
-		t.Logf("  [%s] %s -> %s (%s, %.1fd %s, %d consumers): %s",
-			dup.Risk, dup.InputPath, dup.TargetNode, dup.RevShort, dup.AgeDeltaDays, dup.AgeDirection, dup.SharedConsumers, dup.SuggestedFollows)
+	rawRep, err := AuditFlakeLockBytes(realLock, raw)
+	if err != nil {
+		t.Fatalf("AuditFlakeLockBytes(%s) failed: %v", realLock, err)
+	}
+	if rawRep.TestFixtureNixpkgsCount < 2 {
+		t.Errorf("expected >= 2 test-fixture/indirect nix-flake inputs excluded from RAM savings, got %d (%+v)",
+			rawRep.TestFixtureNixpkgsCount, rawRep.TestFixtureDuplicates)
+	}
+	t.Logf("nixfiles/flake.lock: active=%d suppressed=%d fixtures=%d (raw active=%d, est save %d-%d MiB C++ Nix)",
+		rep.DuplicateNixpkgsCount, rep.SuppressedNixpkgsCount, rep.TestFixtureNixpkgsCount,
+		rawRep.DuplicateNixpkgsCount, rawRep.EstimatedRAMSaveCppMin, rawRep.EstimatedRAMSaveCppMax)
+}
+
+func TestAuditFlakeLock_SuppressionsAndTestFixtures(t *testing.T) {
+	lockJSON := `{
+  "nodes": {
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "determinate": "determinate",
+        "tool": "tool"
+      }
+    },
+    "nixpkgs": {
+      "locked": { "lastModified": 1800000000, "owner": "NixOS", "repo": "nixpkgs", "rev": "aaaaaaa1", "type": "github" }
+    },
+    "nixpkgs_det": {
+      "locked": { "lastModified": 1799000000, "owner": "NixOS", "repo": "nixpkgs", "rev": "bbbbbbb2", "type": "github" }
+    },
+    "nixpkgs_nix": {
+      "locked": { "lastModified": 1798000000, "owner": "NixOS", "repo": "nixpkgs", "rev": "ccccccc3", "type": "github" }
+    },
+    "nixpkgs-23-11": {
+      "locked": { "lastModified": 1700000000, "owner": "NixOS", "repo": "nixpkgs", "rev": "ddddddd4", "type": "github" }
+    },
+    "nixpkgs-regression": {
+      "locked": { "lastModified": 1650000000, "owner": "NixOS", "repo": "nixpkgs", "rev": "eeeeeee5", "type": "github" }
+    },
+    "nixpkgs_tool": {
+      "locked": { "lastModified": 1799800000, "owner": "NixOS", "repo": "nixpkgs", "rev": "fffffff6", "type": "github" }
+    },
+    "nix": {
+      "inputs": {
+        "nixpkgs": "nixpkgs_nix",
+        "nixpkgs-23-11": "nixpkgs-23-11",
+        "nixpkgs-regression": "nixpkgs-regression"
+      },
+      "locked": { "lastModified": 1799000000, "owner": "DeterminateSystems", "repo": "nix-src", "rev": "1111111", "type": "github" }
+    },
+    "determinate": {
+      "inputs": { "nixpkgs": "nixpkgs_det", "nix": "nix" },
+      "locked": { "lastModified": 1799500000, "owner": "DeterminateSystems", "repo": "determinate", "rev": "2222222", "type": "github" }
+    },
+    "tool": {
+      "inputs": { "nixpkgs": "nixpkgs_tool" },
+      "locked": { "lastModified": 1799900000, "owner": "example", "repo": "tool", "rev": "3333333", "type": "github" }
+    }
+  },
+  "root": "root",
+  "version": 7
+}`
+
+	// 1. Without flake.nix: determinate.nixpkgs + tool.nixpkgs = 2 active; nix's 3 inputs are fixtures/indirect.
+	noFlake, err := AuditFlakeLockBytes("flake.lock", []byte(lockJSON))
+	if err != nil {
+		t.Fatalf("AuditFlakeLockBytes failed: %v", err)
+	}
+	if noFlake.DuplicateNixpkgsCount != 2 {
+		t.Errorf("expected 2 active duplicate nixpkgs (determinate + tool), got %d: %+v", noFlake.DuplicateNixpkgsCount, noFlake.NixpkgsDuplicates)
+	}
+	if noFlake.TestFixtureNixpkgsCount != 3 {
+		t.Errorf("expected 3 test-fixture/indirect nix inputs, got %d: %+v", noFlake.TestFixtureNixpkgsCount, noFlake.TestFixtureDuplicates)
+	}
+	if noFlake.EstimatedRAMSaveCppMin != 2*CppNixRAMMinPerNixpkgsMiB || noFlake.EstimatedRAMSaveCppMax != 2*CppNixRAMMaxPerNixpkgsMiB {
+		t.Errorf("RAM estimate should reflect only 2 active duplicates, got %d-%d MiB", noFlake.EstimatedRAMSaveCppMin, noFlake.EstimatedRAMSaveCppMax)
+	}
+
+	// 2. With sibling flake.nix suppressing `determinate` via `# nixperf: ignore[PERF078]`:
+	//    only `tool` remains active (150-350 MiB), and `determinate` entries move to SuppressedDuplicates.
+	dir := t.TempDir()
+	flakeNix := `{
+  # nixperf: ignore[PERF078] Keep Determinate pinned for binary cache hits.
+  inputs.determinate.url = "github:DeterminateSystems/determinate";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs.tool.url = "github:example/tool";
+  outputs = { ... }: {};
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "flake.nix"), []byte(flakeNix), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(dir, "flake.lock")
+	if err := os.WriteFile(lockPath, []byte(lockJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	withSupp, err := AuditFlakeLock(lockPath)
+	if err != nil {
+		t.Fatalf("AuditFlakeLock failed: %v", err)
+	}
+	if withSupp.DuplicateNixpkgsCount != 1 || len(withSupp.NixpkgsDuplicates) != 1 || withSupp.NixpkgsDuplicates[0].DirectInput != "tool" {
+		t.Errorf("expected only unsuppressed `tool` active, got count=%d dups=%+v", withSupp.DuplicateNixpkgsCount, withSupp.NixpkgsDuplicates)
+	}
+	if withSupp.SuppressedNixpkgsCount < 1 || len(withSupp.SuppressedDuplicates) < 1 {
+		t.Errorf("expected determinate entries in SuppressedDuplicates, got count=%d list=%+v", withSupp.SuppressedNixpkgsCount, withSupp.SuppressedDuplicates)
+	}
+	if withSupp.EstimatedRAMSaveCppMin != CppNixRAMMinPerNixpkgsMiB || withSupp.EstimatedRAMSaveCppMax != CppNixRAMMaxPerNixpkgsMiB {
+		t.Errorf("expected RAM estimate for 1 active duplicate (%d-%d MiB), got %d-%d MiB",
+			CppNixRAMMinPerNixpkgsMiB, CppNixRAMMaxPerNixpkgsMiB, withSupp.EstimatedRAMSaveCppMin, withSupp.EstimatedRAMSaveCppMax)
+	}
+
+	// 3. File-level `# nixperf: ignore-file[PERF078]` suppresses all entries.
+	allSupp, err := AuditFlakeLockWithFlakeNix("flake.lock", []byte(lockJSON), []byte("# nixperf: ignore-file[PERF078]\n{ inputs.tool.url = \"github:example/tool\"; outputs = { ... }: {}; }\n"))
+	if err != nil {
+		t.Fatalf("AuditFlakeLockWithFlakeNix failed: %v", err)
+	}
+	if allSupp.DuplicateNixpkgsCount != 0 || allSupp.EstimatedRAMSaveCppMin != 0 {
+		t.Errorf("expected 0 active duplicates under ignore-file[PERF078], got %+v", allSupp)
 	}
 }
 

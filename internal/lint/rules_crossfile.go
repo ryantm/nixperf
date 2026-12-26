@@ -263,6 +263,7 @@ type importCallFact struct {
 	EndCol    int
 	Snippet   string
 	TargetKey string // "nixpkgs" or canonical local file path
+	ArgsKey   string // normalized arguments signature for parameterized local imports
 	IsNixpkgs bool
 	Display   string
 }
@@ -293,144 +294,256 @@ func collectFileGraphFacts(f *nixparse.File, supp *suppressions) fileGraphFacts 
 	}
 	baseDir := filepath.Dir(f.Path)
 	recordedReadSpans := make(map[int]bool)
-	nixparse.Walk(f.Root, func(node nixparse.Expr) bool {
-		app, ok := node.(*nixparse.AppExpr)
-		if !ok {
-			return true
+	var walk func(node nixparse.Expr, parent nixparse.Expr, inFormalDefault bool)
+	walk = func(node nixparse.Expr, parent nixparse.Expr, inFormalDefault bool) {
+		if node == nil {
+			return
 		}
-		fn, args := nixparse.FlattenApp(app)
-		fnName, ok := nixparse.StaticCallPath(fn)
-		if !ok {
-			return true
-		}
+		if app, ok := node.(*nixparse.AppExpr); ok {
+			// Only inspect outermost AppExpr of a curried application chain so multi-arg
+			// calls like `import ./foo.nix a b` are never double-counted.
+			isOutermost := true
+			if pApp, ok := parent.(*nixparse.AppExpr); ok && pApp.Fn == app {
+				isOutermost = false
+			}
+			if isOutermost {
+				fn, args := nixparse.FlattenApp(app)
+				if fnName, ok := nixparse.StaticCallPath(fn); ok {
+					// Collect cross-file static local data reads for PERF230.
+					if len(args) == 1 && !recordedReadSpans[app.Span.Start] {
+						sh := shortFnName(fnName)
+						var pathExpr *nixparse.PathExpr
+						var kind string
+						switch sh {
+						case "readFile", "readDir", "importJSON", "importTOML":
+							if pe, ok := nixparse.UnwrapParen(args[0]).(*nixparse.PathExpr); ok {
+								pathExpr = pe
+								kind = sh
+							}
+						case "fromJSON", "fromTOML":
+							if _, rfArgs, ok := matchCall(args[0], "readFile"); ok && len(rfArgs) == 1 {
+								if pe, ok := nixparse.UnwrapParen(rfArgs[0]).(*nixparse.PathExpr); ok {
+									pathExpr = pe
+									kind = sh + "(readFile)"
+									recordedReadSpans[nixparse.UnwrapParen(args[0]).GetSpan().Start] = true
+								}
+							}
+						}
+						if pathExpr != nil {
+							if lit, static := pathExpr.StaticPath(); static {
+								startPos := f.Lines.LineCol(app.Span.Start)
+								if supp == nil || !supp.isSuppressed("PERF230", startPos.Line) {
+									endOff := app.Span.End
+									if endOff > app.Span.Start {
+										endOff--
+									}
+									endPos := f.Lines.LineCol(endOff)
+									snippet := strings.TrimSpace(f.LineText(startPos.Line))
+									if len(snippet) > 160 {
+										snippet = snippet[:157] + "..."
+									}
+									resolved := filepath.Clean(filepath.Join(baseDir, lit))
+									if abs, err := filepath.Abs(resolved); err == nil {
+										resolved = abs
+									}
+									facts.DataReads = append(facts.DataReads, dataReadFact{
+										File:      f.Path,
+										Span:      app.Span,
+										Line:      startPos.Line,
+										Col:       startPos.Col,
+										EndLine:   endPos.Line,
+										EndCol:    endPos.Col,
+										Snippet:   snippet,
+										TargetKey: resolved,
+										Kind:      kind,
+										Display:   lit,
+									})
+								}
+							}
+						}
+					}
 
-		// Collect cross-file static local data reads for PERF230.
-		if len(args) == 1 && !recordedReadSpans[app.Span.Start] {
-			sh := shortFnName(fnName)
-			var pathExpr *nixparse.PathExpr
-			var kind string
-			switch sh {
-			case "readFile", "readDir", "importJSON", "importTOML":
-				if pe, ok := nixparse.UnwrapParen(args[0]).(*nixparse.PathExpr); ok {
-					pathExpr = pe
-					kind = sh
-				}
-			case "fromJSON", "fromTOML":
-				if rfFn, rfArgs, ok := matchCall(args[0], "readFile"); ok && len(rfArgs) == 1 {
-					_ = rfFn
-					if pe, ok := nixparse.UnwrapParen(rfArgs[0]).(*nixparse.PathExpr); ok {
-						pathExpr = pe
-						kind = sh + "(readFile)"
-						recordedReadSpans[nixparse.UnwrapParen(args[0]).GetSpan().Start] = true
+					// Collect cross-file `import` calls for PERF079 (skipping formal defaults like `{ pkgs ? import <nixpkgs> {} }:`).
+					if !inFormalDefault && (fnName == "import" || fnName == "builtins.import") && len(args) >= 2 {
+						startPos := f.Lines.LineCol(app.Span.Start)
+						if supp == nil || !supp.isSuppressed("PERF079", startPos.Line) {
+							endOff := app.Span.End
+							if endOff > app.Span.Start {
+								endOff--
+							}
+							endPos := f.Lines.LineCol(endOff)
+							snippet := strings.TrimSpace(f.LineText(startPos.Line))
+							if len(snippet) > 160 {
+								snippet = snippet[:157] + "..."
+							}
+
+							// Case 1: exact `import <nixpkgs> { ... }` or `import nixpkgs { ... }` or `import inputs.nixpkgs { ... }`
+							u0 := nixparse.UnwrapParen(args[0])
+							if sp, ok := u0.(*nixparse.SearchPath); ok && sp.Raw == "<nixpkgs>" {
+								facts.Imports = append(facts.Imports, importCallFact{
+									File:      f.Path,
+									Span:      app.Span,
+									Line:      startPos.Line,
+									Col:       startPos.Col,
+									EndLine:   endPos.Line,
+									EndCol:    endPos.Col,
+									Snippet:   snippet,
+									TargetKey: "nixpkgs",
+									IsNixpkgs: true,
+									Display:   sp.Raw,
+								})
+							} else if p, ok := nixparse.StaticCallPath(u0); ok && (p == "nixpkgs" || p == "inputs.nixpkgs" || strings.HasSuffix(p, ".nixpkgs")) {
+								facts.Imports = append(facts.Imports, importCallFact{
+									File:      f.Path,
+									Span:      app.Span,
+									Line:      startPos.Line,
+									Col:       startPos.Col,
+									EndLine:   endPos.Line,
+									EndCol:    endPos.Col,
+									Snippet:   snippet,
+									TargetKey: "nixpkgs",
+									IsNixpkgs: true,
+									Display:   p,
+								})
+							} else if pe, ok := u0.(*nixparse.PathExpr); ok {
+								// Case 2: Parameterized local file import `import ./lib.nix <args...>`
+								if lit, static := pe.StaticPath(); static && strings.HasSuffix(lit, ".nix") {
+									resolved := filepath.Clean(filepath.Join(baseDir, lit))
+									if abs, err := filepath.Abs(resolved); err == nil {
+										resolved = abs
+									}
+									argParts := make([]string, 0, len(args)-1)
+									for _, a := range args[1:] {
+										argParts = append(argParts, strings.Join(strings.Fields(f.Slice(a.GetSpan())), " "))
+									}
+									facts.Imports = append(facts.Imports, importCallFact{
+										File:      f.Path,
+										Span:      app.Span,
+										Line:      startPos.Line,
+										Col:       startPos.Col,
+										EndLine:   endPos.Line,
+										EndCol:    endPos.Col,
+										Snippet:   snippet,
+										TargetKey: resolved,
+										ArgsKey:   strings.Join(argParts, " "),
+										IsNixpkgs: false,
+										Display:   lit,
+									})
+								}
+							}
+						}
 					}
 				}
 			}
-			if pathExpr != nil {
-				if lit, static := pathExpr.StaticPath(); static {
-					startPos := f.Lines.LineCol(app.Span.Start)
-					if supp == nil || !supp.isSuppressed("PERF230", startPos.Line) {
-						endOff := app.Span.End
-						if endOff > app.Span.Start {
-							endOff--
+		}
+
+		switch n := node.(type) {
+		case *nixparse.StringExpr:
+			for _, p := range n.Parts {
+				if p.IsExpr {
+					walk(p.Expr, node, inFormalDefault)
+				}
+			}
+		case *nixparse.PathExpr:
+			for _, p := range n.Parts {
+				if p.IsExpr {
+					walk(p.Expr, node, inFormalDefault)
+				}
+			}
+		case *nixparse.ListExpr:
+			for _, el := range n.Elems {
+				walk(el, node, inFormalDefault)
+			}
+		case *nixparse.AttrSetExpr:
+			for _, b := range n.Bindings {
+				switch nb := b.(type) {
+				case *nixparse.AttrBinding:
+					for _, seg := range nb.Path {
+						if seg.IsDynamic {
+							walk(seg.Dynamic, node, inFormalDefault)
 						}
-						endPos := f.Lines.LineCol(endOff)
-						snippet := strings.TrimSpace(f.LineText(startPos.Line))
-						if len(snippet) > 160 {
-							snippet = snippet[:157] + "..."
+					}
+					walk(nb.Value, node, inFormalDefault)
+				case *nixparse.InheritBinding:
+					if nb.From != nil {
+						walk(nb.From, node, inFormalDefault)
+					}
+					for _, seg := range nb.Attrs {
+						if seg.IsDynamic {
+							walk(seg.Dynamic, node, inFormalDefault)
 						}
-						resolved := filepath.Clean(filepath.Join(baseDir, lit))
-						if abs, err := filepath.Abs(resolved); err == nil {
-							resolved = abs
-						}
-						facts.DataReads = append(facts.DataReads, dataReadFact{
-							File:      f.Path,
-							Span:      app.Span,
-							Line:      startPos.Line,
-							Col:       startPos.Col,
-							EndLine:   endPos.Line,
-							EndCol:    endPos.Col,
-							Snippet:   snippet,
-							TargetKey: resolved,
-							Kind:      kind,
-							Display:   lit,
-						})
 					}
 				}
 			}
-		}
-
-		if (fnName != "import" && fnName != "builtins.import") || len(args) < 2 {
-			return true
-		}
-		startPos := f.Lines.LineCol(app.Span.Start)
-		if supp != nil && supp.isSuppressed("PERF079", startPos.Line) {
-			return true
-		}
-		endOff := app.Span.End
-		if endOff > app.Span.Start {
-			endOff--
-		}
-		endPos := f.Lines.LineCol(endOff)
-		snippet := strings.TrimSpace(f.LineText(startPos.Line))
-		if len(snippet) > 160 {
-			snippet = snippet[:157] + "..."
-		}
-
-		// Case 1: `import <nixpkgs> { ... }` or `import nixpkgs { ... }` or `import inputs.nixpkgs { ... }`
-		u0 := nixparse.UnwrapParen(args[0])
-		if sp, ok := u0.(*nixparse.SearchPath); ok && (sp.Raw == "<nixpkgs>" || strings.HasPrefix(sp.Raw, "<nixpkgs/")) {
-			facts.Imports = append(facts.Imports, importCallFact{
-				File:      f.Path,
-				Span:      app.Span,
-				Line:      startPos.Line,
-				Col:       startPos.Col,
-				EndLine:   endPos.Line,
-				EndCol:    endPos.Col,
-				Snippet:   snippet,
-				TargetKey: "nixpkgs",
-				IsNixpkgs: true,
-				Display:   sp.Raw,
-			})
-			return true
-		}
-		if p, ok := nixparse.StaticCallPath(u0); ok && (p == "nixpkgs" || p == "inputs.nixpkgs" || strings.HasSuffix(p, ".nixpkgs")) {
-			facts.Imports = append(facts.Imports, importCallFact{
-				File:      f.Path,
-				Span:      app.Span,
-				Line:      startPos.Line,
-				Col:       startPos.Col,
-				EndLine:   endPos.Line,
-				EndCol:    endPos.Col,
-				Snippet:   snippet,
-				TargetKey: "nixpkgs",
-				IsNixpkgs: true,
-				Display:   p,
-			})
-			return true
-		}
-		// Case 2: Parameterized local file import `import ./lib.nix { ... }`
-		if pe, ok := u0.(*nixparse.PathExpr); ok {
-			if lit, static := pe.StaticPath(); static && strings.HasSuffix(lit, ".nix") {
-				resolved := filepath.Clean(filepath.Join(baseDir, lit))
-				if abs, err := filepath.Abs(resolved); err == nil {
-					resolved = abs
+		case *nixparse.LetExpr:
+			for _, b := range n.Bindings {
+				switch nb := b.(type) {
+				case *nixparse.AttrBinding:
+					for _, seg := range nb.Path {
+						if seg.IsDynamic {
+							walk(seg.Dynamic, node, inFormalDefault)
+						}
+					}
+					walk(nb.Value, node, inFormalDefault)
+				case *nixparse.InheritBinding:
+					if nb.From != nil {
+						walk(nb.From, node, inFormalDefault)
+					}
+					for _, seg := range nb.Attrs {
+						if seg.IsDynamic {
+							walk(seg.Dynamic, node, inFormalDefault)
+						}
+					}
 				}
-				facts.Imports = append(facts.Imports, importCallFact{
-					File:      f.Path,
-					Span:      app.Span,
-					Line:      startPos.Line,
-					Col:       startPos.Col,
-					EndLine:   endPos.Line,
-					EndCol:    endPos.Col,
-					Snippet:   snippet,
-					TargetKey: resolved,
-					IsNixpkgs: false,
-					Display:   lit,
-				})
 			}
+			walk(n.Body, node, inFormalDefault)
+		case *nixparse.IfExpr:
+			walk(n.Cond, node, inFormalDefault)
+			walk(n.Then, node, inFormalDefault)
+			walk(n.Else, node, inFormalDefault)
+		case *nixparse.WithExpr:
+			walk(n.Namespace, node, inFormalDefault)
+			walk(n.Body, node, inFormalDefault)
+		case *nixparse.AssertExpr:
+			walk(n.Cond, node, inFormalDefault)
+			walk(n.Body, node, inFormalDefault)
+		case *nixparse.LambdaExpr:
+			for _, fm := range n.Formals {
+				if fm.Default != nil {
+					walk(fm.Default, node, true)
+				}
+			}
+			walk(n.Body, node, inFormalDefault)
+		case *nixparse.AppExpr:
+			walk(n.Fn, node, inFormalDefault)
+			walk(n.Arg, node, inFormalDefault)
+		case *nixparse.SelectExpr:
+			walk(n.Target, node, inFormalDefault)
+			for _, seg := range n.Path {
+				if seg.IsDynamic {
+					walk(seg.Dynamic, node, inFormalDefault)
+				}
+			}
+			if n.Default != nil {
+				walk(n.Default, node, inFormalDefault)
+			}
+		case *nixparse.HasAttrExpr:
+			walk(n.Target, node, inFormalDefault)
+			for _, seg := range n.Path {
+				if seg.IsDynamic {
+					walk(seg.Dynamic, node, inFormalDefault)
+				}
+			}
+		case *nixparse.UnaryExpr:
+			walk(n.Expr, node, inFormalDefault)
+		case *nixparse.BinaryExpr:
+			walk(n.Left, node, inFormalDefault)
+			walk(n.Right, node, inFormalDefault)
+		case *nixparse.ParenExpr:
+			walk(n.Expr, node, inFormalDefault)
 		}
-		return true
-	})
+	}
+	walk(f.Root, nil, false)
 	facts.Interproc = collectInterprocGraphFacts(f, supp)
 	return facts
 }
@@ -442,7 +555,12 @@ func analyzeCrossFileGraph(results []FileResult, opts Options) []Diagnostic {
 		byTarget := make(map[string][]importCallFact)
 		for _, fr := range results {
 			for _, imp := range fr.graphFacts.Imports {
-				byTarget[imp.TargetKey] = append(byTarget[imp.TargetKey], imp)
+				key := imp.TargetKey
+				if !imp.IsNixpkgs {
+					// Only group parameterized local imports when callers pass syntactically identical arguments.
+					key = imp.TargetKey + "\x00" + imp.ArgsKey
+				}
+				byTarget[key] = append(byTarget[key], imp)
 			}
 		}
 
@@ -482,10 +600,11 @@ func analyzeCrossFileGraph(results []FileResult, opts Options) []Diagnostic {
 					})
 				}
 			} else {
-				// Parameterized local import `import ./foo.nix { ... }` called >= 3 times across >= 2 files.
+				// Parameterized local import `import ./foo.nix <same-args>` called >= 3 times across >= 2 distinct files.
 				if len(calls) < 3 || len(distinctFiles) < 2 {
 					continue
 				}
+				baseTarget := calls[0].TargetKey
 				reported := make(map[string]bool)
 				for _, c := range calls {
 					if reported[c.File] {
@@ -503,7 +622,7 @@ func analyzeCrossFileGraph(results []FileResult, opts Options) []Diagnostic {
 						EndLine:    c.EndLine,
 						EndCol:     c.EndCol,
 						Span:       c.Span,
-						Message:    fmt.Sprintf("Parameterized `import %s { ... }` is called %d times across %d files; Nix memoizes `import` only, not re-applying the returned function.", filepath.Base(target), len(calls), len(distinctFiles)),
+						Message:    fmt.Sprintf("Parameterized `import %s { ... }` is called %d times across %d files with identical arguments; Nix memoizes `import` only, not re-applying the returned function.", filepath.Base(baseTarget), len(calls), len(distinctFiles)),
 						Impact:     meta.Impact,
 						Suggestion: "Evaluate the parameterized helper once at the top level and pass the result down via `specialArgs`, `_module.args`, or function arguments.",
 						DocsURL:    meta.DocsURL,

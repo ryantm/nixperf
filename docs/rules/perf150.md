@@ -6,33 +6,42 @@
 | **Slug** | `redundant-double-idempotent-call` |
 | **Severity** | `warning` |
 | **Category** | `memory` |
-| **Auto-Fixable** | Yes |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | C++ Nix & iets |
 | **Suppress** | `# nixperf: ignore[PERF150]` |
 
-## Overview
+## Why it hurts
 
-Nesting an idempotent pure-Nix `lib` function directly inside itself — such as `lib.flatten (lib.flatten xs)`, `lib.toLower (lib.toLower s)`, `lib.toUpper (lib.toUpper s)`, `lib.trim (lib.trim s)`, or `lib.cleanSource (lib.cleanSource p)` — repeats the entire traversal for an identical result.
+The Nixpkgs helpers `lib.flatten`, `lib.toLower`, `lib.toUpper`, `lib.trim`, and `lib.cleanSource` are all idempotent (`f (f x) == f x`), yet none of them are free:
+- `lib.flatten` recursively walks every element of the list and rebuilds it;
+- `lib.toLower` / `lib.toUpper` run 26-entry `builtins.replaceStrings` scans;
+- `lib.trim` executes regex matching via `builtins.match`;
+- `lib.cleanSource` wraps a path in a pure-Nix `cleanSourceWith` filter callback that runs on every directory entry during store copying.
 
-## Why this is slow
+Nesting a duplicate outer call repeats that entire pure-Nix traversal and allocates a redundant copy of the output. In **C++ Nix**, removing the redundant outer layer cuts **8%–46% of GC allocations** and **33%–99.8% of thunks**. In **`iets`**, skipping the redundant pass avoids allocating a second copy of the list, string, or filtered-source thunk graph in bump-allocated worker arenas.
 
-Because each of these functions is implemented in pure Nix (recursive list flattening, 26-entry `replaceStrings`, regex matching, or source filtering), calling it twice allocates redundant intermediate lists, strings, or filter layers (**8%–46% extra GC allocations** and **33%–99.8% more thunks**).
-
-## Bad
-
-```nix
-lib.flatten (lib.flatten xs)
-```
-
-## Good
+## Before (slow)
 
 ```nix
-lib.flatten xs
+flat = lib.flatten (lib.flatten xs);
+clean = lib.trim (lib.trim rawInput);
+src = lib.cleanSource (lib.cleanSource ./.);
 ```
 
-## How to fix
+## After (fast)
 
-Run `nixperf lint -fix` or remove the redundant outer call.
+```nix
+flat = lib.flatten xs;
+clean = lib.trim rawInput;
+src = lib.cleanSource ./.;
+```
 
-## Related
+## When to ignore / Edge cases
+
+- **Arbitrary nesting depth**: `nixperf` peels any nesting depth (`f (f (f x))`) down to a single `f x` in one rewrite.
+- **Locally shadowed functions**: `nixperf` matches qualified `lib.*` calls (and unqualified names only inside `with` scopes); if a local `with` binding shadows one of these names with a non-idempotent custom function, suppress with `# nixperf: ignore[PERF150]`.
+- **Single-level lists**: If `xs` is already guaranteed to be a list of lists (depth 2), prefer `builtins.concatLists xs` over even a single `lib.flatten xs` (see [PERF023](#perf023)).
+
+## See also
 
 [PERF023](#perf023), [PERF076](#perf076), [PERF148](#perf148)

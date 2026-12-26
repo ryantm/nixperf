@@ -1,51 +1,49 @@
-# PERF088: `builtins.sort` comparator invokes pure-Nix parsing/allocation on every comparison {#perf088}
+# PERF088 — `builtins.sort` comparator invokes pure-Nix parsing/allocation on every comparison {#perf088}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF088` |
-| **Slug** | `expensive-sort-comparator` |
+| **Rule ID** | `PERF088` (`expensive-sort-comparator`) |
 | **Severity** | `warning` |
 | **Category** | `complexity` |
-| **Auto-Fixable** | No |
+| **Auto-fixable** | No |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF088]` |
 
-## Overview
+## Why it hurts
 
-Invoking pure-Nix string/regex/I/O operations (`lib.splitString`, `builtins.split`, `builtins.match`, `lib.toLower`, `lib.toUpper`, `builtins.replaceStrings`, `builtins.readFile`, `builtins.fromJSON`, `builtins.fromTOML`) inside a `builtins.sort` comparator recomputes the derived sort key $O(n \log n)$ times instead of $O(n)$ times.
+`builtins.sort` runs an O(n log n) comparison sort (`std::stable_sort` in C++ Nix), invoking the comparator lambda on pairs of elements repeatedly. Calling expensive parsing or allocation helpers—`lib.splitString`, `builtins.split`, `builtins.match`, `lib.toLower`, `lib.toUpper`, `builtins.replaceStrings`, `builtins.readFile`, `builtins.fromJSON`, or `builtins.fromTOML`—inside the comparator recomputes the same sort key O(log n) times for every element instead of once.
 
-*(Note: native C++ comparators like `lib.versionOlder` / `builtins.compareVersions` are intentionally not flagged because they benchmark faster directly than a Schwarzian `splitVersion` wrapper.)*
+In C++ Nix, repeated regex/string splitting inside comparators drives 25%–96% extra Boehm GC allocations and 34%–70% more thunks. In `iets`, every redundant intermediate list, regex match, and string allocation remains live in the bump arena for the duration of evaluation.
 
-## Why this is slow
-
-Benchmarked for `lib.splitString` inside `builtins.sort` vs a Schwarzian decorate-sort-undecorate transform (`n = 10..200`):
-- **-25.0% to -96.5% GC allocations**
-- **-34.2% to -70.5% thunks**
-
-## Bad
+## Before (slow)
 
 ```nix
-builtins.sort (a: b:
+builtins.sort (
+  a: b:
   builtins.elemAt (lib.splitString "-" a) 1
   < builtins.elemAt (lib.splitString "-" b) 1
-) items
+) entries
 ```
 
-## Good
+## After (fast)
 
 ```nix
 let
   decorated = builtins.map (v: {
     inherit v;
     k = builtins.elemAt (lib.splitString "-" v) 1;
-  }) items;
+  }) entries;
+  sorted = builtins.sort (a: b: a.k < b.k) decorated;
 in
-builtins.map (x: x.v) (builtins.sort (a: b: a.k < b.k) decorated)
+builtins.map (x: x.v) sorted
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Precompute each element's sort key once via `builtins.map` (Schwarzian transform), sort by the precomputed key, and unwrap the original values with `builtins.map (x: x.v)`.
+- **Tiny lists**: For lists with fewer than ~15 elements, the Schwarzian (decorate–sort–undecorate) transform's extra wrapper attrsets can match or slightly exceed the comparator savings.
+- **Custom comparison semantics**: If comparing two keys requires a relational function rather than `<` (such as `builtins.compareVersions`), still pre-extract the version string once per element, then sort with `a: b: builtins.compareVersions a.k b.k < 0`.
+- Suppress on tiny or cold one-shot sorts with `# nixperf: ignore[PERF088]`.
 
-## Related
+## See also
 
-[PERF052](#perf052)
+[PERF052](#perf052), [PERF101](#perf101), [PERF121](#perf121), [RT011](#rt011), [RT022](#rt022)

@@ -1,47 +1,50 @@
-# PERF065: Same static path read multiple times via `readFile`/`readDir`/`importJSON`/`importTOML` in one file {#perf065}
+# PERF065 — Same static path read multiple times via `readFile`/`readDir`/`importJSON`/`importTOML` in one file {#perf065}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF065` |
-| **Slug** | `repeated-static-read-file` |
+| **Rule ID** | `PERF065` (`repeated-static-read-file`) |
 | **Severity** | `warning` |
 | **Category** | `io` |
-| **Auto-Fixable** | No |
+| **Auto-fixable** | No |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF065]` |
 
-## Overview
+## Why it hurts
 
-Calling `builtins.readFile`, `builtins.readDir`, `lib.importJSON`, or `lib.importTOML` multiple times on the exact same static path (e.g., `./ca.cert.pem` or `./packages.toml`) within a single Nix file performs redundant filesystem I/O, JSON/TOML parsing, and duplicate allocations.
+Unlike `import ./file.nix` (which Nix memoizes in `fileEvalCache`), separate calls to `builtins.readFile`, `builtins.readDir`, `lib.importJSON`, or `lib.importTOML` on the exact same static path are **not** deduplicated by the evaluator.
 
-## Why this is slow
+- **C++ Nix:** Each AST call site opens and reads the file from disk (or stats the directory), allocates a brand-new string or parsed JSON/TOML attrset tree on the Boehm GC heap, and re-interns keys. Hoisting the read once into a `let` binding shares a single evaluated `Value*` pointer across all references.
+- **`iets`:** Each duplicate call performs blocking filesystem I/O and writes another permanent copy of the file contents or parsed JSON/TOML structure into bump-allocated worker arenas with no mid-eval reclamation.
 
-Nix does not automatically deduplicate separate `builtins.readFile ./foo` AST nodes. Each call opens, reads, and allocates a fresh string in evaluator memory. Hoisting the read into a shared `let` binding ensures the file is read once and shared by pointer across all uses.
+Appears **8 times** across `nixpkgs` with 100% precision.
 
-## Bad
+## Before (slow)
 
 ```nix
 {
-  certA = builtins.readFile ./ca.cert.pem;
-  certB = builtins.readFile ./ca.cert.pem;
+  version = (lib.importJSON ./package.json).version;
+  deps = (lib.importJSON ./package.json).dependencies;
 }
 ```
 
-## Good
+## After (fast)
 
 ```nix
 let
-  caCert = builtins.readFile ./ca.cert.pem;
+  pkgJson = lib.importJSON ./package.json;
 in
 {
-  certA = caCert;
-  certB = caCert;
+  version = pkgJson.version;
+  deps = pkgJson.dependencies;
 }
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Bind `builtins.readFile ./path` once in an enclosing `let` binding and reference that binding everywhere the file contents are needed.
+- **Mutually exclusive lazy branches:** If two `builtins.readFile ./foo` calls live in mutually exclusive branches (e.g., `if cond then ... else ...` or independent top-level outputs that are never evaluated together), only one runs per evaluation — hoisting into a shared `let` is still lazy (a Nix `let` binding is only forced if referenced!) and keeps the code DRY with zero downside.
+- **Escaping closure caveat (C++ Nix):** Avoid hoisting a huge `importJSON` binding into the *same* `let` block as an unrelated long-lived escaping lambda that does not use it (see [PERF235](#perf235)); scope the `let` tightly around its consumers.
+- Suppress exceptions with `# nixperf: ignore[PERF065]`.
 
-## Related
+## See also
 
-[PERF020](#perf020), [PERF021](#perf021)
+[PERF020](#perf020), [PERF021](#perf021), [PERF235](#perf235), [PERF241](#perf241), [RT006](#rt006)

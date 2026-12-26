@@ -1,12 +1,12 @@
 package profile
 
 import (
-	"encoding/json"
 	"fmt"
-	"html"
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/ryantm/nixperf/internal/report"
 )
 
 // htmlFlameNode represents one node in the interactive SVG icicle & collapsible flamegraph tree.
@@ -55,344 +55,431 @@ type storeBlastDir struct {
 // breakdown, and runtime anomalies.
 func FormatHTML(r *ProfileResult) string {
 	if r == nil {
-		return "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>nixperf Report</title></head><body><h1>No profile data</h1></body></html>\n"
+		return report.RenderPage(report.HTMLPage{
+			Title:    "nixperf Report",
+			NoScript: true,
+			Sections: []report.HTMLSection{
+				{Title: "No profile data", BodyHTML: "<p class=\"muted\">No evaluation profile data was provided.</p>"},
+			},
+		})
 	}
 
-	var b strings.Builder
 	evalLabel := r.Evaluator
 	if evalLabel == "" {
 		evalLabel = "nix"
 	}
-	title := fmt.Sprintf("nixperf Profile Report (%s)", evalLabel)
 
-	b.WriteString("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
-	b.WriteString("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n")
-	fmt.Fprintf(&b, "<title>%s</title>\n", html.EscapeString(title))
-	b.WriteString("<style>\n")
-	b.WriteString(htmlReportCSS)
-	b.WriteString("\n</style>\n</head>\n<body>\n<div class=\"container\">\n")
-
-	// Header
-	b.WriteString("<header class=\"header\">\n<div>\n")
-	fmt.Fprintf(&b, "<h1>nixperf Evaluation Profile <span class=\"badge badge-eval\">%s</span>", html.EscapeString(evalLabel))
+	badges := []report.HTMLBadge{{Text: evalLabel, Tone: "accent"}}
 	if r.OOMKilled {
-		b.WriteString(" <span class=\"badge badge-high\">OOM KILLED</span>")
+		badges = append(badges, report.HTMLBadge{Text: "OOM KILLED", Tone: "bad"})
 	}
 	if r.NixOSModules != nil && r.NixOSModules.Detected {
-		b.WriteString(" <span class=\"badge badge-module\">evalModules</span>")
-	}
-	b.WriteString("</h1>\n")
-	fmt.Fprintf(&b, "<div class=\"meta\"><span><strong>Version:</strong> <code>%s</code></span>", html.EscapeString(r.NixVersion))
-	if r.Timestamp != "" {
-		fmt.Fprintf(&b, "<span><strong>Timestamp:</strong> %s</span>", html.EscapeString(r.Timestamp))
+		badges = append(badges, report.HTMLBadge{Text: "evalModules", Tone: "info"})
 	}
 	if r.ExitCode != 0 {
-		fmt.Fprintf(&b, "<span class=\"badge badge-high\">Exit %d</span>", r.ExitCode)
+		badges = append(badges, report.HTMLBadge{Text: fmt.Sprintf("Exit %d", r.ExitCode), Tone: "bad"})
 	}
-	b.WriteString("</div>\n")
+
+	var meta strings.Builder
+	fmt.Fprintf(&meta, "<div class=\"meta\"><span><strong>Version:</strong> <code>%s</code></span>", report.EscapeHTML(r.NixVersion))
+	if r.Timestamp != "" {
+		fmt.Fprintf(&meta, "<span><strong>Timestamp:</strong> %s</span>", report.EscapeHTML(r.Timestamp))
+	}
+	meta.WriteString("</div>\n")
 	if len(r.Command) > 0 {
-		fmt.Fprintf(&b, "<div class=\"cmd\"><code>%s</code></div>\n", html.EscapeString(strings.Join(r.Command, " ")))
-	}
-	b.WriteString("</div>\n")
-	b.WriteString("<button id=\"themeToggle\" class=\"btn\" type=\"button\" title=\"Toggle light/dark theme\">Toggle Theme</button>\n")
-	b.WriteString("</header>\n")
-
-	// OOM Diagnosis Banner
-	if r.OOMKilled {
-		b.WriteString("<section class=\"oom-banner\">\n")
-		fmt.Fprintf(&b, "<strong>OOM Kill Detected (Exit %d):</strong> Evaluation reached <strong>%.1f MiB</strong> Peak RSS over %.1f ms before termination.",
-			r.ExitCode, bytesToMiB(r.Process.PeakRSSBytes), r.WallMs)
-		if len(r.MemoryTimeline) >= 2 {
-			fmt.Fprintf(&b, " Live <code>/proc</code> sampler captured %d points (avg growth <strong>%+.1f MiB/s</strong>).",
-				len(r.MemoryTimeline), memoryGrowthRateMiBPerSec(r.MemoryTimeline))
-		}
-		b.WriteString(" Partial telemetry is preserved below.\n</section>\n")
+		fmt.Fprintf(&meta, "<div class=\"cmd\"><code>%s</code></div>\n", report.EscapeHTML(strings.Join(r.Command, " ")))
 	}
 
-	// 1. Headline Metric Cards
-	b.WriteString("<section class=\"cards\">\n")
+	// 1. Headline KPI Cards
 	wallSub := fmt.Sprintf("User %.1f ms · Sys %.1f ms", r.Process.UserCPUMs, r.Process.SysCPUMs)
 	if r.MultiRun != nil {
 		wallSub = fmt.Sprintf("Median of %d runs (%.1f–%.1f ms)", r.MultiRun.Runs, r.MultiRun.MinWallMs, r.MultiRun.MaxWallMs)
 	}
-	writeHTMLCard(&b, "Wall Time", fmt.Sprintf("%.1f ms", r.WallMs), wallSub, "")
 	rssTone := ""
 	rssSub := "OS resident high-water mark"
 	if r.OOMKilled {
-		rssTone = "card-danger"
+		rssTone = "bad"
 		rssSub = "OOM killed · live peak"
 	} else if len(r.MemoryTimeline) >= 2 {
 		rssSub = fmt.Sprintf("%d live samples · %+.1f MiB/s", len(r.MemoryTimeline), memoryGrowthRateMiBPerSec(r.MemoryTimeline))
 	}
-	writeHTMLCard(&b, "Peak RSS", fmt.Sprintf("%.1f MiB", bytesToMiB(r.Process.PeakRSSBytes)), rssSub, rssTone)
 
+	kpis := []report.HTMLKPI{
+		{Label: "Wall Time", Value: fmt.Sprintf("%.1f ms", r.WallMs), Sub: wallSub},
+		{Label: "Peak RSS", Value: fmt.Sprintf("%.1f MiB", bytesToMiB(r.Process.PeakRSSBytes)), Sub: rssSub, Tone: rssTone},
+	}
 	if r.IetsStats != nil {
 		is := r.IetsStats
-		writeHTMLCard(&b, "Bump Arena", fmt.Sprintf("%.2f MiB", bytesToMiB(is.ArenaBytes)),
-			fmt.Sprintf("Mapped %.1f MiB · No mid-eval GC", bytesToMiB(is.ArenaMappedBytes)), "")
-		writeHTMLCard(&b, "IR Compile", fmt.Sprintf("%.2f ms", is.CompileMs),
-			fmt.Sprintf("%d files · IR %s bytes", is.Files, fmtInt(is.IRSize)), "")
+		kpis = append(kpis,
+			report.HTMLKPI{
+				Label: "Bump Arena",
+				Value: fmt.Sprintf("%.2f MiB", bytesToMiB(is.ArenaBytes)),
+				Sub:   fmt.Sprintf("Mapped %.1f MiB · No mid-eval GC", bytesToMiB(is.ArenaMappedBytes)),
+			},
+			report.HTMLKPI{
+				Label: "IR Compile",
+				Value: fmt.Sprintf("%.2f ms", is.CompileMs),
+				Sub:   fmt.Sprintf("%d files · IR %s bytes", is.Files, fmtInt(is.IRSize)),
+			},
+		)
 	} else if r.NixStats != nil {
 		d := r.Derived
-		writeHTMLCard(&b, "Eval CPU / GC", fmt.Sprintf("%.1f ms", d.EvalCPUMs),
-			fmt.Sprintf("GC %.1f ms (%.1f%% · %d cycles)", d.GCTimeMs, d.GCFraction*100, d.GCCycles), "")
 		churn := ""
 		if r.Process.PeakRSSBytes > 0 {
 			churn = fmt.Sprintf("%.2fx Peak RSS churn", float64(d.GCTotalBytes)/float64(r.Process.PeakRSSBytes))
 		}
-		writeHTMLCard(&b, "GC Total Allocated", fmt.Sprintf("%.1f MiB", bytesToMiB(d.GCTotalBytes)), churn, "")
+		kpis = append(kpis,
+			report.HTMLKPI{
+				Label: "Eval CPU / GC",
+				Value: fmt.Sprintf("%.1f ms", d.EvalCPUMs),
+				Sub:   fmt.Sprintf("GC %.1f ms (%.1f%% · %d cycles)", d.GCTimeMs, d.GCFraction*100, d.GCCycles),
+			},
+			report.HTMLKPI{
+				Label: "GC Total Allocated",
+				Value: fmt.Sprintf("%.1f MiB", bytesToMiB(d.GCTotalBytes)),
+				Sub:   churn,
+			},
+		)
 	}
-
 	if r.NixStats != nil {
 		s := r.NixStats
-		writeHTMLCard(&b, "Calls / Thunks", fmtInt(s.NrFunctionCalls),
-			fmt.Sprintf("%s thunks · %s primops", fmtInt(s.NrThunks), fmtInt(s.NrPrimOpCalls)), "")
+		kpis = append(kpis, report.HTMLKPI{
+			Label: "Calls / Thunks",
+			Value: fmtInt(s.NrFunctionCalls),
+			Sub:   fmt.Sprintf("%s thunks · %s primops", fmtInt(s.NrThunks), fmtInt(s.NrPrimOpCalls)),
+		})
 	}
 	anomTone := ""
 	if len(r.Anomalies) > 0 {
-		anomTone = "card-warn"
+		anomTone = "warn"
 		for _, a := range r.Anomalies {
 			if strings.EqualFold(a.Severity, "high") {
-				anomTone = "card-danger"
+				anomTone = "bad"
 				break
 			}
 		}
 	}
-	writeHTMLCard(&b, "Anomalies", fmt.Sprintf("%d", len(r.Anomalies)), "Automatic runtime checks", anomTone)
-	b.WriteString("</section>\n")
+	kpis = append(kpis, report.HTMLKPI{
+		Label: "Anomalies",
+		Value: fmt.Sprintf("%d", len(r.Anomalies)),
+		Sub:   "Automatic runtime checks",
+		Tone:  anomTone,
+	})
 
-	// 1b. Live RSS Memory Timeline SVG Sparkline
-	if len(r.MemoryTimeline) >= 2 {
-		writeRSSSparklinePanel(&b, r.MemoryTimeline, r.Process.PeakRSSBytes, r.OOMKilled)
-	}
+	// 2. Sections
+	var sections []report.HTMLSection
 
-	// 2. Runtime Anomalies
-	b.WriteString("<section class=\"panel\">\n<h2>Runtime Anomalies</h2>\n")
-	if len(r.Anomalies) == 0 {
-		b.WriteString("<p class=\"muted\">No runtime performance anomalies triggered automatic thresholds.</p>\n")
-	} else {
-		b.WriteString("<div class=\"anomaly-list\">\n")
-		for _, an := range r.Anomalies {
-			sev := strings.ToLower(an.Severity)
-			if sev != "high" && sev != "medium" && sev != "low" {
-				sev = "low"
+	if rssHTML := RenderRSSSparklineFragment(r); rssHTML != "" {
+		maxRSS := r.Process.PeakRSSBytes
+		for _, pt := range r.MemoryTimeline {
+			if pt.RSSBytes > maxRSS {
+				maxRSS = pt.RSSBytes
 			}
-			docsURL := an.DocsURL
-			if docsURL == "" && an.Code != "" {
-				docsURL = AnomalyDocURL(an.Code)
-			}
-			fmt.Fprintf(&b, "<div class=\"anomaly anomaly-%s\">\n", sev)
-			fmt.Fprintf(&b, "<div class=\"anomaly-head\"><span class=\"badge badge-%s\">%s</span> ", sev, strings.ToUpper(sev))
-			if docsURL != "" {
-				fmt.Fprintf(&b, "<a class=\"code-link\" href=\"%s\" target=\"_blank\" rel=\"noopener noreferrer\"><code>%s</code></a> ", html.EscapeString(docsURL), html.EscapeString(an.Code))
-			} else {
-				fmt.Fprintf(&b, "<code>%s</code> ", html.EscapeString(an.Code))
-			}
-			fmt.Fprintf(&b, "<strong>%s</strong></div>\n", html.EscapeString(an.Title))
-			fmt.Fprintf(&b, "<div class=\"anomaly-body\"><div><strong>Evidence:</strong> %s</div><div><strong>Action:</strong> %s</div></div>\n",
-				html.EscapeString(an.Evidence), html.EscapeString(an.Suggestion))
-			b.WriteString("</div>\n")
 		}
-		b.WriteString("</div>\n")
+		sections = append(sections, report.HTMLSection{
+			ID:       "rss-timeline",
+			Title:    "Live RSS Memory Timeline",
+			Subtitle: fmt.Sprintf("%d samples · Peak %.1f MiB · Start %.1f MiB → End %.1f MiB (%+.1f MiB/s)", len(r.MemoryTimeline), bytesToMiB(maxRSS), bytesToMiB(r.MemoryTimeline[0].RSSBytes), bytesToMiB(r.MemoryTimeline[len(r.MemoryTimeline)-1].RSSBytes), memoryGrowthRateMiBPerSec(r.MemoryTimeline)),
+			BodyHTML: rssHTML,
+		})
 	}
-	b.WriteString("</section>\n")
 
-	// 3. Interactive Zoomable SVG Icicle Flamegraph, Sandwich View, Tree & Hotspots
-	if r.Flamegraph != nil && r.Flamegraph.TotalSamples > 0 {
+	sections = append(sections, report.HTMLSection{
+		ID:       "anomalies",
+		Title:    "Runtime Anomalies",
+		BodyHTML: RenderAnomaliesFragment(r),
+	})
+
+	if fgHTML := RenderFlamegraphFragment(r); fgHTML != "" {
 		fg := r.Flamegraph
-		b.WriteString("<section class=\"panel\">\n")
-		fmt.Fprintf(&b, "<div class=\"panel-head\"><h2>Interactive Flamegraph &amp; Hotspots</h2><span class=\"muted\">%s samples · %d unique stacks · %d Hz</span></div>\n",
-			fmtInt(fg.TotalSamples), fg.UniqueStacks, fg.Frequency)
-		b.WriteString("<div class=\"controls\">\n")
-		b.WriteString("<div class=\"tabs\" role=\"tablist\">\n")
-		b.WriteString("<button class=\"tab active\" data-tab=\"icicle\" type=\"button\">Icicle Flamegraph</button>\n")
-		b.WriteString("<button class=\"tab\" data-tab=\"sandwich\" type=\"button\">Sandwich (Callers/Callees)</button>\n")
-		b.WriteString("<button class=\"tab\" data-tab=\"flame\" type=\"button\">Flamegraph Tree</button>\n")
-		b.WriteString("<button class=\"tab\" data-tab=\"paths\" type=\"button\">Top Call Paths</button>\n")
-		b.WriteString("<button class=\"tab\" data-tab=\"user\" type=\"button\">User Hotspots</button>\n")
-		b.WriteString("<button class=\"tab\" data-tab=\"incl\" type=\"button\">Top Inclusive</button>\n")
-		b.WriteString("<button class=\"tab\" data-tab=\"self\" type=\"button\">Top Self</button>\n")
-		b.WriteString("</div>\n")
-		b.WriteString("<div class=\"search-wrap\"><input id=\"frameSearch\" type=\"search\" placeholder=\"Filter / highlight frames...\" aria-label=\"Filter frames\"><span id=\"matchStats\" class=\"muted\"></span><button id=\"resetZoomBtn\" class=\"btn btn-sm\" type=\"button\">Reset Zoom</button><button id=\"expandAllBtn\" class=\"btn btn-sm\" type=\"button\">Expand All</button><button id=\"collapseAllBtn\" class=\"btn btn-sm\" type=\"button\">Collapse</button></div>\n")
-		b.WriteString("</div>\n")
-		b.WriteString("<div class=\"legend\"><span class=\"swatch swatch-user\"></span>user <span class=\"swatch swatch-store\"></span>store/nixpkgs <span class=\"swatch swatch-expr\"></span>expr <span class=\"swatch swatch-internal\"></span>internal/primop</div>\n")
-
-		// Interactive Zoomable SVG Icicle Flamegraph
-		b.WriteString("<div id=\"tab-icicle\" class=\"tab-pane active\">\n")
-		b.WriteString("<div id=\"zoomBreadcrumb\" class=\"zoom-bar muted\">Click any frame to zoom · Hover for details · Showing 100.0% (&lt;root&gt;)</div>\n")
-		b.WriteString("<div id=\"icicleWrap\" class=\"icicle-wrap\"><svg id=\"icicleSvg\" class=\"icicle-svg\" role=\"img\" aria-label=\"Interactive zoomable SVG icicle flamegraph\"></svg></div>\n")
-		b.WriteString("<div id=\"icicleTooltip\" class=\"icicle-tooltip\" hidden></div>\n")
-		b.WriteString("</div>\n")
-
-		// Inverted Bottom-Up Sandwich Callers/Callees View
-		b.WriteString("<div id=\"tab-sandwich\" class=\"tab-pane\">\n")
-		b.WriteString("<div class=\"sandwich-layout\">\n")
-		b.WriteString("<div class=\"sandwich-list-pane\"><h3>Hot Functions (click to inspect)</h3><div id=\"sandwichList\" class=\"sandwich-list\"></div></div>\n")
-		b.WriteString("<div class=\"sandwich-detail-pane\">\n")
-		b.WriteString("<div id=\"sandwichHeader\" class=\"sandwich-head muted\">Select a function to inspect its callers &amp; callees.</div>\n")
-		b.WriteString("<div class=\"sandwich-grid\">\n")
-		b.WriteString("<div><h3>Callers (Who calls this)</h3><div id=\"sandwichCallers\" class=\"table-wrap\"></div></div>\n")
-		b.WriteString("<div><h3>Callees (What this calls)</h3><div id=\"sandwichCallees\" class=\"table-wrap\"></div></div>\n")
-		b.WriteString("</div>\n</div>\n</div>\n</div>\n")
-
-		// Collapsible Flamegraph Tree
-		b.WriteString("<div id=\"tab-flame\" class=\"tab-pane\"><div id=\"flameTree\" class=\"flame-tree\"></div></div>\n")
-
-		// Top Call Paths bars
-		b.WriteString("<div id=\"tab-paths\" class=\"tab-pane\">\n")
-		if len(fg.TopCallPaths) == 0 {
-			b.WriteString("<p class=\"muted\">No call paths recorded.</p>\n")
-		} else {
-			b.WriteString("<div class=\"bars\">\n")
-			for _, cp := range fg.TopCallPaths {
-				writeBarRow(&b, cp.Path, inferPathScope(cp.Path), cp.Pct, fmt.Sprintf("%.1f%% (%s)", cp.Pct, fmtInt(cp.Samples)), "")
-			}
-			b.WriteString("</div>\n")
-		}
-		b.WriteString("</div>\n")
-
-		// User Hotspots
-		b.WriteString("<div id=\"tab-user\" class=\"tab-pane\">\n")
-		writeHotspotBars(&b, fg.UserHotspots, true)
-		b.WriteString("</div>\n")
-
-		// Top Inclusive
-		b.WriteString("<div id=\"tab-incl\" class=\"tab-pane\">\n")
-		writeHotspotBars(&b, fg.TopInclusive, false)
-		b.WriteString("</div>\n")
-
-		// Top Self
-		b.WriteString("<div id=\"tab-self\" class=\"tab-pane\">\n")
-		writeSelfBars(&b, fg.TopSelf)
-		b.WriteString("</div>\n")
-
-		b.WriteString("</section>\n")
-
-		// 4. Call-Graph Dominator Choke-Points Table
-		if len(fg.Dominators) > 0 {
-			b.WriteString("<section class=\"panel\">\n")
-			b.WriteString("<div class=\"panel-head\"><h2>Call-Graph Dominator Choke-Points</h2><span class=\"muted\">Optimizing or caching a choke-point eliminates its entire Retained % subtree</span></div>\n")
-			b.WriteString("<div class=\"table-wrap\"><table class=\"data-table\" id=\"domTable\">\n<thead><tr>")
-			b.WriteString("<th>Frame</th><th>Scope</th><th class=\"num\">Retained %</th><th class=\"num\">Incl %</th><th class=\"num\">Self %</th><th class=\"num\">Dominated Frames</th><th>Immediate Dominator</th>")
-			b.WriteString("</tr></thead>\n<tbody>\n")
-			for _, dom := range fg.Dominators {
-				imm := dom.ImmediateDom
-				if imm == "" {
-					imm = "<root>"
-				}
-				fmt.Fprintf(&b, "<tr data-frame=\"%s\">", html.EscapeString(strings.ToLower(dom.Display)))
-				fmt.Fprintf(&b, "<td><code>%s</code>", html.EscapeString(dom.Display))
-				if dom.Snippet != "" {
-					fmt.Fprintf(&b, "<div class=\"snippet\">%s</div>", html.EscapeString(dom.Snippet))
-				}
-				b.WriteString("</td>")
-				fmt.Fprintf(&b, "<td><span class=\"scope scope-%s\">%s</span></td>", html.EscapeString(safeScope(dom.Scope)), html.EscapeString(dom.Scope))
-				fmt.Fprintf(&b, "<td class=\"num\"><div class=\"mini-bar-wrap\"><span><strong>%.1f%%</strong></span><div class=\"mini-bar\"><div class=\"mini-fill scope-%s\" style=\"width:%.1f%%\"></div></div></div></td>",
-					dom.RetainedPct, html.EscapeString(safeScope(dom.Scope)), clampPct(dom.RetainedPct))
-				fmt.Fprintf(&b, "<td class=\"num\">%.1f%%</td>", dom.InclPct)
-				fmt.Fprintf(&b, "<td class=\"num\">%.1f%%</td>", dom.SelfPct)
-				fmt.Fprintf(&b, "<td class=\"num\">%d</td>", dom.DominatedSubs)
-				fmt.Fprintf(&b, "<td><code>%s</code></td></tr>\n", html.EscapeString(imm))
-			}
-			b.WriteString("</tbody>\n</table></div>\n</section>\n")
-		}
+		sections = append(sections, report.HTMLSection{
+			ID:       "flamegraph",
+			Title:    "Interactive Flamegraph & Hotspots",
+			Subtitle: fmt.Sprintf("%s samples · %d unique stacks · %d Hz", fmtInt(fg.TotalSamples), fg.UniqueStacks, fg.Frequency),
+			BodyHTML: fgHTML,
+		})
 	}
 
-	// 4b. Auto-Detected NixOS / evalModules Attribution Panel
-	if r.NixOSModules != nil && r.NixOSModules.Detected {
-		writeNixOSModulePanel(&b, r.NixOSModules)
+	if domHTML := RenderDominatorsFragment(r); domHTML != "" {
+		sections = append(sections, report.HTMLSection{
+			ID:       "dominators",
+			Title:    "Call-Graph Dominator Choke-Points",
+			Subtitle: "Optimizing or caching a choke-point eliminates its entire Retained % subtree",
+			BodyHTML: domHTML,
+		})
 	}
 
-	// 4c. IFD & Store-Copy Blast-Radius Summary Panel
-	hasStoreAdds := r.IetsStats != nil && len(r.IetsStats.StoreAdds) > 0
-	hasIFDEvents := r.CallTrace != nil && len(r.CallTrace.IFDEvents) > 0
-	if hasStoreAdds || hasIFDEvents {
-		writeIFDAndStoreBlastPanel(&b, r)
+	if nixosHTML := RenderNixOSModulesFragment(r); nixosHTML != "" {
+		nm := r.NixOSModules
+		sections = append(sections, report.HTMLSection{
+			ID:        "nixos-modules",
+			Title:     "NixOS / evalModules Attribution",
+			TitleHTML: "NixOS / <code>evalModules</code> Attribution",
+			Subtitle:  fmt.Sprintf("%.1f%% of eval (%s samples) · %s", nm.ModuleSharePct, fmtInt(nm.TotalModuleSamples), nm.DetectionReason),
+			BodyHTML:  nixosHTML,
+		})
 	}
 
-	// 5. `iets` Bump-Arena & Store-Add Breakdown (if present)
-	if r.IetsStats != nil {
-		is := r.IetsStats
-		b.WriteString("<section class=\"panel\">\n")
-		fmt.Fprintf(&b, "<div class=\"panel-head\"><h2><code>iets</code> Bump-Arena Breakdown</h2><span class=\"muted\">%.2f MiB allocated · %.1f MiB mapped · mode: %s</span></div>\n",
-			bytesToMiB(is.ArenaBytes), bytesToMiB(is.ArenaMappedBytes), html.EscapeString(is.ProfileMode))
-		if len(is.TopBuckets) > 0 {
-			tot := float64(max(int64(1), is.ArenaBytes))
-			b.WriteString("<div class=\"table-wrap\"><table class=\"data-table\">\n<thead><tr><th>Object Kind</th><th class=\"num\">Count</th><th class=\"num\">Bytes</th><th class=\"num\">Share</th></tr></thead>\n<tbody>\n")
-			for _, bk := range is.TopBuckets[:min(15, len(is.TopBuckets))] {
-				pct := 100.0 * float64(bk.Bytes) / tot
-				fmt.Fprintf(&b, "<tr><td><code>%s</code></td><td class=\"num\">%s</td><td class=\"num\">%.2f MiB</td><td class=\"num\"><div class=\"mini-bar-wrap\"><span>%.1f%%</span><div class=\"mini-bar\"><div class=\"mini-fill scope-expr\" style=\"width:%.1f%%\"></div></div></div></td></tr>\n",
-					html.EscapeString(bk.Kind), fmtInt(bk.Count), bytesToMiB(bk.Bytes), pct, clampPct(pct))
-			}
-			b.WriteString("</tbody>\n</table></div>\n")
-		}
-		if len(is.StoreAdds) > 0 {
-			fmt.Fprintf(&b, "<h3>Store Additions (<code>IETS_EVENTS=store</code>: %d events, %.2f MiB total)</h3>\n",
-				len(is.StoreAdds), bytesToMiB(is.TotalStoreAddBytes))
-			b.WriteString("<div class=\"table-wrap\"><table class=\"data-table\">\n<thead><tr><th>Kind</th><th class=\"num\">Size</th><th>From</th><th>At</th></tr></thead>\n<tbody>\n")
-			for _, sa := range is.StoreAdds[:min(15, len(is.StoreAdds))] {
-				fmt.Fprintf(&b, "<tr><td><code>%s</code></td><td class=\"num\">%.2f KiB</td><td><code>%s</code></td><td><code>%s</code></td></tr>\n",
-					html.EscapeString(sa.Kind), float64(sa.Size)/1024.0, html.EscapeString(sa.From), html.EscapeString(sa.At))
-			}
-			b.WriteString("</tbody>\n</table></div>\n")
-		}
-		b.WriteString("</section>\n")
-	} else if r.NixStats != nil && r.Derived.StructuredBytesTotal > 0 {
-		s := r.NixStats
-		tot := float64(r.Derived.StructuredBytesTotal)
-		b.WriteString("<section class=\"panel\">\n<h2>Memory Allocation Breakdown</h2>\n")
-		b.WriteString("<div class=\"table-wrap\"><table class=\"data-table\">\n<thead><tr><th>Bucket</th><th class=\"num\">Bytes</th><th class=\"num\">Share</th><th>Details</th></tr></thead>\n<tbody>\n")
-		rows := []struct {
-			name   string
-			bytes  int64
-			detail string
-		}{
-			{"Values", s.Values.Bytes, fmt.Sprintf("%s values", fmtInt(s.Values.Number))},
-			{"AttrSets (sets)", s.Sets.Bytes, fmt.Sprintf("%s sets, %s bindings", fmtInt(s.Sets.Number), fmtInt(s.Sets.Elements))},
-			{"Lists (list)", s.List.Bytes, fmt.Sprintf("%s elements, %s concats", fmtInt(s.List.Elements), fmtInt(s.List.Concats))},
-			{"Closure Envs", s.Envs.Bytes, fmt.Sprintf("%s envs, %s slots", fmtInt(s.Envs.Number), fmtInt(s.Envs.Elements))},
-			{"Symbols", s.Symbols.Bytes, fmt.Sprintf("%s symbols", fmtInt(s.Symbols.Number))},
-		}
-		for _, row := range rows {
-			pct := 100.0 * float64(row.bytes) / tot
-			fmt.Fprintf(&b, "<tr><td>%s</td><td class=\"num\">%.2f MiB</td><td class=\"num\"><div class=\"mini-bar-wrap\"><span>%.1f%%</span><div class=\"mini-bar\"><div class=\"mini-fill scope-store\" style=\"width:%.1f%%\"></div></div></div></td><td>%s</td></tr>\n",
-				html.EscapeString(row.name), bytesToMiB(row.bytes), pct, clampPct(pct), html.EscapeString(row.detail))
-		}
-		b.WriteString("</tbody>\n</table></div>\n</section>\n")
+	if ifdHTML := RenderIFDAndStoreBlastFragment(r); ifdHTML != "" {
+		sections = append(sections, report.HTMLSection{
+			ID:       "ifd-store-blast",
+			Title:    "IFD & Store-Copy Blast-Radius Summary",
+			Subtitle: "Source tree NAR volume by top-level directory & Import-From-Derivation events",
+			BodyHTML: ifdHTML,
+		})
 	}
 
-	// 6. Memoization Candidates (if present)
-	if len(r.MemoCandidates) > 0 {
-		b.WriteString("<section class=\"panel\">\n<h2>High-ROI Memoization &amp; Hoisting Candidates</h2>\n")
-		b.WriteString("<div class=\"table-wrap\"><table class=\"data-table\">\n<thead><tr><th>Function</th><th>Scope</th><th class=\"num\">Calls</th><th class=\"num\">Incl %</th><th class=\"num\">ROI</th><th>Action</th></tr></thead>\n<tbody>\n")
-		for _, mc := range r.MemoCandidates[:min(10, len(r.MemoCandidates))] {
-			fmt.Fprintf(&b, "<tr><td><code>%s</code></td><td><span class=\"scope scope-%s\">%s</span></td><td class=\"num\">%s</td><td class=\"num\">%.1f%%</td><td class=\"num\">%.1f</td><td>%s</td></tr>\n",
-				html.EscapeString(mc.Display), html.EscapeString(safeScope(mc.Scope)), html.EscapeString(mc.Scope),
-				fmtInt(mc.Calls), mc.InclPct, mc.ROIScore, html.EscapeString(mc.Suggestion))
-		}
-		b.WriteString("</tbody>\n</table></div>\n</section>\n")
+	if memHTML, memTitle, memTitleHTML, memSub := renderMemoryBreakdownSection(r); memHTML != "" {
+		sections = append(sections, report.HTMLSection{
+			ID:        "memory-breakdown",
+			Title:     memTitle,
+			TitleHTML: memTitleHTML,
+			Subtitle:  memSub,
+			BodyHTML:  memHTML,
+		})
 	}
 
-	b.WriteString("<footer class=\"footer\">Generated by <strong>nixperf</strong> · Standalone self-contained HTML report (zero external dependencies)</footer>\n")
-	b.WriteString("</div>\n")
+	if memoHTML := RenderMemoCandidatesFragment(r); memoHTML != "" {
+		sections = append(sections, report.HTMLSection{
+			ID:       "memoization",
+			Title:    "High-ROI Memoization & Hoisting Candidates",
+			BodyHTML: memoHTML,
+		})
+	}
 
-	// Embed flamegraph tree & sandwich JSON safely (encoding/json escapes <, >, & as \u003c, \u003e, \u0026).
-	tree := buildHTMLFlameTree(r.Flamegraph)
-	treeJSON, _ := json.Marshal(tree)
-	sandwich := buildHTMLSandwichData(r.Flamegraph, 60)
-	sandwichJSON, _ := json.Marshal(sandwich)
+	return report.RenderPage(report.HTMLPage{
+		Title:      fmt.Sprintf("nixperf Evaluation Profile (%s)", evalLabel),
+		Badges:     badges,
+		MetaHTML:   meta.String(),
+		BannerHTML: RenderOOMBannerFragment(r),
+		KPIs:       kpis,
+		Sections:   sections,
+		ExtraCSS:   FlamegraphCSS(),
+		ExtraJS:    RenderFlamegraphScript(r),
+	})
+}
 
-	b.WriteString("<script>\nconst FLAME_DATA = ")
-	b.Write(treeJSON)
-	b.WriteString(";\nconst SANDWICH_DATA = ")
-	b.Write(sandwichJSON)
-	b.WriteString(";\n")
-	b.WriteString(htmlReportJS)
-	b.WriteString("\n</script>\n</body>\n</html>\n")
+// FlamegraphCSS returns the CSS styles required by RenderFlamegraphFragment and the
+// other profile HTML fragments (sparkline, anomalies, NixOS phases, dominators, bars).
+func FlamegraphCSS() string {
+	return profileHTMLCSS
+}
+
+// RenderOOMBannerFragment renders the OOM kill diagnostic alert banner when r.OOMKilled is true.
+func RenderOOMBannerFragment(r *ProfileResult) string {
+	if r == nil || !r.OOMKilled {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("<section class=\"oom-banner\">\n")
+	fmt.Fprintf(&b, "<strong>OOM Kill Detected (Exit %d):</strong> Evaluation reached <strong>%.1f MiB</strong> Peak RSS over %.1f ms before termination.",
+		r.ExitCode, bytesToMiB(r.Process.PeakRSSBytes), r.WallMs)
+	if len(r.MemoryTimeline) >= 2 {
+		fmt.Fprintf(&b, " Live <code>/proc</code> sampler captured %d points (avg growth <strong>%+.1f MiB/s</strong>).",
+			len(r.MemoryTimeline), memoryGrowthRateMiBPerSec(r.MemoryTimeline))
+	}
+	b.WriteString(" Partial telemetry is preserved below.\n</section>\n")
 	return b.String()
 }
 
-func writeRSSSparklinePanel(b *strings.Builder, timeline []MemSample, reportedPeak int64, oomKilled bool) {
+// RenderFlamegraphFragment returns the interactive HTML fragment for the zoomable SVG icicle
+// flamegraph, bottom-up Sandwich callers/callees view, collapsible flamegraph tree, and
+// hotspot bar tabs. Pair with FlamegraphCSS() and RenderFlamegraphScript(r) inside a report.HTMLPage.
+func RenderFlamegraphFragment(r *ProfileResult) string {
+	if r == nil || r.Flamegraph == nil || r.Flamegraph.TotalSamples <= 0 {
+		return ""
+	}
+	fg := r.Flamegraph
+	var b strings.Builder
+	b.WriteString("<div class=\"controls\">\n")
+	b.WriteString("<div class=\"tabs\" role=\"tablist\">\n")
+	b.WriteString("<button class=\"tab active\" data-tab=\"icicle\" type=\"button\">Icicle Flamegraph</button>\n")
+	b.WriteString("<button class=\"tab\" data-tab=\"sandwich\" type=\"button\">Sandwich (Callers/Callees)</button>\n")
+	b.WriteString("<button class=\"tab\" data-tab=\"flame\" type=\"button\">Flamegraph Tree</button>\n")
+	b.WriteString("<button class=\"tab\" data-tab=\"paths\" type=\"button\">Top Call Paths</button>\n")
+	b.WriteString("<button class=\"tab\" data-tab=\"user\" type=\"button\">User Hotspots</button>\n")
+	b.WriteString("<button class=\"tab\" data-tab=\"incl\" type=\"button\">Top Inclusive</button>\n")
+	b.WriteString("<button class=\"tab\" data-tab=\"self\" type=\"button\">Top Self</button>\n")
+	b.WriteString("</div>\n")
+	b.WriteString("<div class=\"search-wrap\"><input id=\"frameSearch\" type=\"search\" placeholder=\"Filter / highlight frames...\" aria-label=\"Filter frames\"><span id=\"matchStats\" class=\"muted\"></span><button id=\"resetZoomBtn\" class=\"btn btn-sm\" type=\"button\">Reset Zoom</button><button id=\"expandAllBtn\" class=\"btn btn-sm\" type=\"button\">Expand All</button><button id=\"collapseAllBtn\" class=\"btn btn-sm\" type=\"button\">Collapse</button></div>\n")
+	b.WriteString("</div>\n")
+	b.WriteString("<div class=\"legend\"><span class=\"swatch swatch-user\"></span>user <span class=\"swatch swatch-store\"></span>store/nixpkgs <span class=\"swatch swatch-expr\"></span>expr <span class=\"swatch swatch-internal\"></span>internal/primop</div>\n")
+
+	// Interactive Zoomable SVG Icicle Flamegraph
+	b.WriteString("<div id=\"tab-icicle\" class=\"tab-pane active\">\n")
+	b.WriteString("<div id=\"zoomBreadcrumb\" class=\"zoom-bar muted\">Click any frame to zoom · Hover for details · Showing 100.0% (&lt;root&gt;)</div>\n")
+	b.WriteString("<div id=\"icicleWrap\" class=\"icicle-wrap\"><svg id=\"icicleSvg\" class=\"icicle-svg\" role=\"img\" aria-label=\"Interactive zoomable SVG icicle flamegraph\"></svg></div>\n")
+	b.WriteString("<div id=\"icicleTooltip\" class=\"icicle-tooltip\" hidden></div>\n")
+	b.WriteString("</div>\n")
+
+	// Inverted Bottom-Up Sandwich Callers/Callees View
+	b.WriteString("<div id=\"tab-sandwich\" class=\"tab-pane\">\n")
+	b.WriteString("<div class=\"sandwich-layout\">\n")
+	b.WriteString("<div class=\"sandwich-list-pane\"><h3>Hot Functions (click to inspect)</h3><div id=\"sandwichList\" class=\"sandwich-list\"></div></div>\n")
+	b.WriteString("<div class=\"sandwich-detail-pane\">\n")
+	b.WriteString("<div id=\"sandwichHeader\" class=\"sandwich-head muted\">Select a function to inspect its callers &amp; callees.</div>\n")
+	b.WriteString("<div class=\"sandwich-grid\">\n")
+	b.WriteString("<div><h3>Callers (Who calls this)</h3><div id=\"sandwichCallers\" class=\"table-wrap\"></div></div>\n")
+	b.WriteString("<div><h3>Callees (What this calls)</h3><div id=\"sandwichCallees\" class=\"table-wrap\"></div></div>\n")
+	b.WriteString("</div>\n</div>\n</div>\n</div>\n")
+
+	// Collapsible Flamegraph Tree
+	b.WriteString("<div id=\"tab-flame\" class=\"tab-pane\"><div id=\"flameTree\" class=\"flame-tree\"></div></div>\n")
+
+	// Top Call Paths bars
+	b.WriteString("<div id=\"tab-paths\" class=\"tab-pane\">\n")
+	if len(fg.TopCallPaths) == 0 {
+		b.WriteString("<p class=\"muted\">No call paths recorded.</p>\n")
+	} else {
+		b.WriteString("<div class=\"bars\">\n")
+		for _, cp := range fg.TopCallPaths {
+			writeBarRow(&b, cp.Path, inferPathScope(cp.Path), cp.Pct, fmt.Sprintf("%.1f%% (%s)", cp.Pct, fmtInt(cp.Samples)), "")
+		}
+		b.WriteString("</div>\n")
+	}
+	b.WriteString("</div>\n")
+
+	// User Hotspots
+	b.WriteString("<div id=\"tab-user\" class=\"tab-pane\">\n")
+	writeHotspotBars(&b, fg.UserHotspots, true)
+	b.WriteString("</div>\n")
+
+	// Top Inclusive
+	b.WriteString("<div id=\"tab-incl\" class=\"tab-pane\">\n")
+	writeHotspotBars(&b, fg.TopInclusive, false)
+	b.WriteString("</div>\n")
+
+	// Top Self
+	b.WriteString("<div id=\"tab-self\" class=\"tab-pane\">\n")
+	writeSelfBars(&b, fg.TopSelf)
+	b.WriteString("</div>\n")
+	return b.String()
+}
+
+// RenderFlamegraphScript returns the XSS-safe inline JavaScript payload and controller
+// powering RenderFlamegraphFragment. Suitable for report.HTMLPage.ExtraJS.
+func RenderFlamegraphScript(r *ProfileResult) string {
+	var fg *FlamegraphSummary
+	if r != nil {
+		fg = r.Flamegraph
+	}
+	tree := buildHTMLFlameTree(fg)
+	treeJSON, err := report.SafeJSONForScript(tree)
+	if err != nil {
+		treeJSON = "{}"
+	}
+	sandwich := buildHTMLSandwichData(fg, 60)
+	sandwichJSON, err := report.SafeJSONForScript(sandwich)
+	if err != nil {
+		sandwichJSON = "[]"
+	}
+	var b strings.Builder
+	b.WriteString("const FLAME_DATA = ")
+	b.WriteString(treeJSON)
+	b.WriteString(";\nconst SANDWICH_DATA = ")
+	b.WriteString(sandwichJSON)
+	b.WriteString(";\n")
+	b.WriteString(profileFlameJS)
+	return b.String()
+}
+
+// RenderAnomaliesFragment returns the HTML fragment listing runtime anomalies.
+func RenderAnomaliesFragment(r *ProfileResult) string {
+	if r == nil || len(r.Anomalies) == 0 {
+		return "<p class=\"muted\">No runtime performance anomalies triggered automatic thresholds.</p>\n"
+	}
+	var b strings.Builder
+	b.WriteString("<div class=\"anomaly-list\">\n")
+	for _, an := range r.Anomalies {
+		sev := strings.ToLower(an.Severity)
+		tone := "accent"
+		switch sev {
+		case "high":
+			tone = "bad"
+		case "medium":
+			tone = "warn"
+		default:
+			sev = "low"
+		}
+		docsURL := an.DocsURL
+		if docsURL == "" && an.Code != "" {
+			docsURL = AnomalyDocURL(an.Code)
+		}
+		safeURL := report.SafeHref(docsURL)
+		fmt.Fprintf(&b, "<div class=\"anomaly anomaly-%s\">\n", sev)
+		fmt.Fprintf(&b, "<div class=\"anomaly-head\">%s ", report.RenderBadge(report.HTMLBadge{Text: strings.ToUpper(sev), Tone: tone}))
+		if safeURL != "" {
+			fmt.Fprintf(&b, "<a class=\"code-link\" href=\"%s\" target=\"_blank\" rel=\"noopener noreferrer\"><code>%s</code></a> ", report.EscapeHTML(safeURL), report.EscapeHTML(an.Code))
+		} else {
+			fmt.Fprintf(&b, "<code>%s</code> ", report.EscapeHTML(an.Code))
+		}
+		fmt.Fprintf(&b, "<strong>%s</strong></div>\n", report.EscapeHTML(an.Title))
+		fmt.Fprintf(&b, "<div class=\"anomaly-body\"><div><strong>Evidence:</strong> %s</div><div><strong>Action:</strong> %s</div></div>\n",
+			report.EscapeHTML(an.Evidence), report.EscapeHTML(an.Suggestion))
+		b.WriteString("</div>\n")
+	}
+	b.WriteString("</div>\n")
+	return b.String()
+}
+
+// RenderDominatorsFragment returns the Call-Graph Dominator Choke-Points HTML table fragment.
+func RenderDominatorsFragment(r *ProfileResult) string {
+	if r == nil || r.Flamegraph == nil || len(r.Flamegraph.Dominators) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("<div class=\"table-wrap\"><table class=\"data-table\" id=\"domTable\">\n<thead><tr>")
+	b.WriteString("<th>Frame</th><th>Scope</th><th class=\"num\">Retained %</th><th class=\"num\">Incl %</th><th class=\"num\">Self %</th><th class=\"num\">Dominated Frames</th><th>Immediate Dominator</th>")
+	b.WriteString("</tr></thead>\n<tbody>\n")
+	for _, dom := range r.Flamegraph.Dominators {
+		imm := dom.ImmediateDom
+		if imm == "" {
+			imm = "<root>"
+		}
+		fmt.Fprintf(&b, "<tr data-frame=\"%s\">", report.EscapeHTML(strings.ToLower(dom.Display)))
+		fmt.Fprintf(&b, "<td><code>%s</code>", report.EscapeHTML(dom.Display))
+		if dom.Snippet != "" {
+			fmt.Fprintf(&b, "<div class=\"snippet\">%s</div>", report.EscapeHTML(dom.Snippet))
+		}
+		b.WriteString("</td>")
+		sc := safeScope(dom.Scope)
+		fmt.Fprintf(&b, "<td><span class=\"scope scope-%s\">%s</span></td>", sc, report.EscapeHTML(dom.Scope))
+		fmt.Fprintf(&b, "<td class=\"num\"><div class=\"mini-bar-wrap\"><span><strong>%.1f%%</strong></span><div class=\"mini-bar\"><div class=\"mini-fill scope-%s\" style=\"width:%.1f%%\"></div></div></div></td>",
+			dom.RetainedPct, sc, clampPct(dom.RetainedPct))
+		fmt.Fprintf(&b, "<td class=\"num\">%.1f%%</td>", dom.InclPct)
+		fmt.Fprintf(&b, "<td class=\"num\">%.1f%%</td>", dom.SelfPct)
+		fmt.Fprintf(&b, "<td class=\"num\">%d</td>", dom.DominatedSubs)
+		fmt.Fprintf(&b, "<td><code>%s</code></td></tr>\n", report.EscapeHTML(imm))
+	}
+	b.WriteString("</tbody>\n</table></div>\n")
+	return b.String()
+}
+
+// RenderMemoCandidatesFragment returns the High-ROI Memoization & Hoisting Candidates table fragment.
+func RenderMemoCandidatesFragment(r *ProfileResult) string {
+	if r == nil || len(r.MemoCandidates) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("<div class=\"table-wrap\"><table class=\"data-table\">\n<thead><tr><th>Function</th><th>Scope</th><th class=\"num\">Calls</th><th class=\"num\">Incl %</th><th class=\"num\">ROI</th><th>Action</th></tr></thead>\n<tbody>\n")
+	for _, mc := range r.MemoCandidates[:min(10, len(r.MemoCandidates))] {
+		fmt.Fprintf(&b, "<tr><td><code>%s</code></td><td><span class=\"scope scope-%s\">%s</span></td><td class=\"num\">%s</td><td class=\"num\">%.1f%%</td><td class=\"num\">%.1f</td><td>%s</td></tr>\n",
+			report.EscapeHTML(mc.Display), safeScope(mc.Scope), report.EscapeHTML(mc.Scope),
+			fmtInt(mc.Calls), mc.InclPct, mc.ROIScore, report.EscapeHTML(mc.Suggestion))
+	}
+	b.WriteString("</tbody>\n</table></div>\n")
+	return b.String()
+}
+
+// RenderRSSSparklineFragment returns the live SVG RSS memory sparkline fragment when >= 2 samples exist.
+func RenderRSSSparklineFragment(r *ProfileResult) string {
+	if r == nil || len(r.MemoryTimeline) < 2 {
+		return ""
+	}
+	timeline := r.MemoryTimeline
+	reportedPeak := r.Process.PeakRSSBytes
+	oomKilled := r.OOMKilled
+
 	const (
 		svgW = 760.0
 		svgH = 150.0
@@ -408,7 +495,7 @@ func writeRSSSparklinePanel(b *strings.Builder, timeline []MemSample, reportedPe
 	if maxT <= 0 {
 		maxT = float64(len(timeline) - 1)
 	}
-	var maxRSS int64 = reportedPeak
+	maxRSS := reportedPeak
 	peakIdx := 0
 	for i, pt := range timeline {
 		if pt.RSSBytes > timeline[peakIdx].RSSBytes {
@@ -422,8 +509,7 @@ func writeRSSSparklinePanel(b *strings.Builder, timeline []MemSample, reportedPe
 		maxRSS = 1
 	}
 
-	var linePts strings.Builder
-	var areaPts strings.Builder
+	var linePts, areaPts strings.Builder
 	fmt.Fprintf(&areaPts, "%.1f,%.1f ", padL, padT+plotH)
 	var peakX, peakY float64
 	for i, pt := range timeline {
@@ -447,30 +533,31 @@ func writeRSSSparklinePanel(b *strings.Builder, timeline []MemSample, reportedPe
 		fillColor = "rgba(248,81,73,0.22)"
 	}
 
-	b.WriteString("<section class=\"panel\">\n")
-	fmt.Fprintf(b, "<div class=\"panel-head\"><h2>Live RSS Memory Timeline</h2><span class=\"muted\">%d samples · Peak %.1f MiB · Start %.1f MiB → End %.1f MiB (%+.1f MiB/s)</span></div>\n",
-		len(timeline), bytesToMiB(maxRSS), bytesToMiB(timeline[0].RSSBytes),
-		bytesToMiB(timeline[len(timeline)-1].RSSBytes), memoryGrowthRateMiBPerSec(timeline))
-	fmt.Fprintf(b, "<svg class=\"rss-sparkline\" viewBox=\"0 0 %.0f %.0f\" role=\"img\" aria-label=\"Live RSS memory sparkline\">\n", svgW, svgH)
-	// Horizontal gridlines
+	var b strings.Builder
+	fmt.Fprintf(&b, "<svg class=\"rss-sparkline\" viewBox=\"0 0 %.0f %.0f\" role=\"img\" aria-label=\"Live RSS memory sparkline\">\n", svgW, svgH)
 	for _, frac := range []float64{0, 0.5, 1.0} {
 		y := padT + plotH*(1.0-frac)
 		valMiB := bytesToMiB(int64(float64(maxRSS) * frac))
-		fmt.Fprintf(b, "<line x1=\"%.1f\" y1=\"%.1f\" x2=\"%.1f\" y2=\"%.1f\" stroke=\"var(--border)\" stroke-dasharray=\"3,3\" />\n", padL, y, padL+plotW, y)
-		fmt.Fprintf(b, "<text x=\"%.1f\" y=\"%.1f\" text-anchor=\"end\" fill=\"var(--muted)\" font-size=\"10\">%.0f MiB</text>\n", padL-6, y+3, valMiB)
+		fmt.Fprintf(&b, "<line x1=\"%.1f\" y1=\"%.1f\" x2=\"%.1f\" y2=\"%.1f\" stroke=\"var(--border)\" stroke-dasharray=\"3,3\" />\n", padL, y, padL+plotW, y)
+		fmt.Fprintf(&b, "<text x=\"%.1f\" y=\"%.1f\" text-anchor=\"end\" fill=\"var(--muted)\" font-size=\"10\">%.0f MiB</text>\n", padL-6, y+3, valMiB)
 	}
-	fmt.Fprintf(b, "<polygon points=\"%s\" fill=\"%s\" />\n", strings.TrimSpace(areaPts.String()), fillColor)
-	fmt.Fprintf(b, "<polyline points=\"%s\" fill=\"none\" stroke=\"%s\" stroke-width=\"2.2\" stroke-linejoin=\"round\" />\n", strings.TrimSpace(linePts.String()), strokeColor)
-	fmt.Fprintf(b, "<circle cx=\"%.1f\" cy=\"%.1f\" r=\"4\" fill=\"%s\" />\n", peakX, peakY, strokeColor)
-	fmt.Fprintf(b, "<text x=\"%.1f\" y=\"%.1f\" fill=\"var(--muted)\" font-size=\"10\">0 ms</text>\n", padL, svgH-6)
-	fmt.Fprintf(b, "<text x=\"%.1f\" y=\"%.1f\" text-anchor=\"end\" fill=\"var(--muted)\" font-size=\"10\">%.1f ms</text>\n", padL+plotW, svgH-6, maxT)
-	b.WriteString("</svg>\n</section>\n")
+	fmt.Fprintf(&b, "<polygon points=\"%s\" fill=\"%s\" />\n", strings.TrimSpace(areaPts.String()), fillColor)
+	fmt.Fprintf(&b, "<polyline points=\"%s\" fill=\"none\" stroke=\"%s\" stroke-width=\"2.2\" stroke-linejoin=\"round\" />\n", strings.TrimSpace(linePts.String()), strokeColor)
+	fmt.Fprintf(&b, "<circle cx=\"%.1f\" cy=\"%.1f\" r=\"4\" fill=\"%s\" />\n", peakX, peakY, strokeColor)
+	fmt.Fprintf(&b, "<text x=\"%.1f\" y=\"%.1f\" fill=\"var(--muted)\" font-size=\"10\">0 ms</text>\n", padL, svgH-6)
+	fmt.Fprintf(&b, "<text x=\"%.1f\" y=\"%.1f\" text-anchor=\"end\" fill=\"var(--muted)\" font-size=\"10\">%.1f ms</text>\n", padL+plotW, svgH-6, maxT)
+	b.WriteString("</svg>\n")
+	return b.String()
 }
 
-func writeNixOSModulePanel(b *strings.Builder, nm *NixOSModuleSummary) {
-	b.WriteString("<section class=\"panel\">\n")
-	fmt.Fprintf(b, "<div class=\"panel-head\"><h2>NixOS / <code>evalModules</code> Attribution</h2><span class=\"muted\">%.1f%% of eval (%s samples) · %s</span></div>\n",
-		nm.ModuleSharePct, fmtInt(nm.TotalModuleSamples), html.EscapeString(nm.DetectionReason))
+// RenderNixOSModulesFragment returns the NixOS / evalModules attribution fragment
+// (phase breakdown, top modules, top option paths, and merge hotspots).
+func RenderNixOSModulesFragment(r *ProfileResult) string {
+	if r == nil || r.NixOSModules == nil || !r.NixOSModules.Detected {
+		return ""
+	}
+	nm := r.NixOSModules
+	var b strings.Builder
 
 	if len(nm.PhaseBreakdown) > 0 {
 		b.WriteString("<h3>Evaluation Phase Breakdown</h3>\n")
@@ -479,16 +566,16 @@ func writeNixOSModulePanel(b *strings.Builder, nm *NixOSModuleSummary) {
 			if ph.ModulePct < 0.5 {
 				continue
 			}
-			fmt.Fprintf(b, "<div class=\"phase-seg phase-%s\" style=\"width:%.2f%%\" title=\"%s: %.1f%% of module eval (%.1f%% total)\"></div>",
-				html.EscapeString(safePhaseSlug(ph.Phase)), clampPct(ph.ModulePct),
-				html.EscapeString(ph.Label), ph.ModulePct, ph.Pct)
+			fmt.Fprintf(&b, "<div class=\"phase-seg phase-%s\" style=\"width:%.2f%%\" title=\"%s: %.1f%% of module eval (%.1f%% total)\"></div>",
+				safePhaseSlug(ph.Phase), clampPct(ph.ModulePct),
+				report.EscapeHTML(ph.Label), ph.ModulePct, ph.Pct)
 		}
 		b.WriteString("</div>\n")
 
 		b.WriteString("<div class=\"table-wrap\"><table class=\"data-table\">\n<thead><tr><th>Phase</th><th>Description</th><th class=\"num\">Samples</th><th class=\"num\">Eval %</th><th class=\"num\">Module %</th></tr></thead>\n<tbody>\n")
 		for _, ph := range nm.PhaseBreakdown {
-			fmt.Fprintf(b, "<tr><td><span class=\"phase-dot phase-%s\"></span><code>%s</code></td><td>%s</td><td class=\"num\">%s</td><td class=\"num\">%.1f%%</td><td class=\"num\"><strong>%.1f%%</strong></td></tr>\n",
-				html.EscapeString(safePhaseSlug(ph.Phase)), html.EscapeString(ph.Phase), html.EscapeString(ph.Label),
+			fmt.Fprintf(&b, "<tr><td><span class=\"phase-dot phase-%s\"></span><code>%s</code></td><td>%s</td><td class=\"num\">%s</td><td class=\"num\">%.1f%%</td><td class=\"num\"><strong>%.1f%%</strong></td></tr>\n",
+				safePhaseSlug(ph.Phase), report.EscapeHTML(ph.Phase), report.EscapeHTML(ph.Label),
 				fmtInt(ph.Samples), ph.Pct, ph.ModulePct)
 		}
 		b.WriteString("</tbody>\n</table></div>\n")
@@ -498,9 +585,10 @@ func writeNixOSModulePanel(b *strings.Builder, nm *NixOSModuleSummary) {
 		b.WriteString("<h3>Most Expensive Modules</h3>\n")
 		b.WriteString("<div class=\"table-wrap\"><table class=\"data-table\">\n<thead><tr><th>Module</th><th>Scope</th><th class=\"num\">Samples</th><th class=\"num\">Eval %</th><th>Dominant Phase</th></tr></thead>\n<tbody>\n")
 		for _, m := range nm.TopModules[:min(15, len(nm.TopModules))] {
-			fmt.Fprintf(b, "<tr><td><code>%s</code></td><td><span class=\"scope scope-%s\">%s</span></td><td class=\"num\">%s</td><td class=\"num\"><div class=\"mini-bar-wrap\"><span><strong>%.1f%%</strong></span><div class=\"mini-bar\"><div class=\"mini-fill scope-%s\" style=\"width:%.1f%%\"></div></div></div></td><td><code>%s</code></td></tr>\n",
-				html.EscapeString(m.Module), html.EscapeString(safeScope(m.Scope)), html.EscapeString(m.Scope),
-				fmtInt(m.Samples), m.Pct, html.EscapeString(safeScope(m.Scope)), clampPct(m.Pct), html.EscapeString(m.TopPhase))
+			sc := safeScope(m.Scope)
+			fmt.Fprintf(&b, "<tr><td><code>%s</code></td><td><span class=\"scope scope-%s\">%s</span></td><td class=\"num\">%s</td><td class=\"num\"><div class=\"mini-bar-wrap\"><span><strong>%.1f%%</strong></span><div class=\"mini-bar\"><div class=\"mini-fill scope-%s\" style=\"width:%.1f%%\"></div></div></div></td><td><code>%s</code></td></tr>\n",
+				report.EscapeHTML(m.Module), sc, report.EscapeHTML(m.Scope),
+				fmtInt(m.Samples), m.Pct, sc, clampPct(m.Pct), report.EscapeHTML(m.TopPhase))
 		}
 		b.WriteString("</tbody>\n</table></div>\n")
 	}
@@ -509,13 +597,10 @@ func writeNixOSModulePanel(b *strings.Builder, nm *NixOSModuleSummary) {
 		b.WriteString("<h3>Most Expensive Option Paths</h3>\n")
 		b.WriteString("<div class=\"table-wrap\"><table class=\"data-table\">\n<thead><tr><th>Option Path</th><th>Module</th><th class=\"num\">Samples</th><th class=\"num\">Eval %</th><th>Source</th></tr></thead>\n<tbody>\n")
 		for _, opt := range nm.TopOptions[:min(15, len(nm.TopOptions))] {
-			snip := opt.Snippet
-			if len(snip) > 80 {
-				snip = snip[:77] + "..."
-			}
-			fmt.Fprintf(b, "<tr><td><code>%s</code></td><td><code>%s</code></td><td class=\"num\">%s</td><td class=\"num\"><div class=\"mini-bar-wrap\"><span><strong>%.1f%%</strong></span><div class=\"mini-bar\"><div class=\"mini-fill scope-user\" style=\"width:%.1f%%\"></div></div></div></td><td><code>%s</code></td></tr>\n",
-				html.EscapeString(opt.OptionPath), html.EscapeString(opt.Module), fmtInt(opt.Samples),
-				opt.Pct, clampPct(opt.Pct), html.EscapeString(snip))
+			snip := report.TruncateLine(opt.Snippet, 80)
+			fmt.Fprintf(&b, "<tr><td><code>%s</code></td><td><code>%s</code></td><td class=\"num\">%s</td><td class=\"num\"><div class=\"mini-bar-wrap\"><span><strong>%.1f%%</strong></span><div class=\"mini-bar\"><div class=\"mini-fill scope-user\" style=\"width:%.1f%%\"></div></div></div></td><td><code>%s</code></td></tr>\n",
+				report.EscapeHTML(opt.OptionPath), report.EscapeHTML(opt.Module), fmtInt(opt.Samples),
+				opt.Pct, clampPct(opt.Pct), report.EscapeHTML(snip))
 		}
 		b.WriteString("</tbody>\n</table></div>\n")
 	}
@@ -524,21 +609,29 @@ func writeNixOSModulePanel(b *strings.Builder, nm *NixOSModuleSummary) {
 		b.WriteString("<h3>Top Merge &amp; Module-System Hotspots</h3>\n")
 		b.WriteString("<div class=\"table-wrap\"><table class=\"data-table\">\n<thead><tr><th>Frame</th><th class=\"num\">Incl %</th><th class=\"num\">Self %</th></tr></thead>\n<tbody>\n")
 		for _, h := range nm.MergeHotspots[:min(10, len(nm.MergeHotspots))] {
-			fmt.Fprintf(b, "<tr><td><code>%s</code></td><td class=\"num\">%.1f%%</td><td class=\"num\">%.1f%%</td></tr>\n",
-				html.EscapeString(h.Display), h.InclPct, h.SelfPct)
+			fmt.Fprintf(&b, "<tr><td><code>%s</code></td><td class=\"num\">%.1f%%</td><td class=\"num\">%.1f%%</td></tr>\n",
+				report.EscapeHTML(h.Display), h.InclPct, h.SelfPct)
 		}
 		b.WriteString("</tbody>\n</table></div>\n")
 	}
-	b.WriteString("</section>\n")
+	return b.String()
 }
 
-func writeIFDAndStoreBlastPanel(b *strings.Builder, r *ProfileResult) {
-	b.WriteString("<section class=\"panel\">\n")
-	b.WriteString("<div class=\"panel-head\"><h2>IFD &amp; Store-Copy Blast-Radius Summary</h2><span class=\"muted\">Source tree NAR volume by top-level directory &amp; Import-From-Derivation events</span></div>\n")
+// RenderIFDAndStoreBlastFragment returns the HTML fragment for store-copy blast radius and IFD events.
+func RenderIFDAndStoreBlastFragment(r *ProfileResult) string {
+	if r == nil {
+		return ""
+	}
+	hasStoreAdds := r.IetsStats != nil && len(r.IetsStats.StoreAdds) > 0
+	hasIFDEvents := r.CallTrace != nil && len(r.CallTrace.IFDEvents) > 0
+	if !hasStoreAdds && !hasIFDEvents {
+		return ""
+	}
+	var b strings.Builder
 
-	if r.IetsStats != nil && len(r.IetsStats.StoreAdds) > 0 {
+	if hasStoreAdds {
 		dirs := aggregateStoreAddBlastRadius(r.IetsStats.StoreAdds, r.WorkDir)
-		fmt.Fprintf(b, "<h3>Store-Copy Blast Radius (%d directories · %.2f MiB total)</h3>\n",
+		fmt.Fprintf(&b, "<h3>Store-Copy Blast Radius (%d directories · %.2f MiB total)</h3>\n",
 			len(dirs), bytesToMiB(r.IetsStats.TotalStoreAddBytes))
 		b.WriteString("<div class=\"table-wrap\"><table class=\"data-table\">\n<thead><tr><th>Top-Level Source Dir</th><th class=\"num\">Adds</th><th class=\"num\">Total Size</th><th class=\"num\">Share</th><th>Call Sites</th></tr></thead>\n<tbody>\n")
 		for _, d := range dirs[:min(12, len(dirs))] {
@@ -547,32 +640,102 @@ func writeIFDAndStoreBlastPanel(b *strings.Builder, r *ProfileResult) {
 			if d.TotalBytes >= 1024*1024 {
 				sizeStr = fmt.Sprintf("%.2f MiB", bytesToMiB(d.TotalBytes))
 			}
-			fmt.Fprintf(b, "<tr><td><code>%s</code></td><td class=\"num\">%d</td><td class=\"num\">%s</td><td class=\"num\"><div class=\"mini-bar-wrap\"><span>%.1f%%</span><div class=\"mini-bar\"><div class=\"mini-fill scope-user\" style=\"width:%.1f%%\"></div></div></div></td><td><code>%s</code></td></tr>\n",
-				html.EscapeString(d.Dir), d.Count, html.EscapeString(sizeStr), d.SharePct, clampPct(d.SharePct), html.EscapeString(sites))
+			fmt.Fprintf(&b, "<tr><td><code>%s</code></td><td class=\"num\">%d</td><td class=\"num\">%s</td><td class=\"num\"><div class=\"mini-bar-wrap\"><span>%.1f%%</span><div class=\"mini-bar\"><div class=\"mini-fill scope-user\" style=\"width:%.1f%%\"></div></div></div></td><td><code>%s</code></td></tr>\n",
+				report.EscapeHTML(d.Dir), d.Count, report.EscapeHTML(sizeStr), d.SharePct, clampPct(d.SharePct), report.EscapeHTML(sites))
 		}
 		b.WriteString("</tbody>\n</table></div>\n")
 	}
 
-	if r.CallTrace != nil && len(r.CallTrace.IFDEvents) > 0 {
+	if hasIFDEvents {
 		ct := r.CallTrace
-		fmt.Fprintf(b, "<h3>Import-From-Derivation (IFD) Events (%d detected)</h3>\n", len(ct.IFDEvents))
+		fmt.Fprintf(&b, "<h3>Import-From-Derivation (IFD) Events (%d detected)</h3>\n", len(ct.IFDEvents))
 		b.WriteString("<ul class=\"ifd-list\">\n")
 		for _, ev := range ct.IFDEvents {
-			fmt.Fprintf(b, "<li><code>%s</code></li>\n", html.EscapeString(ev))
+			fmt.Fprintf(&b, "<li><code>%s</code></li>\n", report.EscapeHTML(ev))
 		}
 		b.WriteString("</ul>\n")
 		if len(ct.TopByIncl) > 0 {
 			b.WriteString("<h3>Correlated Call-Site Timings (<code>--trace-function-calls</code>)</h3>\n")
 			b.WriteString("<div class=\"table-wrap\"><table class=\"data-table\">\n<thead><tr><th>Call Site</th><th>Scope</th><th class=\"num\">Calls</th><th class=\"num\">Incl (ms)</th><th class=\"num\">Self (ms)</th><th class=\"num\">Max Incl (ms)</th></tr></thead>\n<tbody>\n")
 			for _, cs := range ct.TopByIncl[:min(8, len(ct.TopByIncl))] {
-				fmt.Fprintf(b, "<tr><td><code>%s</code></td><td><span class=\"scope scope-%s\">%s</span></td><td class=\"num\">%s</td><td class=\"num\">%.2f</td><td class=\"num\">%.2f</td><td class=\"num\">%.2f</td></tr>\n",
-					html.EscapeString(cs.Display), html.EscapeString(safeScope(cs.Scope)), html.EscapeString(cs.Scope),
+				fmt.Fprintf(&b, "<tr><td><code>%s</code></td><td><span class=\"scope scope-%s\">%s</span></td><td class=\"num\">%s</td><td class=\"num\">%.2f</td><td class=\"num\">%.2f</td><td class=\"num\">%.2f</td></tr>\n",
+					report.EscapeHTML(cs.Display), safeScope(cs.Scope), report.EscapeHTML(cs.Scope),
 					fmtInt(cs.Calls), cs.TotalInclMs, cs.TotalSelfMs, cs.MaxInclMs)
 			}
 			b.WriteString("</tbody>\n</table></div>\n")
 		}
 	}
-	b.WriteString("</section>\n")
+	return b.String()
+}
+
+// RenderMemoryBreakdownFragment returns the HTML fragment for either iets bump-arena
+// object buckets or C++ Nix structured memory allocations.
+func RenderMemoryBreakdownFragment(r *ProfileResult) string {
+	htmlOut, _, _, _ := renderMemoryBreakdownSection(r)
+	return htmlOut
+}
+
+func renderMemoryBreakdownSection(r *ProfileResult) (bodyHTML, title, titleHTML, subtitle string) {
+	if r == nil {
+		return "", "", "", ""
+	}
+	var b strings.Builder
+	if r.IetsStats != nil {
+		is := r.IetsStats
+		title = "iets Bump-Arena Breakdown"
+		titleHTML = "<code>iets</code> Bump-Arena Breakdown"
+		subtitle = fmt.Sprintf("%.2f MiB allocated · %.1f MiB mapped · mode: %s",
+			bytesToMiB(is.ArenaBytes), bytesToMiB(is.ArenaMappedBytes), is.ProfileMode)
+		if len(is.TopBuckets) > 0 {
+			tot := float64(max(int64(1), is.ArenaBytes))
+			b.WriteString("<div class=\"table-wrap\"><table class=\"data-table\">\n<thead><tr><th>Object Kind</th><th class=\"num\">Count</th><th class=\"num\">Bytes</th><th class=\"num\">Share</th></tr></thead>\n<tbody>\n")
+			for _, bk := range is.TopBuckets[:min(15, len(is.TopBuckets))] {
+				pct := 100.0 * float64(bk.Bytes) / tot
+				fmt.Fprintf(&b, "<tr><td><code>%s</code></td><td class=\"num\">%s</td><td class=\"num\">%.2f MiB</td><td class=\"num\"><div class=\"mini-bar-wrap\"><span>%.1f%%</span><div class=\"mini-bar\"><div class=\"mini-fill scope-expr\" style=\"width:%.1f%%\"></div></div></div></td></tr>\n",
+					report.EscapeHTML(bk.Kind), fmtInt(bk.Count), bytesToMiB(bk.Bytes), pct, clampPct(pct))
+			}
+			b.WriteString("</tbody>\n</table></div>\n")
+		}
+		if len(is.StoreAdds) > 0 {
+			fmt.Fprintf(&b, "<h3>Store Additions (<code>IETS_EVENTS=store</code>: %d events, %.2f MiB total)</h3>\n",
+				len(is.StoreAdds), bytesToMiB(is.TotalStoreAddBytes))
+			b.WriteString("<div class=\"table-wrap\"><table class=\"data-table\">\n<thead><tr><th>Kind</th><th class=\"num\">Size</th><th>From</th><th>At</th></tr></thead>\n<tbody>\n")
+			for _, sa := range is.StoreAdds[:min(15, len(is.StoreAdds))] {
+				fmt.Fprintf(&b, "<tr><td><code>%s</code></td><td class=\"num\">%.2f KiB</td><td><code>%s</code></td><td><code>%s</code></td></tr>\n",
+					report.EscapeHTML(sa.Kind), float64(sa.Size)/1024.0, report.EscapeHTML(sa.From), report.EscapeHTML(sa.At))
+			}
+			b.WriteString("</tbody>\n</table></div>\n")
+		}
+		if b.Len() == 0 {
+			b.WriteString("<p class=\"muted\">No per-bucket arena breakdown recorded.</p>\n")
+		}
+		return b.String(), title, titleHTML, subtitle
+	}
+	if r.NixStats != nil && r.Derived.StructuredBytesTotal > 0 {
+		s := r.NixStats
+		tot := float64(r.Derived.StructuredBytesTotal)
+		title = "Memory Allocation Breakdown"
+		b.WriteString("<div class=\"table-wrap\"><table class=\"data-table\">\n<thead><tr><th>Bucket</th><th class=\"num\">Bytes</th><th class=\"num\">Share</th><th>Details</th></tr></thead>\n<tbody>\n")
+		rows := []struct {
+			name   string
+			bytes  int64
+			detail string
+		}{
+			{"Values", s.Values.Bytes, fmt.Sprintf("%s values", fmtInt(s.Values.Number))},
+			{"AttrSets (sets)", s.Sets.Bytes, fmt.Sprintf("%s sets, %s bindings", fmtInt(s.Sets.Number), fmtInt(s.Sets.Elements))},
+			{"Lists (list)", s.List.Bytes, fmt.Sprintf("%s elements, %s concats", fmtInt(s.List.Elements), fmtInt(s.List.Concats))},
+			{"Closure Envs", s.Envs.Bytes, fmt.Sprintf("%s envs, %s slots", fmtInt(s.Envs.Number), fmtInt(s.Envs.Elements))},
+			{"Symbols", s.Symbols.Bytes, fmt.Sprintf("%s symbols", fmtInt(s.Symbols.Number))},
+		}
+		for _, row := range rows {
+			pct := 100.0 * float64(row.bytes) / tot
+			fmt.Fprintf(&b, "<tr><td>%s</td><td class=\"num\">%.2f MiB</td><td class=\"num\"><div class=\"mini-bar-wrap\"><span>%.1f%%</span><div class=\"mini-bar\"><div class=\"mini-fill scope-store\" style=\"width:%.1f%%\"></div></div></div></td><td>%s</td></tr>\n",
+				report.EscapeHTML(row.name), bytesToMiB(row.bytes), pct, clampPct(pct), report.EscapeHTML(row.detail))
+		}
+		b.WriteString("</tbody>\n</table></div>\n")
+		return b.String(), title, "", ""
+	}
+	return "", "", "", ""
 }
 
 func aggregateStoreAddBlastRadius(adds []IetsStoreAdd, workDir string) []storeBlastDir {
@@ -870,25 +1033,16 @@ func sortFlameChildren(n *htmlFlameNode) {
 	}
 }
 
-func writeHTMLCard(b *strings.Builder, label, value, sub, extraClass string) {
-	cls := "card"
-	if extraClass != "" {
-		cls += " " + extraClass
-	}
-	fmt.Fprintf(b, "<div class=\"%s\"><div class=\"card-label\">%s</div><div class=\"card-val\">%s</div><div class=\"card-sub\">%s</div></div>\n",
-		cls, html.EscapeString(label), html.EscapeString(value), html.EscapeString(sub))
-}
-
 func writeBarRow(b *strings.Builder, label, scope string, pct float64, metricText, snippet string) {
 	sc := safeScope(scope)
-	fmt.Fprintf(b, "<div class=\"bar-row\" data-frame=\"%s\">", html.EscapeString(strings.ToLower(label)))
-	fmt.Fprintf(b, "<div class=\"bar-label\"><code>%s</code>", html.EscapeString(label))
+	fmt.Fprintf(b, "<div class=\"bar-row\" data-frame=\"%s\">", report.EscapeHTML(strings.ToLower(label)))
+	fmt.Fprintf(b, "<div class=\"bar-label\"><code>%s</code>", report.EscapeHTML(label))
 	if snippet != "" {
-		fmt.Fprintf(b, "<div class=\"snippet\">%s</div>", html.EscapeString(snippet))
+		fmt.Fprintf(b, "<div class=\"snippet\">%s</div>", report.EscapeHTML(snippet))
 	}
 	b.WriteString("</div>")
 	fmt.Fprintf(b, "<div class=\"bar-track\"><div class=\"bar-fill scope-%s\" style=\"width:%.1f%%\"></div><span class=\"bar-val\">%s</span></div></div>\n",
-		html.EscapeString(sc), clampPct(pct), html.EscapeString(metricText))
+		sc, clampPct(pct), report.EscapeHTML(metricText))
 }
 
 func writeHotspotBars(b *strings.Builder, entries []HotspotEntry, boundary bool) {
@@ -945,6 +1099,19 @@ func inferFrameScope(name string) string {
 		return "internal"
 	case strings.HasPrefix(name, "<expr>"):
 		return "expr"
+	case isRuntimePseudoPath(name):
+		return "runtime"
+	case strings.HasPrefix(name, "«"):
+		if end := strings.Index(name, "»/"); end > 0 {
+			lowInner := strings.ToLower(name[len("«"):end])
+			if strings.HasPrefix(lowInner, "github:nixos/nixpkgs") ||
+				strings.HasPrefix(lowInner, "gitlab:nixos/nixpkgs") ||
+				strings.HasPrefix(lowInner, "flake:nixpkgs") {
+				return "nixpkgs"
+			}
+			return "flake"
+		}
+		return "runtime"
 	case strings.HasPrefix(name, "<") && strings.Contains(name, ">/"):
 		return "store"
 	default:
@@ -975,52 +1142,15 @@ func clampPct(p float64) float64 {
 	return p
 }
 
-const htmlReportCSS = `
+const profileHTMLCSS = `
 :root {
-  --bg: #0f1419; --panel: #161d26; --panel-2: #1d2633; --border: #2a3647;
-  --text: #e6edf3; --muted: #8b9bb0; --accent: #58a6ff;
-  --user: #f0883e; --store: #4b8bbe; --expr: #a371f7; --internal: #6e7681;
-  --high: #f85149; --medium: #d29922; --low: #58a6ff;
+  --user: #f0883e; --store: #4b8bbe; --nixpkgs: #4b8bbe; --flake: #58a6ff; --expr: #a371f7; --internal: #6e7681; --runtime: #6e7681;
 }
-body.light {
-  --bg: #f6f8fa; --panel: #ffffff; --panel-2: #f0f3f6; --border: #d0d7de;
-  --text: #1f2328; --muted: #57606a; --accent: #0969da;
-}
-* { box-sizing: border-box; }
-body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); line-height: 1.5; }
-code { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 0.88em; }
-.container { max-width: 1280px; margin: 0 auto; padding: 24px 20px 48px; }
-.header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 20px; border-bottom: 1px solid var(--border); padding-bottom: 16px; }
-.header h1 { margin: 0 0 8px; font-size: 1.45rem; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.meta { display: flex; gap: 16px; flex-wrap: wrap; font-size: 0.88rem; color: var(--muted); }
-.cmd { margin-top: 8px; padding: 8px 10px; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; overflow-x: auto; font-size: 0.82rem; }
-.oom-banner { background: rgba(248,81,73,0.14); border: 1px solid var(--high); border-left: 5px solid var(--high); border-radius: 8px; padding: 12px 16px; margin-bottom: 18px; font-size: 0.9rem; }
-.btn { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 12px; cursor: pointer; font-size: 0.84rem; }
-.btn:hover { border-color: var(--accent); }
-.btn-sm { padding: 4px 8px; font-size: 0.78rem; }
-.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 12px; margin-bottom: 20px; }
-.card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; }
-.card-warn { border-color: var(--medium); }
-.card-danger { border-color: var(--high); }
-.card-label { font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
-.card-val { font-size: 1.4rem; font-weight: 700; margin: 4px 0; }
-.card-sub { font-size: 0.8rem; color: var(--muted); }
-.panel { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 18px 20px; margin-bottom: 18px; }
-.panel h2 { margin: 0 0 12px; font-size: 1.1rem; }
-.panel h3 { margin: 16px 0 10px; font-size: 0.96rem; }
-.panel-head { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
-.panel-head h2 { margin: 0; }
-.muted { color: var(--muted); font-size: 0.86rem; }
-.badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.72rem; font-weight: 700; letter-spacing: 0.03em; }
-.badge-eval { background: rgba(88,166,255,0.18); color: var(--accent); }
-.badge-module { background: rgba(163,113,247,0.2); color: #c297ff; }
-.badge-high { background: rgba(248,81,73,0.2); color: var(--high); }
-.badge-medium { background: rgba(210,153,34,0.2); color: var(--medium); }
-.badge-low { background: rgba(88,166,255,0.2); color: var(--low); }
+.oom-banner { background: var(--bad-bg); border: 1px solid var(--bad); border-left: 5px solid var(--bad); border-radius: 8px; padding: 12px 16px; margin-bottom: 18px; font-size: 0.9rem; }
 .anomaly-list { display: grid; gap: 10px; }
-.anomaly { border: 1px solid var(--border); border-left: 4px solid var(--low); border-radius: 6px; padding: 10px 14px; background: var(--panel-2); }
-.anomaly-high { border-left-color: var(--high); }
-.anomaly-medium { border-left-color: var(--medium); }
+.anomaly { border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: 6px; padding: 10px 14px; background: var(--surface-2); }
+.anomaly-high { border-left-color: var(--bad); }
+.anomaly-medium { border-left-color: var(--warn); }
 .anomaly-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
 .anomaly-body { font-size: 0.86rem; display: grid; gap: 4px; color: var(--muted); }
 .anomaly-body strong { color: var(--text); }
@@ -1028,10 +1158,10 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monos
 .code-link:hover { text-decoration: underline; }
 .controls { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 10px; }
 .tabs { display: flex; gap: 6px; flex-wrap: wrap; }
-.tab { background: var(--panel-2); color: var(--muted); border: 1px solid var(--border); border-radius: 6px; padding: 6px 12px; cursor: pointer; font-size: 0.84rem; }
+.tab { background: var(--surface-2); color: var(--muted); border: 1px solid var(--border); border-radius: 6px; padding: 6px 12px; cursor: pointer; font-size: 0.84rem; }
 .tab.active { background: var(--accent); color: #fff; border-color: var(--accent); }
 .search-wrap { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.search-wrap input { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 10px; font-size: 0.84rem; min-width: 210px; }
+.search-wrap input { background: var(--surface-2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 10px; font-size: 0.84rem; min-width: 210px; }
 .legend { display: flex; gap: 14px; align-items: center; font-size: 0.78rem; color: var(--muted); margin-bottom: 12px; flex-wrap: wrap; }
 .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
 .swatch-user, .scope-user { background: var(--user); color: #111; }
@@ -1050,14 +1180,14 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monos
 .ic-rect.ic-match { fill: #f7d154 !important; }
 .ic-label { pointer-events: none; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; fill: #fff; }
 .ic-label-dark { fill: #111; }
-.icicle-tooltip { position: fixed; z-index: 9999; pointer-events: none; background: var(--panel); border: 1px solid var(--accent); border-radius: 6px; padding: 8px 10px; font-size: 0.8rem; max-width: 480px; box-shadow: 0 6px 20px rgba(0,0,0,0.4); }
+.icicle-tooltip { position: fixed; z-index: 9999; pointer-events: none; background: var(--surface); border: 1px solid var(--accent); border-radius: 6px; padding: 8px 10px; font-size: 0.8rem; max-width: 480px; box-shadow: var(--shadow); }
 .sandwich-layout { display: grid; grid-template-columns: minmax(260px, 1fr) minmax(360px, 2fr); gap: 14px; }
 .sandwich-list { max-height: 440px; overflow-y: auto; display: grid; gap: 4px; }
-.sw-item { text-align: left; width: 100%; background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 5px; padding: 6px 8px; cursor: pointer; display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 0.8rem; }
+.sw-item { text-align: left; width: 100%; background: var(--surface-2); color: var(--text); border: 1px solid var(--border); border-radius: 5px; padding: 6px 8px; cursor: pointer; display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 0.8rem; }
 .sw-item:hover { border-color: var(--accent); }
-.sw-item.active { border-color: var(--accent); background: rgba(88,166,255,0.16); }
+.sw-item.active { border-color: var(--accent); background: var(--accent-bg); }
 .sw-item code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sandwich-head { padding: 8px 10px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px; margin-bottom: 10px; font-size: 0.85rem; }
+.sandwich-head { padding: 8px 10px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; margin-bottom: 10px; font-size: 0.85rem; }
 .sandwich-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .rss-sparkline { width: 100%; height: auto; max-height: 170px; display: block; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; }
 .phase-stack { display: flex; height: 20px; border-radius: 6px; overflow: hidden; border: 1px solid var(--border); margin-bottom: 12px; }
@@ -1074,7 +1204,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monos
 .ifd-list li { margin: 4px 0; overflow-wrap: anywhere; }
 .flame-tree { font-size: 0.84rem; }
 .ft-node { margin: 3px 0; }
-.ft-row { display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-radius: 5px; background: var(--panel-2); border: 1px solid var(--border); cursor: pointer; position: relative; overflow: hidden; }
+.ft-row { display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-radius: 5px; background: var(--surface-2); border: 1px solid var(--border); cursor: pointer; position: relative; overflow: hidden; }
 .ft-row:hover { border-color: var(--accent); }
 .ft-row.match { outline: 2px solid #f7d154; }
 .ft-row.dim { opacity: 0.35; }
@@ -1085,32 +1215,21 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monos
 .ft-children { margin-left: 18px; padding-left: 10px; border-left: 1px dashed var(--border); }
 .ft-children.collapsed { display: none; }
 .bars { display: grid; gap: 8px; }
-.bar-row { display: grid; grid-template-columns: minmax(220px, 1.4fr) minmax(180px, 1fr); gap: 12px; align-items: center; padding: 6px 8px; border-radius: 6px; background: var(--panel-2); }
+.bar-row { display: grid; grid-template-columns: minmax(220px, 1.4fr) minmax(180px, 1fr); gap: 12px; align-items: center; padding: 6px 8px; border-radius: 6px; background: var(--surface-2); }
 .bar-row.dim { opacity: 0.3; }
 .bar-label { overflow-wrap: anywhere; font-size: 0.84rem; }
 .bar-track { position: relative; height: 22px; background: var(--bg); border-radius: 4px; overflow: hidden; display: flex; align-items: center; }
 .bar-fill { height: 100%; opacity: 0.8; }
 .bar-val { position: absolute; right: 8px; font-size: 0.78rem; font-weight: 600; text-shadow: 0 1px 2px rgba(0,0,0,0.65); color: #fff; }
 .snippet { font-family: ui-monospace, monospace; font-size: 0.76rem; color: var(--muted); margin-top: 2px; }
-.table-wrap { overflow-x: auto; }
-.data-table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
-.data-table th, .data-table td { padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
-.data-table th { color: var(--muted); font-weight: 600; white-space: nowrap; }
-.data-table th.num, .data-table td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .mini-bar-wrap { display: inline-flex; align-items: center; gap: 8px; justify-content: flex-end; }
 .mini-bar { width: 72px; height: 8px; background: var(--bg); border-radius: 4px; overflow: hidden; }
 .mini-fill { height: 100%; }
-.footer { text-align: center; color: var(--muted); font-size: 0.8rem; margin-top: 24px; }
 @media (max-width: 860px) { .bar-row, .sandwich-layout, .sandwich-grid { grid-template-columns: 1fr; } }
 `
 
-const htmlReportJS = `
+const profileFlameJS = `
 (function() {
-  const toggleBtn = document.getElementById('themeToggle');
-  if (toggleBtn) {
-    toggleBtn.addEventListener('click', () => document.body.classList.toggle('light'));
-  }
-
   document.querySelectorAll('.tab').forEach(btn => {
     btn.addEventListener('click', () => {
       document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
@@ -1249,12 +1368,10 @@ const htmlReportJS = `
       icicleSvg.appendChild(g);
     }
 
-    // Draw ancestors at full width (muted)
     ancestors.forEach((anc, i) => {
       drawBox(anc, 0, i * rowH, width, currentZoomPath.slice(0, i), true);
     });
 
-    // Draw zoomed node and descendants recursively
     function drawSubtree(n, x, depthRow, w, pathSoFar) {
       drawBox(n, x, depthRow * rowH, w, pathSoFar, false);
       if (!n.children || !n.children.length || !n.samples) return;

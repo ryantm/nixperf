@@ -6,33 +6,39 @@
 | **Slug** | `find-first-index-static-enum` |
 | **Severity** | `warning` |
 | **Category** | `complexity` |
-| **Auto-Fixable** | Yes |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | C++ Nix & iets |
 | **Suppress** | `# nixperf: ignore[PERF147]` |
 
-## Overview
+## Why it hurts
 
-Looking up an enum string's numeric index via `lib.lists.findFirstIndex (x: x == val) default [ "auto" "manual" "off" ]` recursively walks the list in pure Nix on every lookup.
+`lib.lists.findFirstIndex` recursively walks its input list in pure Nix (via an internal recursive `go` helper or `foldl'`), allocating closure `Env` frames and invoking the predicate `(x: x == val)` on every element until a match is found. When the searched list is a static enumeration of distinct string literals (`[ "auto" "manual" "off" ... ]`), this does O(N) pure-Nix closure work on every lookup for a table that is known statically at parse time.
 
-## Why this is slow
+Replacing the scan with an attribute set index table `{ auto = 0; manual = 1; off = 2; }.${val} or default` turns an O(N) pure-Nix loop into a single O(log N) native C++ binary search on a parse-time sorted attrset. In **C++ Nix**, this cuts **46%–75% of GC allocations**, **99%–100% of thunks**, and **96% of `Env` frames and Nix function calls**. In **`iets`**, eliminating the recursive search frames prevents bump-arena accumulation when the lookup runs across many packages or modules.
 
-Indexing a static `{ auto = 0; manual = 1; off = 2; }` attrset performs an $O(\log n)$ binary search in C++ with zero Nix recursion, eliminating **46%–75% of GC allocations**, **99%–100% of thunks**, and **96% of `Env` frames and Nix function calls**. Guarding with `builtins.isString` preserves identical fallback behavior on non-string values such as `null`.
-
-## Bad
+## Before (slow)
 
 ```nix
-lib.lists.findFirstIndex (x: x == mode) (-1) [ "auto" "manual" "off" ]
+modeIndex = lib.lists.findFirstIndex (x: x == mode) (-1) [ "auto" "manual" "off" ];
 ```
 
-## Good
+## After (fast)
 
 ```nix
-if builtins.isString mode then { auto = 0; manual = 1; off = 2; }.${mode} or (-1) else (-1)
+modeIndex =
+  if builtins.isString mode then
+    { auto = 0; manual = 1; off = 2; }.${mode} or (-1)
+  else
+    (-1);
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Run `nixperf lint -fix` or replace static-list `findFirstIndex` lookups with a static index attrset.
+- **Why the `builtins.isString` guard matters**: `lib.lists.findFirstIndex (x: x == val) default [ "a" "b" "c" ]` returns `default` if `val` is a non-string (e.g., `null` or an integer), whereas dynamic selection `{ ... }.${val} or default` throws a type error on non-strings! If `val` is already guaranteed to be a string (e.g., typed by a NixOS `types.enum` option), you can drop the `if builtins.isString` wrapper.
+- **Duplicate entries or tiny lists**: `nixperf` skips lists with fewer than 3 elements and lists with duplicate strings (where `findFirstIndex` returns the first index while duplicate attrset keys are an error).
+- **Expensive `val` expressions**: If `val` is not a cheap variable/selection, `nixperf` emits an advisory diagnostic rather than duplicating `val` in the auto-fix; bind `let v = ...; in` first.
+- Suppress specific cases with `# nixperf: ignore[PERF147]`.
 
-## Related
+## See also
 
 [PERF005](#perf005), [PERF086](#perf086), [PERF104](#perf104)

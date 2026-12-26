@@ -1,42 +1,46 @@
-# PERF116: Nested `lib.mkIf c1 (lib.mkIf c2 body)` allocates extra module merge wrappers {#perf116}
+# PERF116 — Nested `lib.mkIf c1 (lib.mkIf c2 body)` allocates extra module merge wrappers {#perf116}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF116` |
-| **Slug** | `nested-mk-if` |
+| **Rule ID** | `PERF116` (`nested-mk-if`) |
 | **Severity** | `info` |
 | **Category** | `nixpkgs` |
-| **Auto-Fixable** | Yes |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF116]` |
 
-## Overview
+## Why it hurts
 
-Nesting `lib.mkIf c1 (lib.mkIf c2 body)` allocates an extra `{ _type = "if"; condition = ...; content = ...; }` attrset and forces `lib.modules.pushDownProperties` to walk an extra wrapper layer during NixOS/Home Manager module evaluation.
+Every `lib.mkIf cond body` allocates an `{ _type = "if"; condition = cond; content = body; }` attrset that NixOS's `lib.modules.pushDownProperties` must unpack and push down into every option attribute inside `body`. Nesting `lib.mkIf c1 (lib.mkIf c2 body)` creates multiple stacked `_type = "if"` wrappers and forces `pushDownProperties` to recurse through each layer separately for every option inside `body`.
 
-## Why this is slow
+Collapsing nested conditions into `lib.mkIf (c1 && c2) body` cuts 6%–7% of GC allocations, 7%–10% of thunks, and ~15% of `Env` frames and lookups inside `evalModules` across both C++ Nix and `iets` (where eliminating extra `pushDownProperties` attrsets also reduces permanent bump-arena retention).
 
-Combining nested conditions into `lib.mkIf (c1 && c2) body` preserves short-circuit evaluation (`c2` is never evaluated when `c1` is `false`) while reducing `evalModules` allocations by **6%–7%**, thunks by **7%–10%**, and `Env` frames and lookups by **~15%**.
-
-## Bad
+## Before (slow)
 
 ```nix
-lib.mkIf cfg.enable (lib.mkIf cfg.tls {
-  services.nginx.enable = true;
-})
+config = lib.mkIf cfg.enable (
+  lib.mkIf cfg.tls {
+    services.nginx.enable = true;
+    security.acme.acceptTerms = true;
+  }
+);
 ```
 
-## Good
+## After (fast)
 
 ```nix
-lib.mkIf (cfg.enable && cfg.tls) {
+config = lib.mkIf (cfg.enable && cfg.tls) {
   services.nginx.enable = true;
-}
+  security.acme.acceptTerms = true;
+};
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Combine adjacent `lib.mkIf` conditions with `&&`. Run `nixperf lint -fix` to collapse nested `mkIf` calls automatically.
+- **Short-circuiting preserved**: Because `&&` is short-circuiting in Nix (`c1 && c2` does not evaluate `c2` when `c1` is `false`), `lib.mkIf (c1 && c2) body` preserves the exact laziness of `lib.mkIf c1 (lib.mkIf c2 body)` (including infinite-recursion avoidance when `c2` depends on options enabled by `c1`).
+- **Multiple siblings under outer `mkIf`**: This rule only flags *directly* nested `lib.mkIf c1 (lib.mkIf c2 body)`, not a `lib.mkMerge` containing both unconditional and conditionally-guarded sub-blocks under an outer `lib.mkIf`.
+- Suppress with `# nixperf: ignore[PERF116]`.
 
-## Related
+## See also
 
-[PERF084](#perf084), [PERF070](#perf070)
+[PERF070](#perf070), [PERF084](#perf084), [RT026](#rt026)

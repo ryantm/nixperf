@@ -5,9 +5,13 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/ryantm/nixperf/internal/nixparse"
 )
 
 // RiskLevel classifies the binary-cache miss / evaluation breakage risk of adding `.follows`.
@@ -40,11 +44,15 @@ type FlakeAuditReport struct {
 	TotalNixpkgsNodes       int                    `json:"total_nixpkgs_nodes"`
 	DistinctNixpkgsRevs     int                    `json:"distinct_nixpkgs_revs"`
 	DuplicateNixpkgsCount   int                    `json:"duplicate_nixpkgs_count"`
+	SuppressedNixpkgsCount  int                    `json:"suppressed_nixpkgs_count,omitempty"`
+	TestFixtureNixpkgsCount int                    `json:"test_fixture_nixpkgs_count,omitempty"`
 	EstimatedRAMSaveCppMin  int                    `json:"estimated_ram_save_cpp_nix_min_mib"`
 	EstimatedRAMSaveCppMax  int                    `json:"estimated_ram_save_cpp_nix_max_mib"`
 	EstimatedRAMSaveIetsMin int                    `json:"estimated_ram_save_iets_min_mib"`
 	EstimatedRAMSaveIetsMax int                    `json:"estimated_ram_save_iets_max_mib"`
 	NixpkgsDuplicates       []DuplicateInputAdvice `json:"nixpkgs_duplicates"`
+	SuppressedDuplicates    []DuplicateInputAdvice `json:"suppressed_duplicates,omitempty"`
+	TestFixtureDuplicates   []DuplicateInputAdvice `json:"test_fixture_duplicates,omitempty"`
 	OtherDuplicates         []DuplicateInputGroup  `json:"other_duplicates,omitempty"`
 }
 
@@ -64,6 +72,10 @@ type DuplicateInputAdvice struct {
 	SharedConsumers   int       `json:"shared_consumers"`
 	SuggestedFollows  string    `json:"suggested_follows"`
 	SourceDescription string    `json:"source_description,omitempty"`
+	Suppressed        bool      `json:"suppressed,omitempty"`
+	SuppressionReason string    `json:"suppression_reason,omitempty"`
+	IsTestFixture     bool      `json:"is_test_fixture,omitempty"`
+	FixtureReason     string    `json:"fixture_reason,omitempty"`
 }
 
 // DuplicateInputGroup summarizes duplicated non-nixpkgs inputs (e.g., home-manager, systems, flake-utils, flake-parts).
@@ -100,17 +112,31 @@ type flakeLockLocked struct {
 }
 
 // AuditFlakeLock reads lockPath (strictly read-only) and simulates `.follows` deduplication impact.
-// HARD CONSTRAINT: Never reads/writes flake.nix or mutates any file on disk.
+// If a sibling `flake.nix` exists alongside `flake.lock`, it is read (strictly read-only) to honor
+// `# nixperf: ignore[PERF078]` / `# nixperf: ignore-file[PERF078]` comments consistently with `lint`.
+// HARD CONSTRAINT: Never modifies flake.nix, flake.lock, or any file on disk.
 func AuditFlakeLock(lockPath string) (*FlakeAuditReport, error) {
 	data, err := os.ReadFile(lockPath)
 	if err != nil {
 		return nil, err
 	}
-	return AuditFlakeLockBytes(lockPath, data)
+	var flakeNixData []byte
+	sibling := filepath.Join(filepath.Dir(lockPath), "flake.nix")
+	if src, readErr := os.ReadFile(sibling); readErr == nil {
+		flakeNixData = src
+	}
+	return AuditFlakeLockWithFlakeNix(lockPath, data, flakeNixData)
 }
 
 // AuditFlakeLockBytes parses flake.lock JSON bytes and produces an advisory impact report.
 func AuditFlakeLockBytes(lockPath string, data []byte) (*FlakeAuditReport, error) {
+	return AuditFlakeLockWithFlakeNix(lockPath, data, nil)
+}
+
+// AuditFlakeLockWithFlakeNix parses flake.lock JSON bytes and optional sibling flake.nix source
+// (strictly read-only) to honor `# nixperf: ignore[PERF078]` suppressions and exclude unused
+// test-fixture inputs from RAM savings estimates.
+func AuditFlakeLockWithFlakeNix(lockPath string, data []byte, flakeNixData []byte) (*FlakeAuditReport, error) {
 	var lock flakeLockSchema
 	if err := json.Unmarshal(data, &lock); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", lockPath, err)
@@ -179,6 +205,7 @@ func AuditFlakeLockBytes(lockPath string, data []byte) (*FlakeAuditReport, error
 	type edgeRec struct {
 		directInput string
 		path        []string
+		nodePath    []string
 		targetNode  string
 		isFollows   bool
 	}
@@ -197,11 +224,12 @@ func AuditFlakeLockBytes(lockPath string, data []byte) (*FlakeAuditReport, error
 			continue
 		}
 		type qItem struct {
-			nodeKey string
-			path    []string
+			nodeKey  string
+			path     []string
+			nodePath []string
 		}
 		visited := map[string]bool{dNodeKey: true}
-		queue := []qItem{{nodeKey: dNodeKey, path: []string{direct}}}
+		queue := []qItem{{nodeKey: dNodeKey, path: []string{direct}, nodePath: []string{dNodeKey}}}
 
 		for len(queue) > 0 {
 			cur := queue[0]
@@ -221,6 +249,7 @@ func AuditFlakeLockBytes(lockPath string, data []byte) (*FlakeAuditReport, error
 					continue
 				}
 				nextPath := append(append([]string(nil), cur.path...), sub)
+				nextNodePath := append(append([]string(nil), cur.nodePath...), targetKey)
 				if isFullNixpkgsNode(targetKey, tNode) && (sub == "nixpkgs" || strings.HasPrefix(sub, "nixpkgs")) {
 					// Same exact revision as root nixpkgs => already deduplicated revision-wise.
 					if rep.RootNixpkgsRev != "" && tNode.Locked != nil && tNode.Locked.Rev == rep.RootNixpkgsRev {
@@ -235,6 +264,7 @@ func AuditFlakeLockBytes(lockPath string, data []byte) (*FlakeAuditReport, error
 					rec := edgeRec{
 						directInput: direct,
 						path:        nextPath,
+						nodePath:    nextNodePath,
 						targetNode:  targetKey,
 						isFollows:   isFol,
 					}
@@ -248,7 +278,7 @@ func AuditFlakeLockBytes(lockPath string, data []byte) (*FlakeAuditReport, error
 				}
 				if !visited[targetKey] && len(nextPath) <= 5 {
 					visited[targetKey] = true
-					queue = append(queue, qItem{nodeKey: targetKey, path: nextPath})
+					queue = append(queue, qItem{nodeKey: targetKey, path: nextPath, nodePath: nextNodePath})
 				}
 			}
 		}
@@ -268,8 +298,15 @@ func AuditFlakeLockBytes(lockPath string, data []byte) (*FlakeAuditReport, error
 		}
 	}
 
-	// Build DuplicateInputAdvice entries and count distinct eliminable nixpkgs revisions.
-	distinctDupRevs := make(map[string]bool)
+	// Parse sibling flake.nix `# nixperf: ignore[PERF078]` suppressions (if provided).
+	suppressAll, suppressedInputs := parseFlakeNixPERF078Suppressions(flakeNixData)
+
+	// Build DuplicateInputAdvice entries, separating suppressed inputs and unused test-fixture inputs
+	// so RAM savings estimates reflect realistic, actionable duplicate Nixpkgs evaluations.
+	activeDupRevs := make(map[string]bool)
+	suppressedDupRevs := make(map[string]bool)
+	fixtureDupRevs := make(map[string]bool)
+
 	for _, e := range chosenEdges {
 		tNode := lock.Nodes[e.targetNode]
 		rev := ""
@@ -290,7 +327,7 @@ func AuditFlakeLockBytes(lockPath string, data []byte) (*FlakeAuditReport, error
 			}
 			srcDesc = describeLockedSource(tNode.Locked)
 		}
-		distinctDupRevs[nodeRevKey(e.targetNode, tNode)] = true
+		revKey := nodeRevKey(e.targetNode, tNode)
 
 		deltaDays, direction, risk, riskReason := classifyAgeRisk(rep.RootNixpkgsLastModified, lastMod)
 		inputPath := formatFollowsInputPath(e.path)
@@ -300,7 +337,17 @@ func AuditFlakeLockBytes(lockPath string, data []byte) (*FlakeAuditReport, error
 		}
 		snippet := fmt.Sprintf("inputs.%s.follows = %q;", inputPath, followsTarget)
 
-		rep.NixpkgsDuplicates = append(rep.NixpkgsDuplicates, DuplicateInputAdvice{
+		isFixture, fixtureReason := classifyNixpkgsTestFixture(&lock, e.path, e.nodePath, e.targetNode)
+		suppressed := suppressAll
+		suppReason := ""
+		if suppressAll {
+			suppReason = "suppressed via flake.nix `# nixperf: ignore-file[PERF078]`"
+		} else if reason, ok := suppressedInputs[e.directInput]; ok {
+			suppressed = true
+			suppReason = reason
+		}
+
+		adv := DuplicateInputAdvice{
 			DirectInput:       e.directInput,
 			InputPath:         inputPath,
 			TargetNode:        e.targetNode,
@@ -315,19 +362,41 @@ func AuditFlakeLockBytes(lockPath string, data []byte) (*FlakeAuditReport, error
 			SharedConsumers:   consumerCount[e.targetNode],
 			SuggestedFollows:  snippet,
 			SourceDescription: srcDesc,
-		})
+			Suppressed:        suppressed,
+			SuppressionReason: suppReason,
+			IsTestFixture:     isFixture,
+			FixtureReason:     fixtureReason,
+		}
+
+		switch {
+		case suppressed:
+			suppressedDupRevs[revKey] = true
+			rep.SuppressedDuplicates = append(rep.SuppressedDuplicates, adv)
+		case isFixture:
+			fixtureDupRevs[revKey] = true
+			rep.TestFixtureDuplicates = append(rep.TestFixtureDuplicates, adv)
+		default:
+			activeDupRevs[revKey] = true
+			rep.NixpkgsDuplicates = append(rep.NixpkgsDuplicates, adv)
+		}
 	}
 
-	// Sort advice deterministically: LOW risk first (safest wins), then by InputPath.
-	sort.Slice(rep.NixpkgsDuplicates, func(i, j int) bool {
-		ri, rj := riskOrder(rep.NixpkgsDuplicates[i].Risk), riskOrder(rep.NixpkgsDuplicates[j].Risk)
-		if ri != rj {
-			return ri < rj
-		}
-		return rep.NixpkgsDuplicates[i].InputPath < rep.NixpkgsDuplicates[j].InputPath
-	})
+	sortAdvice := func(list []DuplicateInputAdvice) {
+		sort.Slice(list, func(i, j int) bool {
+			ri, rj := riskOrder(list[i].Risk), riskOrder(list[j].Risk)
+			if ri != rj {
+				return ri < rj
+			}
+			return list[i].InputPath < list[j].InputPath
+		})
+	}
+	sortAdvice(rep.NixpkgsDuplicates)
+	sortAdvice(rep.SuppressedDuplicates)
+	sortAdvice(rep.TestFixtureDuplicates)
 
-	rep.DuplicateNixpkgsCount = len(distinctDupRevs)
+	rep.DuplicateNixpkgsCount = len(activeDupRevs)
+	rep.SuppressedNixpkgsCount = len(suppressedDupRevs)
+	rep.TestFixtureNixpkgsCount = len(fixtureDupRevs)
 	rep.EstimatedRAMSaveCppMin = rep.DuplicateNixpkgsCount * CppNixRAMMinPerNixpkgsMiB
 	rep.EstimatedRAMSaveCppMax = rep.DuplicateNixpkgsCount * CppNixRAMMaxPerNixpkgsMiB
 	rep.EstimatedRAMSaveIetsMin = rep.DuplicateNixpkgsCount * IetsRAMMinPerNixpkgsMiB
@@ -337,6 +406,167 @@ func AuditFlakeLockBytes(lockPath string, data []byte) (*FlakeAuditReport, error
 	rep.OtherDuplicates = findOtherDuplicateInputs(&lock, rootKey, rootNode)
 
 	return rep, nil
+}
+
+var reNixpkgsTestFixtureName = regexp.MustCompile(`^nixpkgs-(?:regression|tests?|bench|ci|old|compat|check|docs|dev|\d{2}[-.]\d{2})(?:_\d+)?$`)
+
+// classifyNixpkgsTestFixture identifies unused/indirect test-fixture nixpkgs inputs
+// (such as `nixpkgs-regression`, `nixpkgs-23-11`, or indirect inputs nested under a transitive
+// `nix` flake) so they are distinguished from active duplicate Nixpkgs evaluations in RAM estimates.
+func classifyNixpkgsTestFixture(lock *flakeLockSchema, path []string, nodePath []string, targetNode string) (bool, string) {
+	if len(path) == 0 {
+		return false, ""
+	}
+	sub := strings.ToLower(path[len(path)-1])
+	tLow := strings.ToLower(targetNode)
+	if reNixpkgsTestFixtureName.MatchString(sub) || reNixpkgsTestFixtureName.MatchString(tLow) {
+		return true, fmt.Sprintf("unused/historical test-fixture input (`%s`)", path[len(path)-1])
+	}
+	// Check whether this edge passes transitively through a `nix` flake node (e.g. determinate.inputs.nix.inputs.*).
+	if len(path) >= 3 {
+		for i := 1; i < len(path)-1; i++ {
+			segLow := strings.ToLower(path[i])
+			isNixFlake := segLow == "nix"
+			if !isNixFlake && i < len(nodePath) {
+				if n, ok := lock.Nodes[nodePath[i]]; ok && n.Locked != nil {
+					lrepo := strings.ToLower(n.Locked.Repo)
+					lowner := strings.ToLower(n.Locked.Owner)
+					if (lrepo == "nix" || lrepo == "nix-src") && (lowner == "nixos" || lowner == "determinatesystems") {
+						isNixFlake = true
+					}
+				}
+			}
+			if isNixFlake {
+				return true, fmt.Sprintf("indirect input under transitive `%s` flake (`%s`)", path[i], path[len(path)-1])
+			}
+		}
+	}
+	return false, ""
+}
+
+// parseFlakeNixPERF078Suppressions parses `# nixperf: ignore[PERF078]` and
+// `# nixperf: ignore-file[PERF078]` comments from flake.nix (strictly read-only).
+func parseFlakeNixPERF078Suppressions(flakeNixData []byte) (suppressAll bool, suppressedInputs map[string]string) {
+	suppressedInputs = make(map[string]string)
+	if len(flakeNixData) == 0 {
+		return false, suppressedInputs
+	}
+	f := nixparse.ParseBytes("flake.nix", flakeNixData)
+	if f == nil || f.Root == nil {
+		return false, suppressedInputs
+	}
+
+	lineReason := make(map[int]string)
+	for _, c := range f.Comments {
+		txt := c.Text
+		if strings.HasPrefix(txt, "#") {
+			txt = strings.TrimSpace(txt[1:])
+		} else if strings.HasPrefix(txt, "/*") && strings.HasSuffix(txt, "*/") {
+			txt = strings.TrimSpace(txt[2 : len(txt)-2])
+		}
+		idx := strings.Index(txt, "nixperf:")
+		if idx < 0 {
+			continue
+		}
+		rest := strings.TrimSpace(txt[idx+len("nixperf:"):])
+		switch {
+		case strings.HasPrefix(rest, "ignore-file"):
+			if matchesPERF078Bracket(rest[len("ignore-file"):]) {
+				return true, suppressedInputs
+			}
+		case strings.HasPrefix(rest, "ignore"):
+			if !matchesPERF078Bracket(rest[len("ignore"):]) {
+				continue
+			}
+			lineText := f.LineText(c.Line)
+			col := f.Lines.LineCol(c.Span.Start).Col
+			prefix := ""
+			if col > 1 && col-1 <= len(lineText) {
+				prefix = strings.TrimSpace(lineText[:col-1])
+			}
+			targetLine := c.Line
+			if prefix == "" {
+				targetLine = c.EndLn + 1
+			}
+			lineReason[targetLine] = txt
+		}
+	}
+	if len(lineReason) == 0 {
+		return false, suppressedInputs
+	}
+
+	// Collect line spans of top-level `inputs.<name>` bindings in flake.nix.
+	as, ok := nixparse.UnwrapParen(f.Root).(*nixparse.AttrSetExpr)
+	if !ok {
+		return false, suppressedInputs
+	}
+	checkSpan := func(sp nixparse.Span) (string, bool) {
+		startLn := f.Lines.LineCol(sp.Start).Line
+		endLn := f.Lines.LineCol(sp.End).Line
+		for ln := startLn; ln <= endLn; ln++ {
+			if reason, ok := lineReason[ln]; ok {
+				return reason, true
+			}
+		}
+		return "", false
+	}
+
+	for _, b := range as.Bindings {
+		ab, ok := b.(*nixparse.AttrBinding)
+		if !ok || len(ab.Path) == 0 || ab.Path[0].IsDynamic || ab.Path[0].Static != "inputs" {
+			continue
+		}
+		if len(ab.Path) >= 2 && !ab.Path[1].IsDynamic {
+			// `inputs.foo.url = ...;` or `inputs.foo = { ... };`
+			name := ab.Path[1].Static
+			if reason, ok := checkSpan(ab.Span); ok {
+				suppressedInputs[name] = reason
+			}
+			continue
+		}
+		if len(ab.Path) == 1 {
+			// `inputs = { foo.url = ...; };`
+			startLn := f.Lines.LineCol(ab.Span.Start).Line
+			if _, ok := lineReason[startLn]; ok {
+				return true, suppressedInputs
+			}
+			if inner, ok := nixparse.UnwrapParen(ab.Value).(*nixparse.AttrSetExpr); ok {
+				for _, ib := range inner.Bindings {
+					iab, ok := ib.(*nixparse.AttrBinding)
+					if !ok || len(iab.Path) == 0 || iab.Path[0].IsDynamic {
+						continue
+					}
+					name := iab.Path[0].Static
+					if reason, ok := checkSpan(iab.Span); ok {
+						suppressedInputs[name] = reason
+					}
+				}
+			}
+		}
+	}
+	return false, suppressedInputs
+}
+
+func matchesPERF078Bracket(s string) bool {
+	s = strings.TrimSpace(s)
+	if !strings.HasPrefix(s, "[") {
+		return true // bare `ignore` / `ignore-file` suppresses all rules
+	}
+	end := strings.Index(s, "]")
+	if end < 0 {
+		return false
+	}
+	inner := s[1:end]
+	if strings.TrimSpace(inner) == "" {
+		return true
+	}
+	for _, p := range strings.Split(inner, ",") {
+		tok := strings.ToUpper(strings.TrimSpace(p))
+		if tok == "PERF078" || tok == "DUPLICATE-NIXPKGS-FLAKE-INPUT" {
+			return true
+		}
+	}
+	return false
 }
 
 func resolveLockInput(lock *flakeLockSchema, raw json.RawMessage, depth int) string {

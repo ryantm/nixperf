@@ -3,9 +3,10 @@ package closure
 import (
 	"encoding/json"
 	"fmt"
-	"html"
 	"sort"
 	"strings"
+
+	"github.com/ryantm/nixperf/internal/report"
 )
 
 // FormatJSON returns a pretty-printed JSON representation of Report.
@@ -82,14 +83,16 @@ func FormatLLM(rep *Report) string {
 		b.WriteString("| Source | Direct Drvs | Transitive Impact | Share | Disk Size |\n")
 		b.WriteString("| --- | ---: | ---: | ---: | ---: |\n")
 		limit := min(15, len(rep.TopBlastRadius))
+		brNameCounts := countBlastRadiusNames(rep.TopBlastRadius[:limit])
 		for i := 0; i < limit; i++ {
 			br := rep.TopBlastRadius[i]
 			sz := "-"
 			if br.SizeBytes > 0 {
 				sz = humanBytes(br.SizeBytes)
 			}
+			label := disambiguateStoreLabel(br.SourceName, br.SourcePath, brNameCounts)
 			fmt.Fprintf(&b, "| `%s` | %d | %d / %d | %.1f%% | %s |\n",
-				br.SourceName, br.DirectCount, br.AffectedCount, br.TotalDrvs, br.ImpactPct, sz)
+				label, br.DirectCount, br.AffectedCount, br.TotalDrvs, br.ImpactPct, sz)
 		}
 		b.WriteString("\n")
 		for i := 0; i < min(3, len(rep.TopBlastRadius)); i++ {
@@ -141,14 +144,18 @@ func FormatLLM(rep *Report) string {
 		b.WriteString("## Heavy Local `inputSrcs`\n\n")
 		b.WriteString("| Source | Size | Files | Transitive Drvs |\n")
 		b.WriteString("| --- | ---: | ---: | ---: |\n")
-		shown := 0
+		var displayed []InputSrcInfo
 		for _, hs := range rep.HeavyInputSrcs {
-			if !hs.Readable || shown >= 10 {
+			if !hs.Readable || len(displayed) >= 10 {
 				continue
 			}
-			shown++
+			displayed = append(displayed, hs)
+		}
+		hsNameCounts := countHeavyInputSrcNames(displayed)
+		for _, hs := range displayed {
+			label := disambiguateStoreLabel(hs.Name, hs.Path, hsNameCounts)
 			fmt.Fprintf(&b, "| `%s` | %s | %d | %d (%.1f%%) |\n",
-				hs.Name, humanBytes(hs.SizeBytes), hs.FileCount, hs.TransitiveDrvs, hs.ImpactPct)
+				label, humanBytes(hs.SizeBytes), hs.FileCount, hs.TransitiveDrvs, hs.ImpactPct)
 		}
 		b.WriteString("\n")
 	}
@@ -275,6 +282,7 @@ func FormatMermaid(rep *Report, maxNodes int) string {
 	}
 
 	// Include top blast-radius inputSrc nodes (up to 5) that connect into selected drvs.
+	brNameCounts := countBlastRadiusNames(rep.TopBlastRadius)
 	srcAdded := 0
 	for _, br := range rep.TopBlastRadius {
 		if srcAdded >= 5 {
@@ -291,7 +299,8 @@ func FormatMermaid(rep *Report, maxNodes int) string {
 		}
 		sid := fmt.Sprintf("s%d", srcAdded)
 		srcAdded++
-		label := fmt.Sprintf("src: %s (%.0f%% blast)", br.SourceName, br.ImpactPct)
+		srcLabel := disambiguateStoreLabel(br.SourceName, br.SourcePath, brNameCounts)
+		label := fmt.Sprintf("src: %s (%.0f%% blast)", srcLabel, br.ImpactPct)
 		fmt.Fprintf(&b, "  %s([\"%s\"])\n", sid, escapeMermaidLabel(label))
 		for _, d := range targets {
 			fmt.Fprintf(&b, "  %s -.-> %s\n", idMap[d], sid)
@@ -324,77 +333,105 @@ func FormatMermaid(rep *Report, maxNodes int) string {
 // duplicate content waste, heavy local `inputSrcs`, critical-path depth, and high fan-in nodes.
 func FormatHTML(rep *Report) string {
 	if rep == nil {
-		return "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>nixperf Closure Report</title></head><body><h1>No closure data</h1></body></html>\n"
+		return report.RenderPage(report.HTMLPage{
+			Title:    "nixperf Closure Report",
+			NoScript: true,
+			Sections: []report.HTMLSection{
+				{Title: "No closure data", BodyHTML: "<p class=\"muted\">No derivation closure data was provided.</p>"},
+			},
+		})
 	}
 
-	var b strings.Builder
 	evalLabel := rep.Evaluator
 	if evalLabel == "" {
 		evalLabel = "closure"
 	}
 
-	b.WriteString("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
-	b.WriteString("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n")
-	fmt.Fprintf(&b, "<title>nixperf Derivation Closure Report (%s)</title>\n", html.EscapeString(evalLabel))
-	b.WriteString("<style>\n")
-	b.WriteString(closureHTMLCSS)
-	b.WriteString("\n</style>\n</head>\n<body>\n<div class=\"container\">\n")
-
-	// Header
-	b.WriteString("<header class=\"header\">\n<div>\n")
-	fmt.Fprintf(&b, "<h1>nixperf Derivation Closure Report <span class=\"badge badge-eval\">%s</span></h1>\n", html.EscapeString(evalLabel))
-	b.WriteString("<div class=\"meta\">")
+	var meta strings.Builder
+	meta.WriteString("<div class=\"meta\">")
 	if rep.Timestamp != "" {
-		fmt.Fprintf(&b, "<span><strong>Timestamp:</strong> %s</span>", html.EscapeString(rep.Timestamp))
+		fmt.Fprintf(&meta, "<span><strong>Timestamp:</strong> %s</span>", report.EscapeHTML(rep.Timestamp))
 	}
-	fmt.Fprintf(&b, "<span><strong>Duration:</strong> %.1f ms</span>", rep.DurationMs)
+	fmt.Fprintf(&meta, "<span><strong>Duration:</strong> %.1f ms</span>", rep.DurationMs)
 	if rep.Graph != nil && len(rep.Graph.Roots) > 0 {
-		fmt.Fprintf(&b, "<span><strong>Roots:</strong> <code>%s</code></span>", html.EscapeString(StoreBasename(rep.Graph.Roots[0])))
+		fmt.Fprintf(&meta, "<span><strong>Roots:</strong> <code>%s</code></span>", report.EscapeHTML(StoreBasename(rep.Graph.Roots[0])))
 	}
-	b.WriteString("</div>\n")
+	meta.WriteString("</div>\n")
 	if len(rep.Command) > 0 {
-		fmt.Fprintf(&b, "<div class=\"cmd\"><code>%s</code></div>\n", html.EscapeString(strings.Join(rep.Command, " ")))
+		fmt.Fprintf(&meta, "<div class=\"cmd\"><code>%s</code></div>\n", report.EscapeHTML(strings.Join(rep.Command, " ")))
 	}
-	b.WriteString("</div>\n</header>\n")
 
-	// KPI Cards
-	b.WriteString("<section class=\"kpis\">\n")
-	writeKPICard(&b, "Derivations", fmt.Sprintf("%d", rep.Summary.TotalDrvs), fmt.Sprintf("%d edges, %d CA (%d FOD)", rep.Summary.TotalEdges, rep.Summary.ContentAddressedDrv, rep.Summary.FixedOutputDrvs))
-	writeKPICard(&b, "Critical Path Depth", fmt.Sprintf("%d", rep.Summary.CriticalPathDepth), "longest serial .drv chain")
-	writeKPICard(&b, "Distinct inputSrcs", fmt.Sprintf("%d", rep.Summary.TotalInputSrcs), humanBytes(rep.Summary.TotalInputSrcBytes)+" readable on disk")
-	writeKPICard(&b, "Total .drv ATerm", humanBytes(rep.Summary.TotalDrvRawBytes), fmt.Sprintf("%d oversized env(s) >= %s", rep.Summary.OversizedEnvCount, humanBytes(int64(rep.OversizedEnvThresh))))
-	writeKPICard(&b, "Duplicate Waste", humanBytes(rep.Summary.DuplicateWasteBytes), fmt.Sprintf("%d duplicate group(s)", rep.Summary.DuplicateCount))
-	b.WriteString("</section>\n")
+	kpis := []report.HTMLKPI{
+		{
+			Label: "Derivations",
+			Value: fmt.Sprintf("%d", rep.Summary.TotalDrvs),
+			Sub:   fmt.Sprintf("%d edges, %d CA (%d FOD)", rep.Summary.TotalEdges, rep.Summary.ContentAddressedDrv, rep.Summary.FixedOutputDrvs),
+			Tone:  "accent",
+		},
+		{
+			Label: "Critical Path Depth",
+			Value: fmt.Sprintf("%d", rep.Summary.CriticalPathDepth),
+			Sub:   "longest serial .drv chain",
+			Tone:  "accent",
+		},
+		{
+			Label: "Distinct inputSrcs",
+			Value: fmt.Sprintf("%d", rep.Summary.TotalInputSrcs),
+			Sub:   humanBytes(rep.Summary.TotalInputSrcBytes) + " readable on disk",
+			Tone:  "accent",
+		},
+		{
+			Label: "Total .drv ATerm",
+			Value: humanBytes(rep.Summary.TotalDrvRawBytes),
+			Sub:   fmt.Sprintf("%d oversized env(s) >= %s", rep.Summary.OversizedEnvCount, humanBytes(int64(rep.OversizedEnvThresh))),
+			Tone:  closureCountTone(rep.Summary.OversizedEnvCount),
+		},
+		{
+			Label: "Duplicate Waste",
+			Value: humanBytes(rep.Summary.DuplicateWasteBytes),
+			Sub:   fmt.Sprintf("%d duplicate group(s)", rep.Summary.DuplicateCount),
+			Tone:  closureCountTone(rep.Summary.DuplicateCount),
+		},
+	}
+
+	var sections []report.HTMLSection
 
 	// Diagnostics banner
 	if len(rep.Diagnostics) > 0 {
-		b.WriteString("<section class=\"card\">\n<h2>Actionable Diagnostics</h2>\n<ul class=\"diag-list\">\n")
+		var db strings.Builder
+		db.WriteString("<ul class=\"diag-list\">\n")
 		for _, d := range rep.Diagnostics {
-			sevClass := "sev-low"
+			tone := "good"
 			if d.Severity == "high" {
-				sevClass = "sev-high"
+				tone = "bad"
 			} else if d.Severity == "medium" {
-				sevClass = "sev-med"
+				tone = "warn"
 			}
-			fmt.Fprintf(&b, "<li><span class=\"badge %s\">%s %s</span> <strong>%s</strong> — %s</li>\n",
-				sevClass, html.EscapeString(strings.ToUpper(d.Severity)), html.EscapeString(d.Code),
-				html.EscapeString(d.Title), html.EscapeString(d.Detail))
+			fmt.Fprintf(&db, "<li>%s <strong>%s</strong> — %s</li>\n",
+				report.RenderBadge(report.HTMLBadge{Text: strings.ToUpper(d.Severity) + " " + d.Code, Tone: tone}),
+				report.EscapeHTML(d.Title), report.EscapeHTML(d.Detail))
 		}
-		b.WriteString("</ul>\n</section>\n")
+		db.WriteString("</ul>\n")
+		sections = append(sections, report.HTMLSection{
+			ID:       "diagnostics",
+			Title:    "Actionable Diagnostics",
+			BodyHTML: db.String(),
+		})
 	}
 
 	// Top Rebuild Blast-Radius Sources
-	b.WriteString("<section class=\"card\">\n<h2>Top Rebuild Blast-Radius Sources</h2>\n")
+	var brb strings.Builder
 	if rep.Simulation != nil && len(rep.Simulation.ChangedPatterns) > 0 {
-		fmt.Fprintf(&b, "<p class=\"sim-banner\"><strong>Simulation (<code>%s</code>):</strong> touching %d matched source(s) invalidates <strong>%d / %d derivations (%.1f%%)</strong>.</p>\n",
-			html.EscapeString(strings.Join(rep.Simulation.ChangedPatterns, ", ")),
+		fmt.Fprintf(&brb, "<p class=\"sim-banner\"><strong>Simulation (<code>%s</code>):</strong> touching %d matched source(s) invalidates <strong>%d / %d derivations (%.1f%%)</strong>.</p>\n",
+			report.EscapeHTML(strings.Join(rep.Simulation.ChangedPatterns, ", ")),
 			len(rep.Simulation.MatchedSources), rep.Simulation.CombinedAffectedCount,
 			rep.Simulation.TotalDrvs, rep.Simulation.CombinedImpactPct)
 	}
 	if len(rep.TopBlastRadius) == 0 {
-		b.WriteString("<p class=\"muted\">No <code>inputSrcs</code> found in this derivation closure.</p>\n")
+		brb.WriteString("<p class=\"muted\">No <code>inputSrcs</code> found in this derivation closure.</p>\n")
 	} else {
-		b.WriteString("<table>\n<thead><tr><th>Source</th><th class=\"num\">Direct</th><th class=\"num\">Invalidated</th><th>Closure Blast Radius</th><th class=\"num\">Disk Size</th></tr></thead>\n<tbody>\n")
+		brNameCounts := countBlastRadiusNames(rep.TopBlastRadius)
+		brb.WriteString("<div class=\"table-wrap\"><table class=\"data-table\">\n<thead><tr><th>Source</th><th class=\"num\">Direct</th><th class=\"num\">Invalidated</th><th>Closure Blast Radius</th><th class=\"num\">Disk Size</th></tr></thead>\n<tbody>\n")
 		for _, br := range rep.TopBlastRadius {
 			sz := "-"
 			if br.SizeBytes > 0 {
@@ -404,79 +441,154 @@ func FormatHTML(rep *Report) string {
 			if pctWidth > 100 {
 				pctWidth = 100
 			}
-			fmt.Fprintf(&b, "<tr><td><code>%s</code><div class=\"sub\">%s</div></td><td class=\"num\">%d</td><td class=\"num\">%d / %d</td><td><div class=\"bar-wrap\"><div class=\"bar\" style=\"width:%.1f%%\"></div><span>%.1f%%</span></div></td><td class=\"num\">%s</td></tr>\n",
-				html.EscapeString(br.SourceName), html.EscapeString(br.SourcePath),
-				br.DirectCount, br.AffectedCount, br.TotalDrvs, pctWidth, br.ImpactPct, html.EscapeString(sz))
+			srcLabel := disambiguateStoreLabel(br.SourceName, br.SourcePath, brNameCounts)
+			fmt.Fprintf(&brb, "<tr><td><code>%s</code><div class=\"sub\">%s</div></td><td class=\"num\">%d</td><td class=\"num\">%d / %d</td><td><div class=\"bar-wrap\"><div class=\"bar\" style=\"width:%.1f%%\"></div><span>%.1f%%</span></div></td><td class=\"num\">%s</td></tr>\n",
+				report.EscapeHTML(srcLabel), report.EscapeHTML(br.SourcePath),
+				br.DirectCount, br.AffectedCount, br.TotalDrvs, pctWidth, br.ImpactPct, report.EscapeHTML(sz))
 		}
-		b.WriteString("</tbody>\n</table>\n")
+		brb.WriteString("</tbody>\n</table></div>\n")
 	}
-	b.WriteString("</section>\n")
+	sections = append(sections, report.HTMLSection{
+		ID:       "blast-radius",
+		Title:    "Top Rebuild Blast-Radius Sources",
+		BodyHTML: brb.String(),
+	})
 
 	// Oversized drv.env Variables
-	b.WriteString("<section class=\"card\">\n<h2>Oversized Derivation <code>env</code> Variables</h2>\n")
+	var oeb strings.Builder
 	if len(rep.OversizedEnvs) == 0 {
-		fmt.Fprintf(&b, "<p class=\"muted\">No derivation <code>env</code> variables &ge; %s detected.</p>\n",
-			html.EscapeString(humanBytes(int64(rep.OversizedEnvThresh))))
+		fmt.Fprintf(&oeb, "<p class=\"muted\">No derivation <code>env</code> variables &ge; %s detected.</p>\n",
+			report.EscapeHTML(humanBytes(int64(rep.OversizedEnvThresh))))
 	} else {
-		b.WriteString("<table>\n<thead><tr><th>Derivation</th><th>Env Key</th><th class=\"num\">Value Size</th><th class=\"num\">.drv Size</th><th>Preview</th></tr></thead>\n<tbody>\n")
+		oeb.WriteString("<div class=\"table-wrap\"><table class=\"data-table\">\n<thead><tr><th>Derivation</th><th>Env Key</th><th class=\"num\">Value Size</th><th class=\"num\">.drv Size</th><th>Preview</th></tr></thead>\n<tbody>\n")
 		for _, oe := range rep.OversizedEnvs {
-			fmt.Fprintf(&b, "<tr><td><code>%s</code></td><td><code>%s</code></td><td class=\"num\">%s</td><td class=\"num\">%s</td><td class=\"preview\"><code>%s</code></td></tr>\n",
-				html.EscapeString(oe.DrvName), html.EscapeString(oe.EnvKey),
-				html.EscapeString(humanBytes(int64(oe.SizeBytes))),
-				html.EscapeString(humanBytes(int64(oe.DrvRawBytes))),
-				html.EscapeString(oe.Preview))
+			fmt.Fprintf(&oeb, "<tr><td><code>%s</code></td><td><code>%s</code></td><td class=\"num\">%s</td><td class=\"num\">%s</td><td class=\"preview\"><code>%s</code></td></tr>\n",
+				report.EscapeHTML(oe.DrvName), report.EscapeHTML(oe.EnvKey),
+				report.EscapeHTML(humanBytes(int64(oe.SizeBytes))),
+				report.EscapeHTML(humanBytes(int64(oe.DrvRawBytes))),
+				report.EscapeHTML(oe.Preview))
 		}
-		b.WriteString("</tbody>\n</table>\n")
+		oeb.WriteString("</tbody>\n</table></div>\n")
 	}
-	b.WriteString("</section>\n")
+	sections = append(sections, report.HTMLSection{
+		ID:        "oversized-envs",
+		Title:     "Oversized Derivation env Variables",
+		TitleHTML: "Oversized Derivation <code>env</code> Variables",
+		BodyHTML:  oeb.String(),
+	})
 
 	// Duplicate Content
 	if len(rep.DuplicateContents) > 0 {
-		b.WriteString("<section class=\"card\">\n<h2>Duplicate Content Across Closure</h2>\n")
-		b.WriteString("<table>\n<thead><tr><th>Kind</th><th class=\"num\">Size</th><th class=\"num\">Copies</th><th class=\"num\">Wasted</th><th>Keys / SHA-256</th></tr></thead>\n<tbody>\n")
+		var dcb strings.Builder
+		dcb.WriteString("<div class=\"table-wrap\"><table class=\"data-table\">\n<thead><tr><th>Kind</th><th class=\"num\">Size</th><th class=\"num\">Copies</th><th class=\"num\">Wasted</th><th>Keys / SHA-256</th></tr></thead>\n<tbody>\n")
 		for _, dc := range rep.DuplicateContents {
 			label := strings.Join(dc.EnvKeys, ", ")
 			if label == "" {
 				label = "sha256:" + dc.SHA256
 			}
-			fmt.Fprintf(&b, "<tr><td><span class=\"badge badge-neutral\">%s</span></td><td class=\"num\">%s</td><td class=\"num\">%d</td><td class=\"num\">%s</td><td><code>%s</code></td></tr>\n",
-				html.EscapeString(dc.Kind), html.EscapeString(humanBytes(dc.SizeBytes)),
-				dc.Occurrences, html.EscapeString(humanBytes(dc.WastedBytes)), html.EscapeString(label))
+			fmt.Fprintf(&dcb, "<tr><td>%s</td><td class=\"num\">%s</td><td class=\"num\">%d</td><td class=\"num\">%s</td><td><code>%s</code></td></tr>\n",
+				report.RenderBadge(report.HTMLBadge{Text: dc.Kind}),
+				report.EscapeHTML(humanBytes(dc.SizeBytes)),
+				dc.Occurrences, report.EscapeHTML(humanBytes(dc.WastedBytes)), report.EscapeHTML(label))
 		}
-		b.WriteString("</tbody>\n</table>\n</section>\n")
+		dcb.WriteString("</tbody>\n</table></div>\n")
+		sections = append(sections, report.HTMLSection{
+			ID:       "duplicates",
+			Title:    "Duplicate Content Across Closure",
+			BodyHTML: dcb.String(),
+		})
 	}
 
 	// DAG Critical Path & High Fan-In
-	b.WriteString("<section class=\"card\">\n<h2>Critical Path &amp; High Fan-In Choke Points</h2>\n")
+	var cpb strings.Builder
 	if len(rep.CriticalPathNames) > 0 {
-		b.WriteString("<div class=\"chain\">")
+		cpb.WriteString("<div class=\"chain\">")
 		for i, name := range rep.CriticalPathNames {
 			if i > 0 {
-				b.WriteString("<span class=\"arrow\">&rarr;</span>")
+				cpb.WriteString("<span class=\"arrow\">&rarr;</span>")
 			}
-			fmt.Fprintf(&b, "<span class=\"node-pill\">%s</span>", html.EscapeString(name))
+			fmt.Fprintf(&cpb, "<span class=\"node-pill\">%s</span>", report.EscapeHTML(name))
 		}
-		b.WriteString("</div>\n")
+		cpb.WriteString("</div>\n")
 	}
 	if len(rep.HighFanIn) == 0 {
-		b.WriteString("<p class=\"muted\">No shared internal derivation dependencies (all derivations have fan-in 0).</p>\n")
+		cpb.WriteString("<p class=\"muted\">No shared internal derivation dependencies (all derivations have fan-in 0).</p>\n")
 	} else {
-		b.WriteString("<table>\n<thead><tr><th>Derivation</th><th class=\"num\">Direct Dependents</th><th class=\"num\">Transitive Dependents</th><th class=\"num\">Impact</th><th class=\"num\">Depth</th></tr></thead>\n<tbody>\n")
+		cpb.WriteString("<div class=\"table-wrap\"><table class=\"data-table\">\n<thead><tr><th>Derivation</th><th class=\"num\">Direct Dependents</th><th class=\"num\">Transitive Dependents</th><th class=\"num\">Impact</th><th class=\"num\">Depth</th></tr></thead>\n<tbody>\n")
 		for _, fn := range rep.HighFanIn {
-			fmt.Fprintf(&b, "<tr><td><code>%s</code></td><td class=\"num\">%d</td><td class=\"num\">%d</td><td class=\"num\">%.1f%%</td><td class=\"num\">%d</td></tr>\n",
-				html.EscapeString(fn.DrvName), fn.DirectDependents, fn.TransitiveDependents, fn.ImpactPct, fn.Depth)
+			fmt.Fprintf(&cpb, "<tr><td><code>%s</code></td><td class=\"num\">%d</td><td class=\"num\">%d</td><td class=\"num\">%.1f%%</td><td class=\"num\">%d</td></tr>\n",
+				report.EscapeHTML(fn.DrvName), fn.DirectDependents, fn.TransitiveDependents, fn.ImpactPct, fn.Depth)
 		}
-		b.WriteString("</tbody>\n</table>\n")
+		cpb.WriteString("</tbody>\n</table></div>\n")
 	}
-	b.WriteString("</section>\n")
+	sections = append(sections, report.HTMLSection{
+		ID:       "critical-path",
+		Title:    "Critical Path & High Fan-In Choke Points",
+		BodyHTML: cpb.String(),
+	})
 
-	b.WriteString("</div>\n</body>\n</html>\n")
-	return b.String()
+	return report.RenderPage(report.HTMLPage{
+		Title:    fmt.Sprintf("nixperf Derivation Closure Report (%s)", evalLabel),
+		Badges:   []report.HTMLBadge{{Text: evalLabel, Tone: "accent"}},
+		MetaHTML: meta.String(),
+		KPIs:     kpis,
+		Sections: sections,
+		NoScript: true,
+		ExtraCSS: closureHTMLCSS,
+		Footer:   "Generated by nixperf · Standalone Derivation Closure Report (zero external dependencies)",
+	})
 }
 
-func writeKPICard(b *strings.Builder, label, value, sub string) {
-	fmt.Fprintf(b, "<div class=\"kpi\"><div class=\"kpi-label\">%s</div><div class=\"kpi-value\">%s</div><div class=\"kpi-sub\">%s</div></div>\n",
-		html.EscapeString(label), html.EscapeString(value), html.EscapeString(sub))
+func closureCountTone(n int) string {
+	if n > 0 {
+		return "warn"
+	}
+	return "accent"
+}
+
+func countBlastRadiusNames(entries []SourceBlastRadius) map[string]int {
+	counts := make(map[string]int, len(entries))
+	for _, e := range entries {
+		counts[e.SourceName]++
+	}
+	return counts
+}
+
+func countHeavyInputSrcNames(entries []InputSrcInfo) map[string]int {
+	counts := make(map[string]int, len(entries))
+	for _, e := range entries {
+		counts[e.Name]++
+	}
+	return counts
+}
+
+// storeHashPrefix extracts the 8-character Nix store hash prefix from a path whose basename
+// starts with `<32-char-nixbase32-hash>-<name>`, returning "" if none is present.
+func storeHashPrefix(p string) string {
+	base := p
+	if idx := strings.LastIndexByte(p, '/'); idx >= 0 {
+		base = p[idx+1:]
+	}
+	if len(base) > 33 && base[32] == '-' {
+		for i := 0; i < 32; i++ {
+			c := base[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z')) {
+				return ""
+			}
+		}
+		return base[:8]
+	}
+	return ""
+}
+
+// disambiguateStoreLabel prefixes `<8-char-hash>-` when multiple rows share the exact same basename.
+func disambiguateStoreLabel(name, fullPath string, counts map[string]int) string {
+	if counts[name] > 1 {
+		if h := storeHashPrefix(fullPath); h != "" {
+			return h + "-" + name
+		}
+	}
+	return name
 }
 
 func escapeMarkdownCell(s string) string {
@@ -494,63 +606,14 @@ func escapeMermaidLabel(s string) string {
 }
 
 const closureHTMLCSS = `
-:root {
-  --bg: #0f172a;
-  --surface: #1e293b;
-  --border: #334155;
-  --text: #e2e8f0;
-  --muted: #94a3b8;
-  --accent: #38bdf8;
-  --bar: #f59e0b;
-  --high: #ef4444;
-  --med: #f59e0b;
-  --low: #22c55e;
-}
-@media (prefers-color-scheme: light) {
-  :root {
-    --bg: #f8fafc;
-    --surface: #ffffff;
-    --border: #e2e8f0;
-    --text: #0f172a;
-    --muted: #64748b;
-    --accent: #0284c7;
-    --bar: #d97706;
-  }
-}
-* { box-sizing: border-box; }
-body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); line-height: 1.5; }
-.container { max-width: 1120px; margin: 0 auto; padding: 24px 20px 48px; }
-.header { margin-bottom: 20px; border-bottom: 1px solid var(--border); padding-bottom: 14px; }
-h1 { margin: 0 0 8px; font-size: 1.6rem; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-h2 { margin: 0 0 12px; font-size: 1.15rem; }
-.meta { display: flex; gap: 16px; flex-wrap: wrap; color: var(--muted); font-size: 0.9rem; }
-.cmd { margin-top: 8px; padding: 8px 10px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; font-size: 0.85rem; overflow-x: auto; }
-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.88em; }
-.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 12px; margin-bottom: 20px; }
-.kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 14px; }
-.kpi-label { font-size: 0.8rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-.kpi-value { font-size: 1.5rem; font-weight: 700; margin: 4px 0; color: var(--accent); }
-.kpi-sub { font-size: 0.8rem; color: var(--muted); }
-.card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 16px 18px; margin-bottom: 18px; overflow-x: auto; }
-.badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 600; }
-.badge-eval { background: var(--accent); color: #0f172a; }
-.badge-neutral { background: var(--border); color: var(--text); }
-.sev-high { background: var(--high); color: #fff; }
-.sev-med { background: var(--med); color: #0f172a; }
-.sev-low { background: var(--low); color: #0f172a; }
 .diag-list { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 8px; }
-.sim-banner { padding: 10px 12px; border-left: 4px solid var(--bar); background: rgba(245, 158, 11, 0.12); border-radius: 4px; margin: 0 0 12px; }
-table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
-th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
-th { color: var(--muted); font-weight: 600; font-size: 0.82rem; text-transform: uppercase; }
-.num { text-align: right; white-space: nowrap; }
+.sim-banner { padding: 10px 12px; border-left: 4px solid var(--warn); background: var(--warn-bg); border-radius: 4px; margin: 0 0 12px; }
 .sub { color: var(--muted); font-size: 0.78rem; word-break: break-all; }
 .preview { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.muted { color: var(--muted); }
-.bar-wrap { position: relative; min-width: 140px; height: 20px; background: rgba(148, 163, 184, 0.2); border-radius: 4px; overflow: hidden; display: flex; align-items: center; padding: 0 6px; }
-.bar { position: absolute; left: 0; top: 0; bottom: 0; background: var(--bar); opacity: 0.45; }
+.bar-wrap { position: relative; min-width: 140px; height: 20px; background: var(--surface-2); border-radius: 4px; overflow: hidden; display: flex; align-items: center; padding: 0 6px; }
+.bar { position: absolute; left: 0; top: 0; bottom: 0; background: var(--warn); opacity: 0.45; }
 .bar-wrap span { position: relative; z-index: 1; font-size: 0.8rem; font-weight: 600; }
 .chain { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 14px; }
-.node-pill { padding: 4px 10px; border-radius: 6px; background: rgba(56, 189, 248, 0.15); border: 1px solid var(--accent); font-family: ui-monospace, monospace; font-size: 0.84rem; }
+.node-pill { padding: 4px 10px; border-radius: 6px; background: var(--accent-bg); border: 1px solid var(--accent); font-family: ui-monospace, monospace; font-size: 0.84rem; }
 .arrow { color: var(--muted); font-weight: 700; }
 `

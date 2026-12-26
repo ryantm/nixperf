@@ -6,45 +6,42 @@
 | **Slug** | `unnecessary-rec` |
 | **Severity** | `info` |
 | **Category** | `memory` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF019]` |
 
-## Overview
+## Why it hurts
 
-A `rec { ... }` attribute set whose bindings do not reference any sibling attribute allocates a recursive environment frame unnecessarily.
+Declaring `rec { ... }` when no attribute value references any sibling attribute pays recursive-scope overhead for zero benefit:
 
-## Why this is slow
+- **C++ Nix**: Allocates an extra recursive `Env` frame (`envs.bytes`, [RT016](#rt016)) and wraps every attribute expression as a thunk closing over that recursive environment, preventing the evaluator from reusing the enclosing `Env` and increasing Boehm GC retention.
+- **`iets`**: Allocates an unnecessary recursive environment/thunk frame in bump arenas and adds extra indirection during IR compilation and thunk evaluation.
 
-Every `rec { ... }` creates a recursive `Env` frame and wraps its attribute expressions as thunks referencing that environment, even when no sibling binding is ever referenced.
-
-**Evaluation impact:** Extra closure environment allocations (`envs.bytes`) and tighter GC retention.
-
-## Bad
+## Before (slow)
 
 ```nix
+# Allocates a recursive Env frame even though neither binding references the other
 rec {
-  a = 1;
-  b = 2;
+  pname = "demo";
+  version = "1.2.3";
 }
 ```
 
-## Good
+## After (fast)
 
 ```nix
+# Plain attribute set: no recursive Env frame
 {
-  a = 1;
-  b = 2;
+  pname = "demo";
+  version = "1.2.3";
 }
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Remove the redundant `rec` keyword. Safe deterministic rewrite via `nixperf lint -fix`.
+- **Self-referencing sets**: Only flagged when static scope analysis confirms no attribute body references any sibling binding (including via `inherit` or dynamic keys).
+- **Dynamic `with` shadowing**: If a `rec` attribute happens to shadow an outer `with`-bound identifier referenced inside a sibling, it counts as a self-reference; otherwise removing `rec` is 100% semantics-preserving. Suppress edge cases with `# nixperf: ignore[PERF019]`.
 
-## Caveats
+## See also
 
-Only flagged when no attribute in the set references any sibling binding.
-
-## Related
-
-[PERF022](#perf022)
+[RT016](#rt016), [PERF018](#perf018), [PERF022](#perf022)

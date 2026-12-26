@@ -6,41 +6,42 @@
 | **Slug** | `concat-map-attrs-over-map-or-filter` |
 | **Severity** | `warning` |
 | **Category** | `memory` |
-| **Auto-Fixable** | Yes |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | iets-amplified (C++ Nix & iets) |
 | **Suppress** | `# nixperf: ignore[PERF125]` |
 
-## Overview
+## Why it hurts
 
-Calling `lib.concatMapAttrs (k: v: { ${k} = expr; }) s` or `lib.concatMapAttrs (k: v: lib.optionalAttrs cond { ${k} = expr; }) s` (or `if cond then { ${k} = expr; } else { }`) emits at most one entry under the original key `k`.
+`lib.concatMapAttrs f s` is defined in Nixpkgs as `builtins.foldl' (a: b: a // b) {} (attrValues (mapAttrs f s))` (or `zipAttrsWith` merge in older variants). When the callback only ever emits a single entry using the original key — `{ ${k} = expr; }`, `lib.optionalAttrs cond { ${k} = expr; }`, or `if cond then { ${k} = expr; } else { }` — it allocates a brand-new singleton attrset per key, materializes an intermediate list of attrsets, and then merges them back together.
 
-## Why this is slow
+In **C++ Nix**, this adds **69%–99% extra GC allocations**, **70%–100% more thunks**, and **50%–75% more `Env` frames and function calls** compared to `builtins.mapAttrs` / `lib.filterAttrs`. In **`iets`**, the impact is amplified because bump-allocated worker arenas do not reclaim dead intermediate singleton attrsets or fold-accumulated attrset copies mid-evaluation, permanently inflating peak RSS.
 
-`lib.concatMapAttrs` allocates a brand-new singleton attrset for every key in `s`, extracts all singleton sets via `builtins.attrValues`, and merges them back together via `builtins.zipAttrsWith`. Native `builtins.mapAttrs` (and `lib.filterAttrs` for conditional entries) eliminates **69%–99% of GC allocations**, **70%–100% of thunks**, and **50%–75% of `Env` frames and Nix function calls**.
-
-## Bad
+## Before (slow)
 
 ```nix
+# Unconditional 1-to-1 mapping
 lib.concatMapAttrs (n: v: { ${n} = v.package; }) charts
+
+# Conditional filtering + mapping
+lib.concatMapAttrs (n: v: lib.optionalAttrs v.enable { ${n} = v.package; }) charts
 ```
 
-```nix
-lib.concatMapAttrs (k: v: lib.optionalAttrs (v != null) { ${k} = v; }) env
-```
-
-## Good
+## After (fast)
 
 ```nix
+# Direct C++ mapAttrs preserves the sorted attrset layout without merges
 builtins.mapAttrs (n: v: v.package) charts
+
+# Filter first, then map directly
+builtins.mapAttrs (n: v: v.package) (lib.filterAttrs (n: v: v.enable) charts)
 ```
 
-```nix
-lib.filterAttrs (k: v: v != null) env
-```
+## When to ignore / Edge cases
 
-## How to fix
+- **Multi-key or renamed outputs**: When a callback genuinely emits 0, 1, or multiple *different* keys per input entry, `lib.concatMapAttrs` is appropriate (and `nixperf` will not flag it).
+- **Laziness of `cond`**: In `builtins.mapAttrs f (lib.filterAttrs p s)`, `filterAttrs` forces `p k v` for every key to determine which keys exist — the same strictness as `concatMapAttrs` forcing the `if`/`optionalAttrs` condition to build the merged attrset keys. Value thunks remain lazy in both forms.
+- Suppress specific cases with `# nixperf: ignore[PERF125]`.
 
-Run `nixperf lint -fix` or replace single-key `lib.concatMapAttrs` with `builtins.mapAttrs`, `lib.filterAttrs`, or `builtins.mapAttrs ... (lib.filterAttrs ... s)`.
+## See also
 
-## Related
-
-[PERF034](#perf034), [PERF113](#perf113), [PERF129](#perf129)
+[PERF002](#perf002), [PERF034](#perf034), [PERF113](#perf113), [PERF129](#perf129)

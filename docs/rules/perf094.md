@@ -1,44 +1,38 @@
-# PERF094: Eta-reducible lambda `(x: f args... x)` inside `map`/`filter`/`any`/`all`/`concatMap` re-applies invariant arguments per element {#perf094}
+# PERF094 — Eta-reducible lambda `(x: f args... x)` inside `map`/`filter`/`any`/`all`/`concatMap` re-applies invariant arguments per element {#perf094}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF094` |
-| **Slug** | `eta-reducible-loop-callback` |
+| **Rule ID** | `PERF094` (`eta-reducible-loop-callback`) |
 | **Severity** | `warning` |
 | **Category** | `evaluation` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF094]` |
 
-## Overview
+## Why it hurts
 
-Wrapping pure functions (`lib.hasPrefix`, `lib.hasSuffix`, `lib.removePrefix`, `lib.removeSuffix`, `lib.hasInfix`, `lib.splitString`, `builtins.replaceStrings`, `builtins.match`, `builtins.split`, `builtins.toString`, `builtins.isString`, `builtins.attrNames`, `lib.isDerivation`, or `builtins.elemAt x 0`) inside a per-element lambda `(x: f arg x)` re-evaluates partial application and allocates a closure `Env` on every list item.
+Because Nix has no loop-invariant code motion, writing `builtins.filter (s: lib.hasPrefix "foo" s) items` re-evaluates the curried application `lib.hasPrefix "foo"`—allocating an outer lambda `Env`, evaluating `lib.hasPrefix`, and allocating a partial-application closure (`stringLength "foo"` thunk, etc.)—on **every single element** of `items`. Similarly, `builtins.map (x: builtins.toString x) xs` or `builtins.map (x: builtins.elemAt x 0) xs` allocates an extra wrapper `Env` frame and thunk per element instead of dispatching directly to the native primop (`builtins.toString`, `builtins.head`).
 
-## Why this is slow
+Eta-reducing to `builtins.filter (lib.hasPrefix "foo") items` evaluates the invariant partial application once before the loop, eliminating 17%–83% of GC allocations, 25%–100% of thunks, and 50%–60% of closure `Env` frames in C++ Nix—and avoiding permanent per-element closure/env retention in `iets`'s bump-allocated worker arenas.
 
-Many `lib` functions precompute invariant work during partial application (e.g., `lib.hasPrefix prefix` computes `stringLength prefix` once before returning the string-matching closure), and native primops avoid a Nix lambda dispatch altogether when passed directly:
-- `filter (s: lib.hasPrefix "foo" s) xs` → `builtins.filter (lib.hasPrefix "foo") xs`: **-43% to -83.5% GC Alloc, -68% to -98.9% Thunks, -60% Envs**.
-- `map (s: lib.removePrefix "foo-" s) xs` → `builtins.map (lib.removePrefix "foo-") xs`: **-19% to -53.5% GC Alloc, -84% to -99.5% Thunks, -60% Envs**.
-- `map (s: builtins.replaceStrings [ "a" ] [ "b" ] s) xs` → `builtins.map (builtins.replaceStrings [ "a" ] [ "b" ]) xs`: **-21% to -32.5% GC Alloc, -99.8% to -100% Thunks, -50% Envs**.
-- `map (x: builtins.toString x) xs` / `map (x: builtins.elemAt x 0) xs` → `builtins.map builtins.toString xs` / `builtins.map builtins.head xs`: **-17% GC Alloc, -50% Envs**.
-
-## Bad
+## Before (slow)
 
 ```nix
-builtins.filter (s: lib.hasPrefix "foo" s) items
-builtins.map (x: builtins.elemAt x 0) rows
+builtins.filter (s: lib.hasPrefix "nix-" s) names
 ```
 
-## Good
+## After (fast)
 
 ```nix
-builtins.filter (lib.hasPrefix "foo") items
-builtins.map builtins.head rows
+builtins.filter (lib.hasPrefix "nix-") names
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Partially apply / eta-reduce once before passing to `map`, `filter`, `any`, `all`, or `concatMap`. Safe deterministic auto-fix via `nixperf lint -fix`.
+- **Strictness of partial application**: Eta-reducing `(x: f arg x)` to `(f arg)` evaluates `f arg` once when the loop starts (even if `items` is empty). `PERF094` restricts auto-fixes to a curated set of pure, non-throwing functions with static/safe leading arguments (`lib.hasPrefix`, `lib.removePrefix`, `lib.hasSuffix`, `builtins.replaceStrings`, `builtins.toString`, `builtins.elemAt x 0`, etc.).
+- **Non-curried / multi-argument builtins**: Do not manually eta-reduce functions whose leading arguments could throw if evaluated on an empty list.
+- Suppress with `# nixperf: ignore[PERF094]`.
 
-## Related
+## See also
 
-[PERF048](#perf048), [PERF068](#perf068), [PERF098](#perf098)
+[PERF048](#perf048), [PERF068](#perf068), [PERF098](#perf098), [PERF101](#perf101), [PERF112](#perf112), [RT016](#rt016)

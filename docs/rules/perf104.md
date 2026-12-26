@@ -1,53 +1,52 @@
-# PERF104: Inline attrset dispatch `{ a = ...; b = ...; }.${x}` inside a lambda/loop allocates a fresh attrset per call {#perf104}
+# PERF104 — Inline attrset dispatch `{ a = ...; b = ...; }.${x}` inside a lambda/loop allocates a fresh attrset per call {#perf104}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF104` |
-| **Slug** | `inline-attrset-dispatch-in-lambda` |
+| **Rule ID** | `PERF104` (`inline-attrset-dispatch-in-lambda`) |
 | **Severity** | `warning` |
 | **Category** | `memory` |
-| **Auto-Fixable** | No |
+| **Auto-fixable** | No |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF104]` |
 
-## Overview
+## Why it hurts
 
-Using an inline attribute set literal as a switch statement (`{ a = ...; b = ...; c = ...; }.${x}`) inside a lambda or traversal callback constructs a brand-new `Bindings` table and per-branch thunks on **every single call**.
+Nix does not perform constant hoisting or escape analysis on attrset literals inside lambdas. Writing `{ a = 1; b = 2; c = 3; }.${x}` inside a loop callback or frequently-called function allocates a fresh `Bindings` array and a thunk for every attribute on **every single invocation**, performs a dynamic lookup (`nrLookups`), and immediately discards the entire attrset.
 
-## Why this is slow
+In C++ Nix, this causes 35%–72% extra Boehm GC allocations and ~50% more attribute lookups; in `iets`, every discarded dispatch attrset remains allocated in the bump arena for the rest of evaluation. Hoisting constant tables to an outer `let` binding constructs the attrset once; when branch values depend on lambda arguments, an `if`/`else if` chain avoids attrset allocation altogether.
 
-Evaluating `{ a = ...; b = ...; }.${x}` inside a loop allocates an attrset plus `N` branch thunks on every iteration, only to discard `N - 1` of them immediately after binary-searching the key. Hoisting a constant lookup table outside the lambda or using an `if`/`else if` chain cuts GC allocations by **35%–72%** and lookups by **~50%**.
-
-## Bad
-
-```nix
-builtins.map (x: { a = 1; b = 2; c = 3; d = 4; }.${x}) keys
-```
-
-## Good
-
-```nix
-let
-  tbl = { a = 1; b = 2; c = 3; d = 4; };
-in
-builtins.map (x: tbl.${x}) keys
-```
-
-Or, when branch values depend on the lambda parameter:
+## Before (slow)
 
 ```nix
 builtins.map (
-  x:
-  if x == "a" then 1
-  else if x == "b" then 2
-  else if x == "c" then 3
-  else 4
-) keys
+  arch:
+  {
+    x86_64 = "amd64";
+    aarch64 = "arm64";
+    i686 = "386";
+  }.${arch}
+) architectures
 ```
 
-## How to fix
+## After (fast)
 
-Hoist constant lookup tables to an enclosing `let` binding, or replace dynamic branch tables with `if`/`else if` when branch expressions reference lambda arguments.
+```nix
+let
+  goArchMap = {
+    x86_64 = "amd64";
+    aarch64 = "arm64";
+    i686 = "386";
+  };
+in
+builtins.map (arch: goArchMap.${arch}) architectures
+```
 
-## Related
+## When to ignore / Edge cases
 
-[PERF086](#perf086), [PERF112](#perf112)
+- **Once-evaluated top-level package lambdas**: In Nixpkgs (~61% of raw hits), `{ ... }.${stdenv.hostPlatform.system}` appears inside a package file's top-level `{ stdenv, ... }:` or `finalAttrs:` function that runs only once per derivation, where the overhead is negligible and inline dispatch is concise.
+- **Branch bodies capturing lambda parameters**: If branch expressions reference the lambda's parameter (so the table cannot be hoisted outside), use `if x == "a" then ... else if ...` for small 2–5 branch tables, or hoist a table of functions `{ a = arg: ...; b = arg: ...; }`.
+- Suppress on cold one-shot lambdas with `# nixperf: ignore[PERF104]`.
+
+## See also
+
+[PERF086](#perf086), [PERF112](#perf112), [RT008](#rt008), [RT018](#rt018)

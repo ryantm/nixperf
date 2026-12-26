@@ -6,41 +6,47 @@
 | **Slug** | `quadratic-attrset-update` |
 | **Severity** | `error` |
 | **Category** | `complexity` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `iets-amplified` |
 | **Suppress** | `# nixperf: ignore[PERF002]` |
 
-## Overview
+## Why it hurts
 
-Accumulating an attribute set with `//` (or `lib.mergeAttrs`) inside a fold copies the growing sorted binding array on every iteration.
+Nix attribute sets are stored as sorted arrays of `(Symbol, Value*, Pos)` bindings. Merging `acc // rhs` allocates a fresh binding array of size up to `|acc| + |rhs|` and performs a sorted merge copy, copying `O(n²)` bindings across a fold (`nrOpUpdateValuesCopied`):
 
-## Why this is slow
+- **C++ Nix**: Modern C++ Nix's layered `Bindings` optimization (`ExprOpUpdate`) only shares the **LHS** (`baseLayer`, up to 8 layers) and always copies the **RHS** in full. Thus `foldl' (acc: x: { ${x} = 1; } // acc) { }` remains strictly `O(n²)` even on modern C++ Nix, while `acc // x` still triggers repeated layer flattening and Boehm GC churn; Lix remains `O(n²)` in both directions.
+- **`iets`**: Because `iets` bump-allocates attrset tables in per-worker arenas without mid-eval GC, discarded intermediate merged attrsets permanently bloat RSS ([RT031](#rt031)).
 
-Nix attribute sets are stored as sorted arrays of `(Symbol, Value*, Pos)` bindings. Every `acc // rhs` allocates a fresh binding array of size up to `|acc| + |rhs|` and performs a sorted merge copy. Folding `//` linearly over `n` sets copies `O(n^2)` bindings (`nrOpUpdateValuesCopied`).
+Observed across 35 sites in `nixpkgs`; surfaces dynamically as [RT001](#rt001).
 
-**Evaluation impact:** O(n^2) binding copies and heavy GC allocation churn; shows up as runtime anomaly [RT001](#rt001).
-
-## Bad
+## Before (slow)
 
 ```nix
+# Linearly merges growing attrset on every iteration: O(n^2) copies
 builtins.foldl' (acc: x: acc // x) { } listOfSets
+
+# Building an attrset one key at a time inside a fold: O(n^2)
+builtins.foldl' (acc: k: acc // { ${k} = mkValue k; }) { } keys
 ```
 
-## Good
+## After (fast)
 
 ```nix
+# Balanced binary merge in O(n log n), preserving right-biased `//` precedence
 lib.mergeAttrsList listOfSets
+
+# Native C++ O(n log n) attrset construction from key-value pairs
+builtins.listToAttrs (builtins.map (k: { name = k; value = mkValue k; }) keys)
 ```
 
-## How to fix
+For conditional key aggregation inside a fold, group once with `builtins.groupBy` and transform with `builtins.mapAttrs`.
 
-Use `lib.mergeAttrsList` for O(n log n) balanced binary merging (preserving right-biased `//` precedence), or `builtins.listToAttrs` (O(n log n) in C++, first-wins precedence) when building key-value pairs. For conditional key updates in a fold, group keys once with `builtins.groupBy` and transform with `builtins.mapAttrs`.
+## When to ignore / Edge cases
 
-## Caveats
+- **Small lists of tiny sets**: `lib.mergeAttrsList` runs in pure Nix recursion while `builtins.foldl'` loops in C++; for fewer than ~64 tiny 1–3 key sets, `foldl'` can be slightly faster. Above that threshold, `lib.mergeAttrsList` or `builtins.listToAttrs` wins decisively.
+- **Duplicate key precedence**: `//` and `lib.mergeAttrsList` are **last-wins**; `builtins.listToAttrs` is **first-wins**. Verify key uniqueness or reverse precedence intentionally before using `listToAttrs`.
+- **`lib` in scope**: `lib.mergeAttrsList` requires `lib` to be bound in scope; otherwise use `builtins.listToAttrs` or suppress with `# nixperf: ignore[PERF002]`.
 
-`lib.mergeAttrsList` is implemented in pure Nix recursion, whereas `builtins.foldl'` loops in C++. When merging small numbers of tiny attrsets (roughly fewer than 64–128 sets of 1–3 keys each), C++ `foldl'` can be faster than `lib.mergeAttrsList`; for large lists or large sets, `lib.mergeAttrsList` or `builtins.listToAttrs` wins dramatically.
+## See also
 
-Note also that modern C++ Nix's layered `Bindings` optimization (`src/libexpr/eval.cc:ExprOpUpdate`) only shares the **LHS** (`baseLayer`) and always copies the **RHS** in full: `foldl' (acc: x: { ${x} = 1; } // acc) { }` remains strictly $O(n^2)$ even on modern C++ Nix, whereas `acc // { ... }` is amortized $O(n \log n)$ (up to 8 layers) and both directions remain $O(n^2)$ in Lix.
-
-## Related
-
-[RT001](#rt001), [PERF004](#perf004), [PERF010](#perf010)
+[RT001](#rt001), [RT031](#rt031), [PERF004](#perf004), [PERF010](#perf010), [PERF237](#perf237)

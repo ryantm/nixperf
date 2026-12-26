@@ -1,40 +1,38 @@
-# PERF099: `concatStringsSep`/`concatStrings` on a small literal list allocates a list instead of string interpolation {#perf099}
+# PERF099 — `concatStringsSep`/`concatStrings` on a small literal list allocates a list instead of string interpolation {#perf099}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF099` |
-| **Slug** | `concat-strings-sep-empty-literal-list` |
+| **Rule ID** | `PERF099` (`concat-strings-sep-empty-literal-list`) |
 | **Severity** | `info` |
 | **Category** | `memory` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF099]` |
 
-## Overview
+## Why it hurts
 
-Calling `builtins.concatStringsSep "" [ e1 e2 ... ]` or `lib.concatStrings [ e1 e2 ... ]` (or `builtins.concatStringsSep sep [ ... ]` inside a traversal loop) on a small 2–8 element literal list allocates a temporary list and dispatches a primop instead of using native Nix string interpolation (`"${e1}${e2}..."`), which uses the exact same `coerceToString` semantics.
+Calling `builtins.concatStringsSep "" [ "pre-" x "-suf" ]` or `lib.concatStrings [ "pre-" x "-suf" ]` on a fixed 2–8 element literal list allocates a `Value` list array of pointers, populates a thunk for every element, and dispatches through a primop (or pure-Nix `lib.concatStrings` wrapper). By contrast, Nix parses `"pre-${x}-suf"` directly into a single flat `ExprConcatStrings` AST node that streams every piece directly into one output buffer with zero intermediate list allocation.
 
-## Why this is slow
+In C++ Nix and `iets`, replacing small literal lists with direct string interpolation cuts allocations by 24%–26% and eliminates up to 99.9% of per-element list thunks inside hot loops.
 
-Benchmarked inside `map` across `n = 500..2000`:
-- **-23.8% to -25.9% GC Alloc**
-- **-99.9% Thunks** at `n = 2000`
-
-## Bad
+## Before (slow)
 
 ```nix
-builtins.map (x: builtins.concatStringsSep "" [ "pre-" x "-suf" ]) xs
+builtins.concatStringsSep "" [ "pkg-" name "-" version ]
 ```
 
-## Good
+## After (fast)
 
 ```nix
-builtins.map (x: "pre-${x}-suf") xs
+"pkg-${name}-${version}"
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Replace small literal `concatStringsSep`/`concatStrings` lists with native string interpolation. Safe deterministic auto-fix via `nixperf lint -fix`.
+- **Non-empty separators outside loops**: For readability, `PERF099` only flags non-empty separators (like `concatStringsSep "," [ a b c ]`) inside loops; outside loops only `""` / `lib.concatStrings` is flagged.
+- **Type coercion differences**: String interpolation `"${x}"` uses Nix's `coerceToString` (which accepts derivations and path-like attrsets with `__toString`, and copies path literals to `/nix/store`), whereas `builtins.concatStringsSep` also coerces strings/derivations/paths via `coerceToString`—avoid passing bare local path literals if you do not want a store copy (see [PERF080](#perf080)).
+- **Long multi-line string lists**: When building a multi-line text block from 8+ lines or complex interpolated fragments, `concatStringsSep "\n" [ ... ]` is clearer and intentionally not flagged. Suppress with `# nixperf: ignore[PERF099]`.
 
-## Related
+## See also
 
-[PERF042](#perf042), [PERF049](#perf049)
+[PERF042](#perf042), [PERF049](#perf049), [PERF080](#perf080), [PERF105](#perf105), [RT023](#rt023)

@@ -1,40 +1,47 @@
-# PERF061: `lib.mergeAttrsList` on a 1–3 element literal list adds pure-Nix divide-and-conquer overhead over `//` {#perf061}
+# PERF061 — `lib.mergeAttrsList` on a 1–3 element literal list adds pure-Nix divide-and-conquer overhead over `//` {#perf061}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF061` |
-| **Slug** | `merge-attrs-list-small-literal` |
+| **Rule ID** | `PERF061` (`merge-attrs-list-small-literal`) |
 | **Severity** | `warning` |
 | **Category** | `evaluation` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF061]` |
 
-## Overview
+## Why it hurts
 
-`lib.mergeAttrsList` is designed to avoid O(n^2) quadratic copying when merging **many** attribute sets (`n >> 1`). Calling it on a static 1–3 element literal list (`[ a b ]` or `[ a b c ]`) pays pure-Nix divide-and-conquer recursion overhead where direct native `//` executes in a single C++ operator.
+`lib.mergeAttrsList` exists to turn O(N^2) linear `//` folds over *many* attribute sets into O(N log N) balanced binary merges. When given a tiny static 1–3 element list literal (`[ a ]`, `[ a b ]`, or `[ a b c ]`), its pure-Nix divide-and-conquer scaffolding costs far more than direct native `//`.
 
-## Why this is slow
+- **C++ Nix:** Calling `lib.mergeAttrsList [ a b ]` allocates the 2-element list, evaluates `builtins.length`, dispatches recursive pure-Nix `mergeSlice` thunks and closure `Env` frames, indexes via `builtins.elemAt`, and only then invokes C++ `//`. Direct `a // b` (or `a // b // c`) compiles straight to `ExprOpUpdate` with zero intermediate thunks or list allocations.
+- **`iets`:** Eliminates the literal list, recursive `mergeSlice` thunks, and closure frames from bump-allocated worker arenas while keeping the exact same merge work.
 
-`lib.mergeAttrsList` inspects list length, slices indices, and constructs recursive binary-merge thunks in pure Nix. For 1–3 sets, `a // b` (or `a // b // c`) performs the exact same right-biased merge directly in C++ with zero intermediate thunks.
+Measured across `n = 5..500` calls: **48%–89% fewer GC allocations** and **98%–99.9% fewer thunks**. Occurs 4 times in `nixpkgs` with 100% precision.
 
-**Evaluation impact:** Measured across n=5..500 calls: **48%–89% less GC allocation** and **98%–99.9% fewer thunks**.
-
-## Bad
-
-```nix
-lib.mergeAttrsList [ baseConfig extraConfig ]
-```
-
-## Good
+## Before (slow)
 
 ```nix
-baseConfig // extraConfig
+{
+  merged2 = lib.mergeAttrsList [ baseConfig extraConfig ];
+  merged3 = lib.mergeAttrsList [ defaults hostOverrides localOverrides ];
+}
 ```
 
-## How to fix
+## After (fast)
 
-Replace `lib.mergeAttrsList [ a ]` with `a`, `lib.mergeAttrsList [ a b ]` with `a // b`, and `lib.mergeAttrsList [ a b c ]` with `a // b // c`. Safe deterministic rewrite via `nixperf lint -fix`.
+```nix
+{
+  merged2 = baseConfig // extraConfig;
+  merged3 = defaults // hostOverrides // localOverrides;
+}
+```
 
-## Related
+## When to ignore / Edge cases
 
-[PERF002](#perf002)
+- **Semantic equivalence:** `//` is left-associative and right-biased (`(a // b) // c`), matching `lib.mergeAttrsList [ a b c ]` identically (and `lib.mergeAttrsList [ a ]` equals `a`).
+- **4+ or dynamic lists:** Keep `lib.mergeAttrsList` whenever the list has 4+ elements or is computed dynamically (e.g., `lib.mergeAttrsList (map mkEntry items)`), where its divide-and-conquer tree prevents [PERF002](#perf002) quadratic copying.
+- **Formatting preference:** If a 3-element list is intentionally structured as a list because elements are frequently added/removed or generated conditionally, suppress with `# nixperf: ignore[PERF061]`.
+
+## See also
+
+[PERF002](#perf002), [PERF096](#perf096), [RT001](#rt001), [RT016](#rt016)

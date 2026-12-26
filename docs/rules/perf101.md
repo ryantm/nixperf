@@ -1,38 +1,38 @@
-# PERF101: `builtins.sort (a: b: a < b)` bypasses C++ Nix's `prim_lessThan` fast path {#perf101}
+# PERF101 — `builtins.sort (a: b: a < b)` bypasses C++ Nix's `prim_lessThan` fast path {#perf101}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF101` |
-| **Slug** | `sort-lambda-less-than` |
+| **Rule ID** | `PERF101` (`sort-lambda-less-than`) |
 | **Severity** | `warning` |
 | **Category** | `evaluation` |
-| **Auto-Fixable** | Yes |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF101]` |
 
-## Overview
+## Why it hurts
 
-In both C++ Nix (`src/libexpr/primops.cc:prim_sort`) and Lix (`lix/libexpr/primops.cc`), `builtins.sort` checks whether its comparator is pointer-identical to `builtins.lessThan` (`target == &prim_lessThan`). When it matches, `peeksort` invokes C++ `CompareValues` directly with **zero** Nix function calls and **zero** `Env` allocations.
+In C++ Nix (`src/libexpr/primops.cc:prim_sort`) and Lix, `builtins.sort` explicitly checks whether its comparator is the `prim_lessThan` primop pointer (`target == &prim_lessThan`). When it is, the sort comparator invokes C++ `CompareValues` directly in a tight loop with **zero closure applications and zero `Env` allocations**.
 
-## Why this is slow
+Wrapping `<` in a user lambda `(a: b: a < b)` (or `(a: b: builtins.lessThan a b)`) defeats that pointer check: every one of the O(n log n) comparisons allocates two closure `Env` frames (`a` and `b`), constructs an intermediate partial-application closure, and forces an `ExprOpLt` evaluation—producing ~29% extra Boehm GC allocations and 3x as many function calls and `Env` frames in C++ Nix, while permanently bloating bump arenas in `iets`.
 
-Writing `builtins.sort (a: b: a < b) xs` or `builtins.sort (a: b: builtins.lessThan a b) xs` passes an `ExprLambda` instead of the primop pointer. On every $O(n \log n)$ comparison, the evaluator allocates two closure `Env` frames, evaluates an `ExprCall`, and dispatches `prim_lessThan` indirectly — increasing function calls and `Env` frames by **3×** and GC allocations by **~29%** at `n = 2000`.
-
-## Bad
+## Before (slow)
 
 ```nix
-builtins.sort (a: b: a < b) items
+builtins.sort (a: b: a < b) packageNames
 ```
 
-## Good
+## After (fast)
 
 ```nix
-builtins.sort builtins.lessThan items
+builtins.sort builtins.lessThan packageNames
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Pass `builtins.lessThan` directly to `builtins.sort` (or `lib.sort`). Run `nixperf lint -fix` to apply this rewrite automatically.
+- **Semantic equivalence**: `builtins.lessThan a b` and `a < b` invoke the exact same underlying Nix comparison operator (`CompareValues`) for integers, floats, strings, and lists.
+- **Descending sort**: If you are reversing an ascending sort (`lib.reverseList (builtins.sort (a: b: a < b) xs)`), use `builtins.sort (a: b: b < a) xs` directly instead of allocating a reversed copy (see [PERF052](#perf052)).
+- **Small lists**: On tiny lists (< 10 items) the absolute overhead is negligible, though `builtins.lessThan` is shorter and cleaner. Suppress with `# nixperf: ignore[PERF101]`.
 
-## Related
+## See also
 
-[PERF052](#perf052), [PERF088](#perf088), [PERF094](#perf094)
+[PERF052](#perf052), [PERF088](#perf088), [PERF094](#perf094), [PERF115](#perf115), [RT016](#rt016), [RT022](#rt022)

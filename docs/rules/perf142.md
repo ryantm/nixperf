@@ -6,33 +6,37 @@
 | **Slug** | `if-has-attr-get-attr-over-or` |
 | **Severity** | `info` |
 | **Category** | `evaluation` |
-| **Auto-Fixable** | Yes |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | C++ Nix & iets |
 | **Suppress** | `# nixperf: ignore[PERF142]` |
 
-## Overview
+## Why it hurts
 
-Testing membership with `builtins.hasAttr k s` and then fetching with `builtins.getAttr k s` in an `if`/`else` executes two primop calls and two attribute binary searches.
+Attribute sets in Nix are sorted arrays searched in O(log N) time. Writing `if builtins.hasAttr k s then builtins.getAttr k s else default` forces the evaluator to resolve two primop calls (`hasAttr` and `getAttr`), intern or evaluate `k` twice, and perform **two** O(log N) binary searches on `s` whenever the key exists.
 
-## Why this is slow
+Nix's native `s.${k} or default` (or `s.k or default` for static keys) is a single AST/bytecode `ExprSelect` operation that checks presence and extracts the value in **one** O(log N) lookup with zero primop call overhead — cutting **50% of attribute lookups** in both **C++ Nix** and **`iets`**, while avoiding extra primop application thunks in bump-allocated arenas.
 
-Nix's native `s.${k} or default` (or `s.k or default` for static keys) performs a single attribute lookup with an inline fallback, cutting **50% of attribute lookups** with identical semantics.
-
-## Bad
+## Before (slow)
 
 ```nix
-if builtins.hasAttr key table then builtins.getAttr key table else throw "missing"
+value = if builtins.hasAttr key table then builtins.getAttr key table else null;
+port = if builtins.hasAttr "port" cfg then builtins.getAttr "port" cfg else 8080;
 ```
 
-## Good
+## After (fast)
 
 ```nix
-table.${key} or (throw "missing")
+value = table.${key} or null;
+port = cfg.port or 8080;
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Run `nixperf lint -fix` or replace with `s.${k} or default` (parenthesizing non-atomic defaults).
+- **Strict type check on non-attrset `s`**: `builtins.hasAttr k s` throws a type error if `s` is not an attribute set (e.g., `null` or a list), whereas `s.${k} or default` silently returns `default` when `s` is not an attrset. Keep the explicit check only if you rely on throwing when `s` is not an attrset.
+- **Precedence of `or` defaults**: In Nix grammar, the right-hand side of `or` parses at `expr_select` precedence, so compound defaults must be parenthesized (`table.${key} or (a + b)`). `nixperf lint -fix` inserts parentheses automatically whenever needed.
+- **Nested lookups**: For multi-level paths, `s.a.b or default` checks every segment in one native expression without nested `if hasAttr` pyramids.
+- Suppress specific cases with `# nixperf: ignore[PERF142]`.
 
-## Related
+## See also
 
 [PERF045](#perf045), [PERF117](#perf117)

@@ -33,23 +33,28 @@ func DetectAnomalies(r *ProfileResult) []Anomaly {
 	var out []Anomaly
 	if r == nil {
 		for i := range out {
-		if out[i].DocsURL == "" && out[i].Code != "" {
-			out[i].DocsURL = AnomalyDocURL(out[i].Code)
+			if out[i].DocsURL == "" && out[i].Code != "" {
+				out[i].DocsURL = AnomalyDocURL(out[i].Code)
+			}
 		}
-	}
-	return out
+		return out
 	}
 
 	s := r.NixStats
 	d := r.Derived
 	pm := r.Process
+	isNixOS := r.NixOSModules != nil && r.NixOSModules.Detected
+	hasPrimopCounts := r.Evaluator != "iets" && r.IetsStats == nil
 
 	// RT001: Quadratic attrset update pressure (//)
 	if s != nil && s.NrOpUpdates > 0 {
 		ratio := d.OpUpdateCopyRatio
-		if (s.NrOpUpdates >= 200 && ratio >= 25.0) || s.NrOpUpdateValuesCopied >= 100_000 {
+		minUpdates := nixosScaleInt64(isNixOS, 200, 2_000)
+		minRatio := nixosScaleFloat(isNixOS, 25.0, 60.0)
+		minCopied := nixosScaleInt64(isNixOS, 100_000, 20_000_000)
+		if (s.NrOpUpdates >= minUpdates && ratio >= minRatio) || s.NrOpUpdateValuesCopied >= minCopied {
 			sev := "medium"
-			if ratio >= 80.0 || s.NrOpUpdateValuesCopied >= 1_000_000 {
+			if ratio >= nixosScaleFloat(isNixOS, 80.0, 120.0) || s.NrOpUpdateValuesCopied >= nixosScaleInt64(isNixOS, 1_000_000, 50_000_000) {
 				sev = "high"
 			}
 			out = append(out, Anomaly{
@@ -64,9 +69,12 @@ func DetectAnomalies(r *ProfileResult) []Anomaly {
 
 	// RT002: Heavy list concatenation churn (++)
 	if s != nil && s.List.Concats > 0 {
-		if (s.List.Concats >= 200 && d.AvgListConcatElements >= 50) || s.List.Concats >= 3000 || s.List.Bytes >= 16*1024*1024 {
+		minConcats := nixosScaleInt64(isNixOS, 200, 2_000)
+		highConcats := nixosScaleInt64(isNixOS, 3_000, 500_000)
+		minListBytes := nixosScaleInt64(isNixOS, 16*1024*1024, 64*1024*1024)
+		if (s.List.Concats >= minConcats && d.AvgListConcatElements >= 50) || s.List.Concats >= highConcats || s.List.Bytes >= minListBytes {
 			sev := "medium"
-			if s.List.Bytes >= 64*1024*1024 || (s.List.Concats >= 500 && d.AvgListConcatElements >= 200) {
+			if s.List.Bytes >= nixosScaleInt64(isNixOS, 64*1024*1024, 256*1024*1024) || (s.List.Concats >= nixosScaleInt64(isNixOS, 500, 5_000) && d.AvgListConcatElements >= 200) {
 				sev = "high"
 			}
 			out = append(out, Anomaly{
@@ -96,13 +104,15 @@ func DetectAnomalies(r *ProfileResult) []Anomaly {
 	}
 
 	// RT004: High memory / churn ratio
-	if pm.PeakRSSBytes >= 512*1024*1024 || (s != nil && s.GC.TotalBytes >= 512*1024*1024) {
+	rssThresh := nixosScaleInt64(isNixOS, 512*1024*1024, 2*1024*1024*1024)
+	gcAllocThresh := nixosScaleInt64(isNixOS, 512*1024*1024, 4*1024*1024*1024)
+	if pm.PeakRSSBytes >= rssThresh || (s != nil && s.GC.TotalBytes >= gcAllocThresh) {
 		churn := 0.0
 		if pm.PeakRSSBytes > 0 && s != nil {
 			churn = float64(s.GC.TotalBytes) / float64(pm.PeakRSSBytes)
 		}
 		sev := "medium"
-		if pm.PeakRSSBytes >= 2*1024*1024*1024 {
+		if pm.PeakRSSBytes >= nixosScaleInt64(isNixOS, 2*1024*1024*1024, 4*1024*1024*1024) {
 			sev = "high"
 		}
 		kind := "high live memory retention (check repeated `import nixpkgs`, `pkgs.extend`, or shared large closures)"
@@ -120,7 +130,7 @@ func DetectAnomalies(r *ProfileResult) []Anomaly {
 
 	// RT005: Repeated nixpkgs/overlay/module-system calls
 	if s != nil {
-		if impCnt := s.PrimOps["import"]; impCnt >= 300 {
+		if impCnt := s.PrimOps["import"]; impCnt >= nixosScaleInt64(isNixOS, 300, 20_000) {
 			out = append(out, Anomaly{
 				Code:       "RT005",
 				Severity:   "medium",
@@ -131,7 +141,7 @@ func DetectAnomalies(r *ProfileResult) []Anomaly {
 		}
 		for _, fn := range d.TopFunctions {
 			lower := strings.ToLower(fn.Name)
-			if (lower == "extend" || lower == "appendoverlays" || lower == "makeextensible") && fn.Count >= 5 {
+			if (lower == "extend" || lower == "appendoverlays" || lower == "makeextensible") && fn.Count >= nixosScaleInt64(isNixOS, 5, 10) {
 				out = append(out, Anomaly{
 					Code:       "RT005",
 					Severity:   "high",
@@ -147,7 +157,7 @@ func DetectAnomalies(r *ProfileResult) []Anomaly {
 	// RT006: Excessive filesystem / parsing primops
 	if s != nil {
 		ioOps := s.PrimOps["readDir"] + s.PrimOps["readFile"] + s.PrimOps["fromJSON"] + s.PrimOps["fromTOML"] + s.PrimOps["pathExists"]
-		if ioOps >= 200 {
+		if ioOps >= nixosScaleInt64(isNixOS, 200, 5_000) {
 			out = append(out, Anomaly{
 				Code:       "RT006",
 				Severity:   "medium",
@@ -170,7 +180,7 @@ func DetectAnomalies(r *ProfileResult) []Anomaly {
 	}
 
 	// RT008: High dynamic `with` lookup volume
-	if s != nil && s.NrLookups >= 50_000 && s.NrExprs > 0 && float64(s.NrLookups)/float64(s.NrExprs) >= 0.25 {
+	if s != nil && s.NrLookups >= nixosScaleInt64(isNixOS, 50_000, 10_000_000) && s.NrExprs > 0 && float64(s.NrLookups)/float64(s.NrExprs) >= nixosScaleFloat(isNixOS, 0.25, 2.0) {
 		out = append(out, Anomaly{
 			Code:       "RT008",
 			Severity:   "low",
@@ -181,7 +191,7 @@ func DetectAnomalies(r *ProfileResult) []Anomaly {
 	}
 
 	// RT009: Massive thunk creation
-	if s != nil && s.NrThunks >= 1_000_000 {
+	if s != nil && s.NrThunks >= nixosScaleInt64(isNixOS, 1_000_000, 15_000_000) {
 		out = append(out, Anomaly{
 			Code:       "RT009",
 			Severity:   "medium",
@@ -218,9 +228,9 @@ func DetectAnomalies(r *ProfileResult) []Anomaly {
 	if s != nil {
 		reOps := s.PrimOps["match"] + s.PrimOps["split"]
 		repOps := s.PrimOps["replaceStrings"]
-		if reOps >= 5_000 || repOps >= 10_000 {
+		if reOps >= nixosScaleInt64(isNixOS, 5_000, 100_000) || repOps >= nixosScaleInt64(isNixOS, 10_000, 150_000) {
 			sev := "medium"
-			if reOps >= 25_000 || repOps >= 50_000 {
+			if reOps >= nixosScaleInt64(isNixOS, 25_000, 250_000) || repOps >= nixosScaleInt64(isNixOS, 50_000, 400_000) {
 				sev = "high"
 			}
 			out = append(out, Anomaly{
@@ -234,9 +244,9 @@ func DetectAnomalies(r *ProfileResult) []Anomaly {
 	}
 
 	// RT012: Excessive `builtins.tryEval` exception unwinding
-	if s != nil && s.PrimOps["tryEval"] >= 500 {
+	if s != nil && s.PrimOps["tryEval"] >= nixosScaleInt64(isNixOS, 500, 5_000) {
 		sev := "medium"
-		if s.PrimOps["tryEval"] >= 5_000 {
+		if s.PrimOps["tryEval"] >= nixosScaleInt64(isNixOS, 5_000, 25_000) {
 			sev = "high"
 		}
 		out = append(out, Anomaly{
@@ -261,9 +271,9 @@ func DetectAnomalies(r *ProfileResult) []Anomaly {
 				}
 			}
 		}
-		if dsCalls >= 1_000 || dsFlamePct >= 5.0 {
+		if dsCalls >= nixosScaleInt64(isNixOS, 1_000, 5_000) || dsFlamePct >= nixosScaleFloat(isNixOS, 5.0, 10.0) {
 			sev := "medium"
-			if dsCalls >= 10_000 || dsFlamePct >= 20.0 {
+			if dsCalls >= nixosScaleInt64(isNixOS, 10_000, 25_000) || dsFlamePct >= 20.0 {
 				sev = "high"
 			}
 			out = append(out, Anomaly{
@@ -285,9 +295,9 @@ func DetectAnomalies(r *ProfileResult) []Anomaly {
 		if d.StructuredBytesTotal > 0 {
 			setsShare = float64(s.Sets.Bytes) / float64(d.StructuredBytesTotal)
 		}
-		if elemOps >= 10_000 || ((ltaOps >= 5_000 || anOps >= 10_000) && setsShare >= 0.30) {
+		if elemOps >= nixosScaleInt64(isNixOS, 10_000, 100_000) || ((ltaOps >= nixosScaleInt64(isNixOS, 5_000, 100_000) || anOps >= nixosScaleInt64(isNixOS, 10_000, 150_000)) && setsShare >= nixosScaleFloat(isNixOS, 0.30, 0.45)) {
 			sev := "medium"
-			if elemOps >= 50_000 || ltaOps >= 25_000 {
+			if elemOps >= nixosScaleInt64(isNixOS, 50_000, 250_000) || ltaOps >= nixosScaleInt64(isNixOS, 25_000, 250_000) {
 				sev = "high"
 			}
 			out = append(out, Anomaly{
@@ -306,9 +316,9 @@ func DetectAnomalies(r *ProfileResult) []Anomaly {
 		if d.StructuredBytesTotal > 0 {
 			symShare = float64(s.Symbols.Bytes) / float64(d.StructuredBytesTotal)
 		}
-		if s.Symbols.Number >= 100_000 || s.Symbols.Bytes >= 16*1024*1024 || (s.Symbols.Bytes >= 4*1024*1024 && symShare >= 0.15) {
+		if s.Symbols.Number >= nixosScaleInt64(isNixOS, 100_000, 500_000) || s.Symbols.Bytes >= nixosScaleInt64(isNixOS, 16*1024*1024, 64*1024*1024) || (s.Symbols.Bytes >= nixosScaleInt64(isNixOS, 4*1024*1024, 16*1024*1024) && symShare >= 0.15) {
 			sev := "medium"
-			if s.Symbols.Bytes >= 64*1024*1024 || s.Symbols.Number >= 500_000 {
+			if s.Symbols.Bytes >= nixosScaleInt64(isNixOS, 64*1024*1024, 128*1024*1024) || s.Symbols.Number >= nixosScaleInt64(isNixOS, 500_000, 1_500_000) {
 				sev = "high"
 			}
 			out = append(out, Anomaly{
@@ -332,9 +342,13 @@ func DetectAnomalies(r *ProfileResult) []Anomaly {
 			primDenom = 1
 		}
 		fnRatio := float64(s.NrFunctionCalls) / float64(primDenom)
-		if (s.Envs.Bytes >= 16*1024*1024 && envShare >= 0.35) || (s.NrFunctionCalls >= 500_000 && fnRatio >= 8.0) {
+		highEnvs := s.Envs.Bytes >= nixosScaleInt64(isNixOS, 16*1024*1024, 128*1024*1024) && envShare >= nixosScaleFloat(isNixOS, 0.35, 0.40)
+		// `iets` only counts `primop_app` thunk allocations rather than total primop invocations,
+		// so only apply the pure-Nix dispatch ratio check when full primop counts are available.
+		highFnRatio := hasPrimopCounts && s.NrFunctionCalls >= nixosScaleInt64(isNixOS, 500_000, 5_000_000) && fnRatio >= nixosScaleFloat(isNixOS, 8.0, 15.0)
+		if highEnvs || highFnRatio {
 			sev := "medium"
-			if s.Envs.Bytes >= 64*1024*1024 || fnRatio >= 15.0 {
+			if (highEnvs && s.Envs.Bytes >= nixosScaleInt64(isNixOS, 64*1024*1024, 256*1024*1024)) || (highFnRatio && fnRatio >= nixosScaleFloat(isNixOS, 15.0, 25.0)) {
 				sev = "high"
 			}
 			out = append(out, Anomaly{
@@ -357,9 +371,9 @@ func DetectAnomalies(r *ProfileResult) []Anomaly {
 		}
 		ioStall := !hasIFD && r.WallMs >= 500 && totalCPU/r.WallMs < 0.50
 		highSys := pm.SysCPUMs >= 100 && totalCPU > 0 && pm.SysCPUMs/totalCPU >= 0.30
-		if ioStall || highSys || fetchOps >= 5 {
+		if ioStall || highSys || fetchOps >= nixosScaleInt64(isNixOS, 5, 30) {
 			sev := "medium"
-			if fetchOps >= 10 || (ioStall && r.WallMs >= 3000) {
+			if fetchOps >= nixosScaleInt64(isNixOS, 10, 60) || (ioStall && r.WallMs >= 3000) {
 				sev = "high"
 			}
 			out = append(out, Anomaly{
@@ -375,22 +389,24 @@ func DetectAnomalies(r *ProfileResult) []Anomaly {
 	// RT018: Concentrated single-site attribute lookup (`Derived.TopAttributes`)
 	if s != nil && len(d.TopAttributes) > 0 {
 		top := d.TopAttributes[0]
-		share := 0.0
-		if s.NrLookups > 0 {
-			share = float64(top.Count) / float64(s.NrLookups)
-		}
-		if top.Count >= 25_000 || (top.Scope == "user" && top.Count >= 5_000 && share >= 0.05) {
-			sev := "medium"
-			if top.Count >= 100_000 {
-				sev = "high"
+		if !isUnactionableLookupDisplay(top.Display) {
+			share := 0.0
+			if s.NrLookups > 0 {
+				share = float64(top.Count) / float64(s.NrLookups)
 			}
-			out = append(out, Anomaly{
-				Code:       "RT018",
-				Severity:   sev,
-				Title:      "Concentrated single-site attribute lookup hotspot",
-				Evidence:   fmt.Sprintf("`%s` executed %d lookups (%.1f%% of all `nrLookups`)", top.Display, top.Count, share*100),
-				Suggestion: "Hoist repeated `lib.*` or `with`-scoped attribute accesses at this location into an enclosing `let inherit (...) ...; in` binding.",
-			})
+			if top.Count >= nixosScaleInt64(isNixOS, 25_000, 150_000) || (top.Scope == "user" && top.Count >= nixosScaleInt64(isNixOS, 5_000, 25_000) && share >= 0.05) {
+				sev := "medium"
+				if top.Count >= nixosScaleInt64(isNixOS, 100_000, 500_000) {
+					sev = "high"
+				}
+				out = append(out, Anomaly{
+					Code:       "RT018",
+					Severity:   sev,
+					Title:      "Concentrated single-site attribute lookup hotspot",
+					Evidence:   fmt.Sprintf("`%s` executed %d lookups (%.1f%% of all `nrLookups`)", top.Display, top.Count, share*100),
+					Suggestion: "Hoist repeated `lib.*` or `with`-scoped attribute accesses at this location into an enclosing `let inherit (...) ...; in` binding.",
+				})
+			}
 		}
 	}
 
@@ -451,10 +467,10 @@ func DetectAnomalies(r *ProfileResult) []Anomaly {
 	}
 
 	// RT021: High `builtins.derivationStrict` instantiation churn
-	if s != nil && s.PrimOps["derivationStrict"] >= 200 {
+	if s != nil && s.PrimOps["derivationStrict"] >= nixosScaleInt64(isNixOS, 200, 25_000) {
 		drvOps := s.PrimOps["derivationStrict"]
 		sev := "medium"
-		if drvOps >= 1_000 {
+		if drvOps >= nixosScaleInt64(isNixOS, 1_000, 50_000) {
 			sev = "high"
 		}
 		out = append(out, Anomaly{
@@ -471,9 +487,9 @@ func DetectAnomalies(r *ProfileResult) []Anomaly {
 		sortOps := s.PrimOps["sort"]
 		cmpOps := s.PrimOps["compareVersions"]
 		gcOps := s.PrimOps["genericClosure"]
-		if sortOps >= 2_000 || cmpOps >= 5_000 || gcOps >= 200 {
+		if sortOps >= nixosScaleInt64(isNixOS, 2_000, 10_000) || cmpOps >= nixosScaleInt64(isNixOS, 5_000, 25_000) || gcOps >= nixosScaleInt64(isNixOS, 200, 15_000) {
 			sev := "medium"
-			if sortOps >= 10_000 || cmpOps >= 25_000 || gcOps >= 1_000 {
+			if sortOps >= nixosScaleInt64(isNixOS, 10_000, 30_000) || cmpOps >= nixosScaleInt64(isNixOS, 25_000, 75_000) || gcOps >= nixosScaleInt64(isNixOS, 1_000, 40_000) {
 				sev = "high"
 			}
 			out = append(out, Anomaly{
@@ -491,9 +507,9 @@ func DetectAnomalies(r *ProfileResult) []Anomaly {
 		jsonOps := s.PrimOps["toJSON"]
 		catOps := s.PrimOps["concatStringsSep"]
 		tsOps := s.PrimOps["toString"]
-		if jsonOps >= 1_000 || catOps >= 10_000 || tsOps >= 20_000 {
+		if jsonOps >= nixosScaleInt64(isNixOS, 1_000, 10_000) || catOps >= nixosScaleInt64(isNixOS, 10_000, 50_000) || tsOps >= nixosScaleInt64(isNixOS, 20_000, 250_000) {
 			sev := "medium"
-			if jsonOps >= 5_000 || catOps >= 50_000 || tsOps >= 100_000 {
+			if jsonOps >= nixosScaleInt64(isNixOS, 5_000, 25_000) || catOps >= nixosScaleInt64(isNixOS, 50_000, 150_000) || tsOps >= nixosScaleInt64(isNixOS, 100_000, 500_000) {
 				sev = "high"
 			}
 			out = append(out, Anomaly{
@@ -510,9 +526,9 @@ func DetectAnomalies(r *ProfileResult) []Anomaly {
 	if s != nil {
 		copyOps := s.PrimOps["path"] + s.PrimOps["filterSource"] + s.PrimOps["hashFile"]
 		hashStrOps := s.PrimOps["hashString"]
-		if copyOps >= 50 || hashStrOps >= 5_000 {
+		if copyOps >= nixosScaleInt64(isNixOS, 50, 500) || hashStrOps >= nixosScaleInt64(isNixOS, 5_000, 50_000) {
 			sev := "medium"
-			if copyOps >= 200 || hashStrOps >= 25_000 {
+			if copyOps >= nixosScaleInt64(isNixOS, 200, 1_500) || hashStrOps >= nixosScaleInt64(isNixOS, 25_000, 150_000) {
 				sev = "high"
 			}
 			out = append(out, Anomaly{
@@ -557,9 +573,9 @@ func DetectAnomalies(r *ProfileResult) []Anomaly {
 				}
 			}
 		}
-		if zipOps >= 2_000 || errCtxOps >= 5_000 || modPushCalls >= 15_000 {
+		if zipOps >= nixosScaleInt64(isNixOS, 2_000, 100_000) || errCtxOps >= nixosScaleInt64(isNixOS, 5_000, 300_000) || modPushCalls >= nixosScaleInt64(isNixOS, 15_000, 150_000) {
 			sev := "medium"
-			if zipOps >= 10_000 || errCtxOps >= 25_000 || modPushCalls >= 50_000 {
+			if zipOps >= nixosScaleInt64(isNixOS, 10_000, 250_000) || errCtxOps >= nixosScaleInt64(isNixOS, 25_000, 600_000) || modPushCalls >= nixosScaleInt64(isNixOS, 50_000, 350_000) {
 				sev = "high"
 			}
 			out = append(out, Anomaly{
@@ -578,9 +594,9 @@ func DetectAnomalies(r *ProfileResult) []Anomaly {
 		tailOps := s.PrimOps["tail"]
 		headOps := s.PrimOps["head"]
 		lenOps := s.PrimOps["length"]
-		if elemAtOps >= 20_000 || tailOps >= 10_000 || (headOps >= 15_000 && lenOps >= 15_000) {
+		if elemAtOps >= nixosScaleInt64(isNixOS, 20_000, 250_000) || tailOps >= nixosScaleInt64(isNixOS, 10_000, 50_000) || (headOps >= nixosScaleInt64(isNixOS, 15_000, 400_000) && lenOps >= nixosScaleInt64(isNixOS, 15_000, 400_000)) {
 			sev := "medium"
-			if elemAtOps >= 100_000 || tailOps >= 50_000 || (headOps >= 75_000 && lenOps >= 75_000) {
+			if elemAtOps >= nixosScaleInt64(isNixOS, 100_000, 600_000) || tailOps >= nixosScaleInt64(isNixOS, 50_000, 150_000) || (headOps >= nixosScaleInt64(isNixOS, 75_000, 1_000_000) && lenOps >= nixosScaleInt64(isNixOS, 75_000, 1_000_000)) {
 				sev = "high"
 			}
 			out = append(out, Anomaly{
@@ -598,9 +614,9 @@ func DetectAnomalies(r *ProfileResult) []Anomaly {
 		remOps := s.PrimOps["removeAttrs"]
 		fnArgsOps := s.PrimOps["functionArgs"]
 		interOps := s.PrimOps["intersectAttrs"]
-		if remOps >= 5_000 || fnArgsOps >= 5_000 || interOps >= 5_000 {
+		if remOps >= nixosScaleInt64(isNixOS, 5_000, 250_000) || fnArgsOps >= nixosScaleInt64(isNixOS, 5_000, 100_000) || interOps >= nixosScaleInt64(isNixOS, 5_000, 100_000) {
 			sev := "medium"
-			if remOps >= 25_000 || fnArgsOps >= 25_000 || interOps >= 25_000 {
+			if remOps >= nixosScaleInt64(isNixOS, 25_000, 600_000) || fnArgsOps >= nixosScaleInt64(isNixOS, 25_000, 250_000) || interOps >= nixosScaleInt64(isNixOS, 25_000, 250_000) {
 				sev = "high"
 			}
 			out = append(out, Anomaly{
@@ -659,7 +675,7 @@ func DetectAnomalies(r *ProfileResult) []Anomaly {
 	}
 
 	// RT031: `iets` bump-arena memory bloat with high list/concat or attr-update share
-	if is := r.IetsStats; is != nil && is.ArenaBytes >= 512*1024*1024 {
+	if is := r.IetsStats; is != nil && is.ArenaBytes >= nixosScaleInt64(isNixOS, 512*1024*1024, 1536*1024*1024) {
 		var listBytes, concatBytes, updBytes int64
 		for _, k := range []string{"list_lit", "list_map", "list_gen", "list_concat", "list_other"} {
 			listBytes += is.Buckets[k].Bytes
@@ -720,4 +736,27 @@ func dominantAllocCategory(s *NixStats) (string, float64) {
 
 func bytesToMiB(b int64) float64 {
 	return float64(b) / (1024.0 * 1024.0)
+}
+
+func nixosScaleInt64(isNixOS bool, normal, nixos int64) int64 {
+	if isNixOS {
+		return nixos
+	}
+	return normal
+}
+
+func nixosScaleFloat(isNixOS bool, normal, nixos float64) float64 {
+	if isNixOS {
+		return nixos
+	}
+	return normal
+}
+
+func isUnactionableLookupDisplay(disp string) bool {
+	disp = strings.TrimSpace(disp)
+	return disp == "" ||
+		disp == "<expr>:0:0" ||
+		strings.HasPrefix(disp, "<expr>:0:") ||
+		strings.HasPrefix(disp, "«none»") ||
+		strings.HasPrefix(disp, "«unknown»")
 }

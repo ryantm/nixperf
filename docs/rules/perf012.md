@@ -6,39 +6,38 @@
 | **Slug** | `gen-list-elem-at` |
 | **Severity** | `warning` |
 | **Category** | `evaluation` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF012]` |
 
-## Overview
+## Why it hurts
 
-Iterating a list by index with `genList` + `elemAt` creates index thunks and repeated bounds-checked lookups when the index is only used to index `xs`.
+Iterating over a list by index with `builtins.genList (i: ... builtins.elemAt xs i ...) (builtins.length xs)` when `i` is only used to index `xs` adds avoidable indirection on every element:
 
-## Why this is slow
+- **C++ Nix**: `builtins.map` walks `xs`'s contiguous `Value*` array directly in C++, whereas `genList` + `elemAt` allocates an integer `Value` for every index `0..n-1`, creates closure thunks capturing `xs` and `i`, and dispatches `n` bounds-checked `elemAt` primop calls ([RT027](#rt027)).
+- **`iets`**: Generates extra index values and `elemAt` thunk nodes in the worker bump arena instead of mapping directly over the list slice.
 
-`builtins.map` walks the underlying C++ pointer array directly, whereas `genList` allocates an integer value for every index `i` and invokes `elemAt` with bounds checks on every element.
+Observed across 2 sites in `nixpkgs` (100% sampled precision; both auto-fixes parse cleanly).
 
-**Evaluation impact:** Extra integer values, thunks, and primop dispatches per element.
-
-## Bad
-
-```nix
-builtins.genList (i: f (builtins.elemAt xs i)) (builtins.length xs)
-```
-
-## Good
+## Before (slow)
 
 ```nix
-builtins.map (x: f x) xs
+# Allocates integer indices and dispatches bounds-checked elemAt per element
+builtins.genList (i: transform (builtins.elemAt xs i)) (builtins.length xs)
 ```
 
-## How to fix
+## After (fast)
 
-Replace with `builtins.map (x: f x) xs` when `i` is only used inside `elemAt xs i`. Safe deterministic rewrite via `nixperf lint -fix`.
+```nix
+# Direct single-pass iteration over the underlying list array
+builtins.map (x: transform x) xs
+```
 
-## Caveats
+## When to ignore / Edge cases
 
-If `i` is also used directly (e.g. `i * 2` or indexing a second list `elemAt ys i`), keep `genList`.
+- **Index used elsewhere**: If `i` is used directly (e.g., for numbering `"item-${toString i}"`, slicing, or indexing a second list `builtins.elemAt ys i`), keep `builtins.genList` (or `lib.imap0`).
+- **Laziness**: Both `genList` and `map` produce a list of lazy thunks of length `builtins.length xs`; `map` is strictly cleaner and faster when `i` only indexes `xs`. Suppress unusual cases with `# nixperf: ignore[PERF012]`.
 
-## Related
+## See also
 
-[PERF025](#perf025)
+[RT027](#rt027), [PERF025](#perf025), [PERF040](#perf040)

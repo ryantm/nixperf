@@ -6,39 +6,52 @@
 | **Slug** | `chained-list-concat` |
 | **Severity** | `warning` |
 | **Category** | `complexity` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `iets-amplified` |
 | **Suppress** | `# nixperf: ignore[PERF038]` |
 
-## Overview
+## Why it hurts
 
-Chaining 6 or more `++` operators (`a ++ b ++ c ++ d ++ e ++ f ++ g`) allocates and copies intermediate list arrays in O(k^2 * m) instead of computing total length once.
+In Nix, `++` is right-associative (`a ++ (b ++ (c ++ ...))`), and lists are contiguous `Value*` arrays. Each `++` allocates a new array and copies both operands, so chaining `k` lists copies elements up to `k - 1` times in `O(k² * m)` instead of computing total length once:
 
-## Why this is slow
+- **C++ Nix**: Measured on 10-list chains (`n = 1..100` elements/list), replacing with single-pass native C++ `builtins.concatLists [ ... ]` reduces **GC allocations by 45%–80%** and **CPU by up to 17%** ([RT002](#rt002)).
+- **`iets`**: Every intermediate suffix array `f ++ g`, `e ++ (f ++ g)`, ... stays permanently allocated in worker bump arenas without mid-eval GC, multiplying permanent RSS on large `buildInputs` or `configureFlags` chains ([RT031](#rt031)).
 
-In Nix, `++` is right-associative (`a ++ (b ++ (c ++ ...))`). Each `++` allocates a new contiguous pointer array and copies both operands, so chaining `k` lists copies elements up to `k - 1` times. `builtins.concatLists [ ... ]` sums all lengths in one C++ pass and copies every element exactly once.
+Very common in real codebases: 365 hits across `nixpkgs` (100% sampled precision).
 
-**Evaluation impact:** Measured on 10-list chains (n=1..100 elements/list): **45%–80% less GC allocation** and up to **17% less CPU**.
-
-## Bad
-
-```nix
-a ++ b ++ c ++ d ++ e ++ f ++ g
-```
-
-## Good
+## Before (slow)
 
 ```nix
-builtins.concatLists [ a b c d e f g ]
+# Right-associative chain allocates 6 intermediate arrays and re-copies suffix elements
+baseInputs
+  ++ lib.optionals withGui guiInputs
+  ++ lib.optionals withAudio audioInputs
+  ++ lib.optionals withVideo videoInputs
+  ++ lib.optionals withNet netInputs
+  ++ lib.optionals withDocs docInputs
+  ++ extraInputs
 ```
 
-## How to fix
+## After (fast)
 
-Replace long `++` chains (6+ operators) with `builtins.concatLists [ ... ]`. Safe deterministic rewrite via `nixperf lint -fix` (automatically parenthesizing function applications and binary expressions inside the list literal).
+```nix
+# Sums total length in one native pass and copies every element exactly once
+builtins.concatLists [
+  baseInputs
+  (lib.optionals withGui guiInputs)
+  (lib.optionals withAudio audioInputs)
+  (lib.optionals withVideo videoInputs)
+  (lib.optionals withNet netInputs)
+  (lib.optionals withDocs docInputs)
+  extraInputs
+]
+```
 
-## Caveats
+## When to ignore / Edge cases
 
-Only flags chains of 6 or more `++` operators (`>= 7` operands); short 2–5 list concatenations are left alone.
+- **Short chains**: Only flags chains of **6 or more `++` operators (`>= 7` operands)**; short 2–5 operand concatenations have minimal overhead and are left untouched.
+- **Parenthesization & inline comments**: Remember to parenthesize function applications inside `[ ... ]` (`(lib.optionals ...)`). Review `nixperf lint -fix` diffs if operands have interleaved explanatory `#` comments you want preserved; suppress intentional formatting with `# nixperf: ignore[PERF038]`.
 
-## Related
+## See also
 
-[PERF001](#perf001), [PERF008](#perf008), [RT002](#rt002)
+[RT002](#rt002), [RT031](#rt031), [PERF001](#perf001), [PERF008](#perf008)

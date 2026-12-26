@@ -6,33 +6,37 @@
 | **Slug** | `chained-same-cond-optional-attrs` |
 | **Severity** | `warning` |
 | **Category** | `memory` |
-| **Auto-Fixable** | Yes |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | iets-amplified (C++ Nix & iets) |
 | **Suppress** | `# nixperf: ignore[PERF149]` |
 
-## Overview
+## Why it hurts
 
-Chaining adjacent `lib.optionalAttrs cond { a = 1; } // lib.optionalAttrs cond { b = 2; }` calls guarded by the same condition `cond` with disjoint static keys evaluates `cond` multiple times, dispatches pure-Nix `optionalAttrs` repeatedly, and performs extra `//` attrset copies.
+Chaining `base // lib.optionalAttrs cond { a = 1; } // lib.optionalAttrs cond { b = 2; }` with the same condition `cond` evaluates `cond` multiple times, dispatches pure-Nix `lib.optionalAttrs` (allocating curried closures and `Env` frames) for every chunk, and executes an extra `//` attrset merge that copies the entire accumulated binding array on each step.
 
-## Why this is slow
+Merging adjacent disjoint attribute sets under a single `lib.optionalAttrs cond { a = 1; b = 2; }` checks `cond` once, invokes `optionalAttrs` once, and performs a single `//` copy. In **C++ Nix**, this eliminates **up to 100% of extra GC allocations**, **25% of thunks**, and **50% of `Env` frames and Nix function calls** around the merge. In **`iets`**, the savings are amplified because bump-allocated worker arenas retain every discarded intermediate `//` attrset copy in RSS until evaluation completes.
 
-Merging adjacent same-condition disjoint `optionalAttrs` literals into a single `lib.optionalAttrs cond { a = 1; b = 2; }` eliminates **100% of the extra `//` GC allocations**, **25% of thunks**, and **50% of closure `Env` frames and Nix function calls**.
-
-## Bad
+## Before (slow)
 
 ```nix
-base // lib.optionalAttrs cfg.enable { a = 1; } // lib.optionalAttrs cfg.enable { b = 2; }
+base
+  // lib.optionalAttrs cfg.enable { a = 1; }
+  // lib.optionalAttrs cfg.enable { b = 2; }
 ```
 
-## Good
+## After (fast)
 
 ```nix
 base // lib.optionalAttrs cfg.enable { a = 1; b = 2; }
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Run `nixperf lint -fix` or combine adjacent disjoint `lib.optionalAttrs` blocks that share the same condition.
+- **Overlapping keys**: Merging `{ a = 1; } // { a = 2; }` into `{ a = 1; a = 2; }` would be a Nix duplicate-attribute error. `nixperf` only merges adjacent blocks whose top-level static attribute keys are provably disjoint.
+- **Constant `true`/`false` conditions**: `lib.optionalAttrs true ...` and `lib.optionalAttrs false ...` are folded directly by [PERF145](#perf145) instead of `PERF149`.
+- **Non-adjacent blocks or dynamic keys**: Blocks separated by other `//` operands or containing dynamic `${...}` keys are left untouched to preserve precedence and shadowing order.
+- Suppress specific cases (e.g., intentionally grouped sections with distinct comments) with `# nixperf: ignore[PERF149]`.
 
-## Related
+## See also
 
-[PERF096](#perf096), [PERF114](#perf114), [PERF145](#perf145)
+[PERF096](#perf096), [PERF114](#perf114), [PERF145](#perf145), [PERF155](#perf155)

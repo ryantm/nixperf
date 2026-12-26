@@ -6,33 +6,37 @@
 | **Slug** | `compare-lists-with-compare` |
 | **Severity** | `warning` |
 | **Category** | `complexity` |
-| **Auto-Fixable** | Yes |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | iets-amplified (C++ Nix & iets) |
 | **Suppress** | `# nixperf: ignore[PERF130]` |
 
-## Overview
+## Why it hurts
 
-`lib.compareLists lib.compare a b` compares two lists element-by-element in pure Nix by recursively calling `builtins.tail` on both lists.
+`lib.compareLists` recursively traverses both lists in pure Nix using `builtins.head` and `builtins.tail` on each step. Because Nix lists are contiguous pointer arrays rather than linked cons-cells, every `builtins.tail` call allocates a fresh array of length `k - 1` and copies all remaining pointers. Comparing two lists of length N with a long shared prefix copies `O(N^2)` pointers and spawns `O(N)` recursive Nix closure frames and `lib.compare` thunks.
 
-## Why this is slow
+Meanwhile, Nix's built-in C++ comparison operators (`<`, `>`, `<=`, `>=`, `==`, `!=`) already compare lists lexicographically in O(N) time with zero list copies and zero Nix function calls! In **C++ Nix**, switching to native operators eliminates **99.5%–100% of GC allocations**, **97%–99.8% of thunks**, and **100% of Nix calls** (and avoids recursive-tail churn flagged by [RT019](#rt019)). In **`iets`**, the quadratic `tail` copies are permanently retained in bump-allocated worker arenas until evaluation ends, turning a simple comparison into O(N^2) peak RSS growth.
 
-Because Nix lists are contiguous pointer arrays, `builtins.tail` copies all remaining $n - 1$ pointers on every recursive step — making `lib.compareLists` $O(n^2)$ in both time and memory. Meanwhile, Nix's built-in C++ comparison operators (`<`, `>`, `<=`, `>=`, `==`, `!=`) already compare lists lexicographically in $O(n)$ with zero allocations. Replacing `lib.compareLists lib.compare a b < 0` with `a < b` eliminates **99.5%–100% of GC allocations**, **97%–99.8% of thunks**, and **100% of Nix function calls**.
-
-## Bad
+## Before (slow)
 
 ```nix
-lib.compareLists lib.compare verA verB < 0
+isOlder = lib.compareLists lib.compare verA verB < 0;
+isSame = lib.compareLists lib.compare pathA pathB == 0;
 ```
 
-## Good
+## After (fast)
 
 ```nix
-verA < verB
+isOlder = verA < verB;
+isSame = pathA == pathB;
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Run `nixperf lint -fix` or compare lists directly with `<`, `>`, `<=`, `>=`, `==`, or `!=`.
+- **Custom element comparators**: `lib.compareLists customCmp a b` (where `customCmp` is *not* `lib.compare`, e.g., `builtins.compareVersions`) is not flagged because native `<` cannot substitute a custom ordering.
+- **Three-way integer result (`-1` / `0` / `1`)**: Bare calls not directly compared against `0` (e.g., passing `lib.compareLists lib.compare` as a comparator to another function) receive an advisory diagnostic without an auto-fix; refactor callers to use `<` / `==` where possible.
+- **Mixed element types**: Native `<` requires comparable elements at the first differing index (same as `lib.compare`, which delegates to `<` and `>`).
+- Suppress specific cases with `# nixperf: ignore[PERF130]`.
 
-## Related
+## See also
 
 [PERF025](#perf025), [PERF101](#perf101), [RT019](#rt019)

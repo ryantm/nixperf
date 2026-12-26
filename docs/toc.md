@@ -6,6 +6,7 @@
 * [](#integrations)
 * [](#research)
 * [](#case-studies)
+* [](#nixos-case-study)
 * [](#rules)
   * [](#perf001)
   * [](#perf002)

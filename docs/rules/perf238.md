@@ -1,45 +1,52 @@
-# PERF238: `elem`/`any`/`all` over `concatLists`/`concatMap` flattens the entire list instead of short-circuiting per sublist {#perf238}
+# PERF238 — `elem`/`any`/`all` over `concatLists`/`concatMap` flattens the entire list instead of short-circuiting per sublist {#perf238}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF238` |
-| **Slug** | `catamorphism-quantifier-concat-fusion` |
+| **Rule ID** | `PERF238` (`catamorphism-quantifier-concat-fusion`) |
 | **Severity** | `warning` |
 | **Category** | `evaluation` |
-| **Auto-Fixable** | Yes |
-| **Suppress** | `# nixperf: ignore[PERF238]` |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `iets-amplified` |
 
-## Overview
+## Why it hurts
 
-Applies **Bird-Meertens Formalism / Catamorphism Fusion** (Bird 1987; Meijer, Fokkinga, Paterson, FPCA 1991) to list quantifiers composed with flattening:
+By Bird-Meertens catamorphism fusion, list quantifiers distribute over flattening:
 
-- `builtins.elem x (builtins.concatLists xss)` $\equiv$ `builtins.any (builtins.elem x) xss`
-- `builtins.any p (builtins.concatLists xss)` $\equiv$ `builtins.any (builtins.any p) xss`
-- `builtins.all p (builtins.concatLists xss)` $\equiv$ `builtins.all (builtins.all p) xss`
-- And the corresponding `concatMap` forms (`builtins.any (y: builtins.elem x body) xs`, etc.)
+- `builtins.elem x (builtins.concatLists xss)` ≡ `builtins.any (builtins.elem x) xss`
+- `builtins.any p (builtins.concatLists xss)` ≡ `builtins.any (builtins.any p) xss`
+- `builtins.all p (builtins.concatLists xss)` ≡ `builtins.all (builtins.all p) xss`
+- And the equivalent `builtins.concatMap` forms (`builtins.any (g: builtins.any p (f g)) groups`).
 
-## Why this is slow
+Because `builtins.concatLists` and `builtins.concatMap` eagerly allocate and copy every sublist into one flat `O(N)` array before `elem`/`any`/`all` inspects index 0, the unfused form defeats short-circuiting and allocates a huge throwaway array.
 
-`concatLists` and `concatMap` allocate and populate the entire flattened list before `elem`/`any`/`all` can inspect element 0. Fusing into nested short-circuiting quantifiers cuts **up to 85.2% of value allocations** and **86%–95% of function calls and environments** on early matches/failures, with **0.0% overhead** even on a full scan.
+- **C++ Nix**: Fusing cuts **up to 85.2% of value allocations** and **86%–95% of function calls and `Env` frames** on early matches/failures, with **0.0% overhead** even on a worst-case full scan.
+- **`iets` (`iets-amplified`)**: Eliminating the flattened array avoids permanent bump-arena allocations that would otherwise stay in peak RSS until exit.
 
-## Bad
-
-```nix
-builtins.elem target (builtins.concatLists groups)
-builtins.any isEnabled (builtins.concatMap (g: g.items) groups)
-```
-
-## Good
+## Before (slow)
 
 ```nix
-builtins.any (builtins.elem target) groups
-builtins.any (g: builtins.any isEnabled g.items) groups
+{
+  found = builtins.elem target (builtins.concatLists groups);
+  anyOn = builtins.any (x: x.enable) (builtins.concatMap (g: g.items) groups);
+  allOk = builtins.all isValid (builtins.concatLists batches);
+}
 ```
 
-## How to fix
+## After (fast)
 
-Run `nixperf lint -fix` or fuse into nested short-circuiting `builtins.any` / `builtins.all`.
+```nix
+{
+  found = builtins.any (builtins.elem target) groups;
+  anyOn = builtins.any (g: builtins.any (x: x.enable) g.items) groups;
+  allOk = builtins.all (builtins.all isValid) batches;
+}
+```
 
-## Related
+## When to ignore / Edge cases
 
-[PERF037](#perf037), [PERF135](#perf135), [PERF223](#perf223)
+- **Early termination & error semantics**: Because the fused form stops as soon as a deciding element is found in an earlier sublist, later sublists are never forced (which is faster, unless you relied on `concatLists`/`concatMap` throwing a type error if a later sublist wasn't a list).
+- **Reused flattened list**: If the flattened list is bound in a `let` and also consumed elsewhere, keep the shared binding instead of recomputing `concatMap` twice; suppress with `# nixperf: ignore[PERF238]`.
+
+## See also
+
+[PERF008](#perf008), [PERF037](#perf037), [PERF135](#perf135), [PERF223](#perf223), [RT031](#rt031)

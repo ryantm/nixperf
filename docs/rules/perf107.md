@@ -1,39 +1,51 @@
-# PERF107: `builtins.deepSeq` inside a fold re-traverses the entire accumulator in O(n^2 log n) {#perf107}
+# PERF107 — `builtins.deepSeq` inside a fold re-traverses the entire accumulator in O(n^2 log n) {#perf107}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF107` |
-| **Slug** | `deep-seq-in-fold` |
+| **Rule ID** | `PERF107` (`deep-seq-in-fold`) |
 | **Severity** | `warning` |
 | **Category** | `complexity` |
-| **Auto-Fixable** | No |
+| **Auto-fixable** | No |
+| **Evaluator impact** | `iets-amplified` |
 | **Suppress** | `# nixperf: ignore[PERF107]` |
 
-## Overview
+## Why it hurts
 
-In C++ Nix (`src/libexpr/eval.cc:forceValueDeep`), `Value` has no "already deeply forced" bit. Every call to `builtins.deepSeq` allocates a fresh `std::set<const Value *>` and recursively traverses the entire reachable graph from scratch.
+In C++ Nix (`EvalState::forceValueDeep`), `Value` objects carry **no "already deeply forced" bit**. Every call to `builtins.deepSeq acc expr` allocates a fresh `std::set<const Value *>` cycle-detection tree and recursively walks every reachable attribute and list element inside `acc` from scratch.
 
-## Why this is slow
+Calling `builtins.deepSeq` on a growing fold accumulator inside `foldl'`/`foldl`/`foldr`/`foldlAttrs` walks `1 + 2 + ... + n` nodes across `n` steps, turning an O(n) fold into **O(n^2 log n)** CPU time and red-black tree node allocations in C++ Nix—and causing massive redundant forcing and bump-arena churn in `iets` (and serialized thunk contention across worker threads).
 
-Calling `builtins.deepSeq acc ...` inside `foldl'`, `foldl`, `foldr`, or `foldlAttrs` re-walks the growing accumulator on every iteration — turning a linear $O(n)$ fold into $O(n^2 \log n)$ time and tree-node allocations.
-
-## Bad
+## Before (slow)
 
 ```nix
-builtins.foldl' (acc: x: builtins.deepSeq acc (acc // { ${x} = 1; })) { } keys
+builtins.foldl' (
+  acc: k:
+  let
+    next = acc // { ${k} = compute k; };
+  in
+  builtins.deepSeq next next
+) { } keys
 ```
 
-## Good
+## After (fast)
 
 ```nix
-# Force only newly computed scalar fields with builtins.seq, or deepSeq once outside the fold:
-builtins.deepSeq (builtins.foldl' (acc: x: acc // { ${x} = 1; }) { } keys) result
+let
+  result = builtins.listToAttrs (
+    builtins.map (k: {
+      name = k;
+      value = compute k;
+    }) keys
+  );
+in
+builtins.deepSeq result result
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Use `builtins.seq` on only the newly computed scalar/field inside each fold iteration (if needed to avoid thunk buildup), or call `builtins.deepSeq` once outside the fold.
+- **Only force the newly computed piece**: If you need strictness inside a fold to prevent a thunk buildup (e.g. a numeric counter or small record field), use `builtins.seq newVal ...` on **only the newly produced value** (O(1)), not `builtins.deepSeq` on the whole growing accumulator—or call `builtins.deepSeq` once *after* the fold finishes.
+- **Constant-size accumulators**: If the fold accumulator is a fixed-size 2–3 field record whose sub-values never grow with `n`, `deepSeq` is O(1) per step (though `builtins.seq` on the changed fields is still cleaner). Suppress with `# nixperf: ignore[PERF107]`.
 
-## Related
+## See also
 
-[PERF002](#perf002), [PERF026](#perf026)
+[PERF002](#perf002), [PERF026](#perf026), [RT013](#rt013), [RT031](#rt031)

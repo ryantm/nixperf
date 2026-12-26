@@ -43,6 +43,10 @@ type recursionTrace struct {
 
 type interpreter struct {
 	file          *nixparse.File
+	normFile      string
+	fileDisplay   string
+	repoSummaries map[string]*FileSummary
+	repoFileKeys  map[string]bool
 	findings      []Finding
 	seenFindings  map[findingKey]bool
 	functions     []FunctionSummary
@@ -62,11 +66,28 @@ type interpreter struct {
 	stepCallChain    []string
 	inLoopStep       bool
 	recTrace         *recursionTrace
+
+	// External summary propagation tracking (cross-file and KnownLibSummaries).
+	fnExtCost    Poly
+	fnExtChain   []string
+	stepExtCost  Poly
+	stepExtChain []string
 }
 
-func newInterpreter(f *nixparse.File) *interpreter {
+func newInterpreter(f *nixparse.File, repoSummaries map[string]*FileSummary, normFile, fileDisplay string) *interpreter {
+	var keys map[string]bool
+	if len(repoSummaries) > 0 {
+		keys = make(map[string]bool, len(repoSummaries))
+		for k := range repoSummaries {
+			keys[k] = true
+		}
+	}
 	return &interpreter{
 		file:          f,
+		normFile:      normFile,
+		fileDisplay:   fileDisplay,
+		repoSummaries: repoSummaries,
+		repoFileKeys:  keys,
 		seenFindings:  make(map[findingKey]bool),
 		seenFunctions: make(map[nixparse.Expr]bool),
 		activeCalls:   make(map[nixparse.Expr]int),
@@ -76,8 +97,20 @@ func newInterpreter(f *nixparse.File) *interpreter {
 	}
 }
 
-// AnalyzeFile runs the symbolic cost and strictness abstract interpreter on a parsed Nix file.
+// AnalyzeFile runs the symbolic cost, strictness, and NixOS static analyzer on a parsed Nix file.
 func AnalyzeFile(f *nixparse.File) *FileCostReport {
+	var norm, disp string
+	if f != nil && f.Path != "" {
+		norm = normalizeFileKey(f.Path)
+		disp = displayPathFor(norm, "")
+	} else {
+		disp = "<expr>"
+	}
+	rep, _ := analyzeFileInternal(f, nil, norm, disp)
+	return rep
+}
+
+func analyzeFileInternal(f *nixparse.File, repoSummaries map[string]*FileSummary, normPath, displayPath string) (*FileCostReport, *FileSummary) {
 	rep := &FileCostReport{
 		File:     "<expr>",
 		BigO:     "O(1)",
@@ -85,19 +118,32 @@ func AnalyzeFile(f *nixparse.File) *FileCostReport {
 	}
 	if f == nil {
 		rep.Polynomial = PolyConst(0).String()
-		return rep
+		return rep, nil
 	}
 	if f.Path != "" {
 		rep.File = f.Path
 	}
+	if displayPath == "" {
+		if f.Path != "" {
+			displayPath = displayPathFor(normalizeFileKey(f.Path), "")
+		} else {
+			displayPath = "<expr>"
+		}
+	}
 	rep.ParseErrors = len(f.Errors)
 	if f.Root == nil {
 		rep.Polynomial = PolyConst(0).String()
-		return rep
+		return rep, nil
 	}
 
-	interp := newInterpreter(f)
+	interp := newInterpreter(f, repoSummaries, normPath, displayPath)
 	rootEnv := NewEnv(nil)
+
+	fileSum := &FileSummary{
+		File:        normPath,
+		DisplayPath: displayPath,
+		Exports:     make(map[string]*FileExport),
+	}
 
 	// Phase 1: Evaluate the root expression itself.
 	val, cost := interp.eval(f.Root, rootEnv)
@@ -106,27 +152,55 @@ func AnalyzeFile(f *nixparse.File) *FileCostReport {
 	// If the root expression evaluates to a closure (e.g. `{ lib }: ...` or `xs: ...`),
 	// invoke it with symbolic arguments so its body and exported functions are analyzed.
 	if val.Kind == KindClosure {
+		isFormalsFactory := len(val.Formals) > 0 && len(val.Params) == 0
+		rootArity := closureArity(val)
+		if isFormalsFactory {
+			fileSum.IsFactory = true
+		}
 		interp.steps = 0
+		interp.fnExtCost = PolyZero()
+		interp.fnExtChain = nil
 		resVal, callCost := interp.invokeWithSymbolicArgs(val, "<top-level>", f.Root.GetSpan())
 		totalCost = totalCost.Max(callCost)
+
+		if resVal.Kind == KindAttrSet && attrSetHasClosures(resVal, 0) {
+			fileSum.IsFactory = true
+		} else {
+			pos := interp.posOf(f.Root.GetSpan())
+			arity := rootArity
+			if isFormalsFactory {
+				arity = 1
+			}
+			fileSum.RootFunc = &FunctionSummary{
+				Name:           "<top-level>",
+				File:           displayPath,
+				Line:           pos.Line,
+				Col:            pos.Col,
+				BigO:           callCost.BigO(),
+				Polynomial:     callCost.String(),
+				Cost:           callCost,
+				Arity:          arity,
+				ParamSensitive: callCost.DominantDegree() >= 1,
+				CallChain:      buildSummaryChain(displayPath, "<top-level>", interp.fnExtChain),
+			}
+		}
 		val = resVal
 	}
 
 	// Phase 2: If the evaluated root is an attrset (like `nixpkgs/lib/lists.nix`),
 	// analyze every exported function/closure in its captured lexical environment.
 	if val.Kind == KindAttrSet {
-		keys := make([]string, 0, len(val.KnownKeys))
-		for k := range val.KnownKeys {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			v := val.KnownKeys[k]
-			if v.Kind == KindClosure {
-				interp.steps = 0
-				_, fnCost := interp.invokeWithSymbolicArgs(v, k, v.DefSpan)
-				totalCost = totalCost.Max(fnCost)
-			}
+		expMap, expCost := interp.analyzeExportAttrSet(val, "", 0)
+		fileSum.Exports = expMap
+		totalCost = totalCost.Max(expCost)
+	}
+
+	// Phase 3: Run NixOS evalModules static checks on NixOS module files.
+	for _, nf := range analyzeNixOSModule(f) {
+		key := findingKey{file: nf.File, line: nf.Line, col: nf.Col, kind: nf.Kind}
+		if !interp.seenFindings[key] {
+			interp.seenFindings[key] = true
+			interp.findings = append(interp.findings, nf)
 		}
 	}
 
@@ -153,7 +227,106 @@ func AnalyzeFile(f *nixparse.File) *FileCostReport {
 	if rep.Findings == nil {
 		rep.Findings = []Finding{}
 	}
-	return rep
+	return rep, fileSum
+}
+
+func (in *interpreter) analyzeExportAttrSet(val AbsVal, prefix string, depth int) (map[string]*FileExport, Poly) {
+	if val.Kind != KindAttrSet || len(val.KnownKeys) == 0 || depth > 3 {
+		return nil, PolyZero()
+	}
+	keys := make([]string, 0, len(val.KnownKeys))
+	for k := range val.KnownKeys {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	exports := make(map[string]*FileExport)
+	maxCost := PolyZero()
+	for _, k := range keys {
+		v := val.KnownKeys[k]
+		fullName := k
+		if prefix != "" {
+			fullName = prefix + "." + k
+		}
+		switch v.Kind {
+		case KindClosure:
+			in.steps = 0
+			in.fnExtCost = PolyZero()
+			in.fnExtChain = nil
+			_, fnCost := in.invokeWithSymbolicArgs(v, fullName, v.DefSpan)
+			maxCost = maxCost.Max(fnCost)
+			pos := in.posOf(v.DefSpan)
+			sum := &FunctionSummary{
+				Name:           fullName,
+				File:           in.fileDisplay,
+				Line:           pos.Line,
+				Col:            pos.Col,
+				BigO:           fnCost.BigO(),
+				Polynomial:     fnCost.String(),
+				Cost:           fnCost,
+				Arity:          closureArity(v),
+				ParamSensitive: fnCost.DominantDegree() >= 1,
+				CallChain:      buildSummaryChain(in.fileDisplay, fullName, in.fnExtChain),
+			}
+			exports[k] = &FileExport{Summary: sum}
+		case KindAttrSet:
+			if depth < 3 && attrSetHasClosures(v, depth+1) {
+				children, subCost := in.analyzeExportAttrSet(v, fullName, depth+1)
+				if len(children) > 0 {
+					exports[k] = &FileExport{Children: children}
+					maxCost = maxCost.Max(subCost)
+				}
+			}
+		}
+	}
+	return exports, maxCost
+}
+
+func attrSetHasClosures(v AbsVal, depth int) bool {
+	if v.Kind != KindAttrSet || depth > 3 {
+		return false
+	}
+	for _, fv := range v.KnownKeys {
+		if fv.Kind == KindClosure {
+			return true
+		}
+		if fv.Kind == KindAttrSet && attrSetHasClosures(fv, depth+1) {
+			return true
+		}
+	}
+	return false
+}
+
+func closureArity(cl AbsVal) int {
+	if cl.Summary != nil {
+		rem := cl.Summary.Arity - len(cl.BoundArgs)
+		if rem < 1 {
+			return 1
+		}
+		return rem
+	}
+	if cl.Builtin != "" {
+		rem := builtinArity(cl.Builtin) - len(cl.BoundArgs)
+		if rem < 1 {
+			return 1
+		}
+		return rem
+	}
+	if len(cl.Params) > 0 {
+		return len(cl.Params)
+	}
+	return 1
+}
+
+func buildSummaryChain(fileDisplay, fnName string, calleeChain []string) []string {
+	site := formatCallSite(fileDisplay, fnName)
+	out := []string{site}
+	for _, c := range calleeChain {
+		if c != "" && c != site && out[len(out)-1] != c {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 func (in *interpreter) invokeWithSymbolicArgs(cl AbsVal, name string, span nixparse.Span) (AbsVal, Poly) {
@@ -240,12 +413,16 @@ func (in *interpreter) invokeWithSymbolicArgs(cl AbsVal, name string, span nixpa
 	if name != "" && name != "<top-level>" {
 		pos := in.posOf(span)
 		in.functions = append(in.functions, FunctionSummary{
-			Name:       name,
-			Line:       pos.Line,
-			Col:        pos.Col,
-			BigO:       cost.BigO(),
-			Polynomial: cost.String(),
-			Cost:       cost,
+			Name:           name,
+			File:           in.fileDisplay,
+			Line:           pos.Line,
+			Col:            pos.Col,
+			BigO:           cost.BigO(),
+			Polynomial:     cost.String(),
+			Cost:           cost,
+			Arity:          closureArity(cl),
+			ParamSensitive: cost.DominantDegree() >= 1,
+			CallChain:      buildSummaryChain(in.fileDisplay, name, in.fnExtChain),
 		})
 	}
 	return resVal, cost
@@ -259,6 +436,10 @@ func (in *interpreter) posOf(s nixparse.Span) nixparse.Pos {
 }
 
 func (in *interpreter) addFinding(span nixparse.Span, fnName, kind string, cost Poly, explanation, suggestion string) {
+	in.addFindingWithChain(span, fnName, kind, cost, nil, explanation, suggestion)
+}
+
+func (in *interpreter) addFindingWithChain(span nixparse.Span, fnName, kind string, cost Poly, callChain []string, explanation, suggestion string) {
 	pos := in.posOf(span)
 	file := "<expr>"
 	if in.file != nil && in.file.Path != "" {
@@ -275,6 +456,10 @@ func (in *interpreter) addFinding(span nixparse.Span, fnName, kind string, cost 
 		return
 	}
 	in.seenFindings[key] = true
+	var chainCopy []string
+	if len(callChain) > 0 {
+		chainCopy = append([]string(nil), callChain...)
+	}
 	in.findings = append(in.findings, Finding{
 		File:         file,
 		Line:         pos.Line,
@@ -283,6 +468,7 @@ func (in *interpreter) addFinding(span nixparse.Span, fnName, kind string, cost 
 		Kind:         kind,
 		BigO:         cost.BigO(),
 		Polynomial:   cost.String(),
+		CallChain:    chainCopy,
 		Explanation:  explanation,
 		Suggestion:   suggestion,
 	})
@@ -458,6 +644,11 @@ func (in *interpreter) evalIdent(n *nixparse.Ident, env *AbsEnv) (AbsVal, Poly) 
 	if isAlwaysGlobalBuiltin(n.Name) || (env.HasWithStd() && isKnownBuiltin(n.Name)) || isKnownBuiltin(n.Name) {
 		return makeBuiltinClosure(n.Name), PolyConst(1)
 	}
+	if env.HasWithStd() {
+		if sum, ok := lookupKnownLibByShortName(n.Name); ok {
+			return makeSummaryClosure(sum), PolyConst(1)
+		}
+	}
 	u := AbsUnknown()
 	u.Origin = n.Name
 	return u, PolyConst(1)
@@ -616,6 +807,12 @@ func (in *interpreter) evalAttrSet(n *nixparse.AttrSetExpr, env *AbsEnv) (AbsVal
 					}
 				} else if isStdNamespace(fromPath) && isKnownBuiltin(name) {
 					val = makeBuiltinClosure(name)
+				} else if isStdNamespace(fromPath) {
+					if sum, ok := lookupKnownLibByShortName(name); ok {
+						val = makeSummaryClosure(sum)
+					} else {
+						val = AbsUnknown()
+					}
 				} else {
 					val = AbsUnknown()
 				}
@@ -731,6 +928,12 @@ func (in *interpreter) evalLet(n *nixparse.LetExpr, env *AbsEnv) (AbsVal, Poly) 
 					}
 				} else if isStdNamespace(fromPath) && isKnownBuiltin(name) {
 					val = makeBuiltinClosure(name)
+				} else if isStdNamespace(fromPath) {
+					if sum, ok := lookupKnownLibByShortName(name); ok {
+						val = makeSummaryClosure(sum)
+					} else {
+						val = AbsUnknown()
+					}
 				} else {
 					val = AbsUnknown()
 				}
@@ -776,6 +979,11 @@ func (in *interpreter) evalSelect(n *nixparse.SelectExpr, env *AbsEnv) (AbsVal, 
 		if bn, ok := resolveBuiltinPath(cp); ok {
 			if n.Default == nil || strings.HasPrefix(cp, "builtins.") {
 				return makeBuiltinClosure(bn), PolyConst(1)
+			}
+		}
+		if n.Default == nil {
+			if sum, ok := resolveKnownLibSummary(cp); ok {
+				return makeSummaryClosure(sum), PolyConst(1)
 			}
 		}
 	}
@@ -944,16 +1152,24 @@ func (in *interpreter) evalApp(n *nixparse.AppExpr, env *AbsEnv) (AbsVal, Poly) 
 		if bn, isB := resolveBuiltinPath(cp); isB && (bn == "seq" || bn == "deepSeq") && len(argExprs) >= 2 {
 			return in.evalSeq(argExprs, env)
 		}
+		// Inter-procedural cross-file resolution for `import`, `builtins.import`, `callPackage`, `callPackageWith`.
+		if len(in.repoSummaries) > 0 {
+			if val, cost, handled := in.tryEvalCrossFileImport(cp, argExprs, env, n.Span); handled {
+				return val, cost
+			}
+		}
 	}
 
 	// Evaluate the function expression first.
 	fnVal, fnCost := in.eval(fnExpr, env)
 
-	// Also check if `fnExpr` names a builtin directly when `fnVal` resolved to Unknown.
+	// Also check if `fnExpr` names a builtin or KnownLibSummary directly when `fnVal` resolved to Unknown.
 	if fnVal.Kind == KindUnknown {
 		if cp, ok := nixparse.StaticCallPath(fnExpr); ok {
 			if bn, ok := resolveBuiltinPath(cp); ok {
 				fnVal = makeBuiltinClosure(bn)
+			} else if sum, ok := resolveKnownLibSummary(cp); ok {
+				fnVal = makeSummaryClosure(sum)
 			}
 		}
 	}
@@ -1030,6 +1246,52 @@ func (in *interpreter) evalSeq(argExprs []nixparse.Expr, env *AbsEnv) (AbsVal, P
 func (in *interpreter) applyClosure(cl AbsVal, args []AbsVal, callSpan nixparse.Span) (AbsVal, Poly) {
 	if cl.Kind != KindClosure || !in.tick() {
 		return AbsUnknown(), PolyConst(1)
+	}
+
+	// Imported module factory closure (`{ lib, ... }: ...`): unwraps to exported summary/attrset.
+	if cl.ModuleFactory != nil {
+		resVal := fileSummaryToAbsVal(cl.ModuleFactory, true)
+		if len(args) > 1 && resVal.Kind == KindClosure {
+			nextVal, nextCost := in.applyClosure(resVal, args[1:], callSpan)
+			return nextVal, nextCost
+		}
+		return resVal, PolyConst(1)
+	}
+
+	// Imported cross-file function summary or KnownLibSummaries closure.
+	if cl.Summary != nil {
+		allArgs := make([]AbsVal, 0, len(cl.BoundArgs)+len(args))
+		allArgs = append(allArgs, cl.BoundArgs...)
+		allArgs = append(allArgs, args...)
+		arity := cl.Summary.Arity
+		if arity <= 0 {
+			arity = 1
+		}
+		if len(allArgs) < arity {
+			partial := cl
+			partial.BoundArgs = allArgs
+			return partial, PolyConst(1)
+		}
+		usedArgs := allArgs[:arity]
+		callCost := cl.Summary.Cost
+		if callCost.IsZero() {
+			callCost = PolyConst(1)
+		}
+		if cl.Summary.ParamSensitive && allArgsAreSmallConstants(usedArgs) {
+			callCost = PolyConst(1)
+		}
+		if callCost.DominantDegree() >= 1 {
+			chain := cl.Summary.CallChain
+			if len(chain) == 0 {
+				chain = []string{formatCallSite(cl.Summary.File, cl.Summary.Name)}
+			}
+			in.recordExternalSummaryCall(callCost, chain)
+		}
+		if len(allArgs) > arity {
+			// Over-applied summary call; treat remaining args as O(1).
+			return AbsUnknown(), callCost
+		}
+		return AbsUnknown(), callCost
 	}
 
 	// Builtin closure (possibly partially applied).
@@ -1196,12 +1458,18 @@ func (in *interpreter) analyzeRecursiveCall(cl AbsVal, initArgs []AbsVal, callSp
 	prevGrowOp := in.stepGrowOp
 	prevSeqForced := in.stepSeqForced
 	prevSeqVars := in.stepSeqForcedVar
+	prevExtCost := in.stepExtCost
+	prevExtChain := in.stepExtChain
+	prevStepChain := in.stepCallChain
 	defer func() {
 		in.recTrace = prevRecTrace
 		in.inLoopStep = prevInLoop
 		in.stepGrowOp = prevGrowOp
 		in.stepSeqForced = prevSeqForced
 		in.stepSeqForcedVar = prevSeqVars
+		in.stepExtCost = prevExtCost
+		in.stepExtChain = prevExtChain
+		in.stepCallChain = prevStepChain
 	}()
 
 	in.activeCalls[cl.Body]++
@@ -1240,6 +1508,9 @@ func (in *interpreter) analyzeRecursiveCall(cl AbsVal, initArgs []AbsVal, callSp
 	in.stepGrowOp = ""
 	in.stepSeqForced = false
 	in.stepSeqForcedVar = make(map[string]bool)
+	in.stepExtCost = PolyZero()
+	in.stepExtChain = nil
+	in.stepCallChain = nil
 
 	env1 := bindClosureParams(cl, args1)
 	ret1, cost1 := in.eval(cl.Body, env1)
@@ -1311,9 +1582,20 @@ func (in *interpreter) analyzeRecursiveCall(cl AbsVal, initArgs []AbsVal, callSp
 	in.stepGrowOp = ""
 	in.stepSeqForced = false
 	in.stepSeqForcedVar = make(map[string]bool)
+	recExtCost1 := in.stepExtCost
+	recExtChain1 := in.stepExtChain
+	in.stepExtCost = PolyZero()
+	in.stepExtChain = nil
 
 	env2 := bindClosureParams(cl, args2)
 	ret2, cost2 := in.eval(cl.Body, env2)
+
+	recExtCost := in.stepExtCost
+	recExtChain := in.stepExtChain
+	if recExtCost.DominantDegree() < recExtCost1.DominantDegree() || (len(recExtChain) == 0 && len(recExtChain1) > 0) {
+		recExtCost = recExtCost1
+		recExtChain = recExtChain1
+	}
 
 	recArgs2 := joinCallSiteArgs(trace2.calls, nParams)
 	growOp2 := in.stepGrowOp
@@ -1338,8 +1620,28 @@ func (in *interpreter) analyzeRecursiveCall(cl AbsVal, initArgs []AbsVal, callSp
 		}
 	}
 
-	// Case 1: Quadratic accumulation in recursion (tail `go (acc ++ [x])` or non-tail `[h] ++ go t`).
-	if totalCost.DominantDegree() >= 2 && (hasGrowingAcc || growOp2 != "") {
+	// Case 1: Cross-file / KnownLib superlinear call inside O(N) recursion.
+	if len(recExtChain) > 0 && recExtCost.DominantDegree() >= 1 {
+		propCost := PolyN(1).Mul(recExtCost)
+		fullChain := in.buildCallerChain(fnLabel, in.stepCallChain, recExtChain)
+		calleeName := recExtChain[len(recExtChain)-1]
+		in.addFindingWithChain(
+			reportSpan,
+			fnLabel,
+			KindCrossFileSuperlinear,
+			propCost,
+			fullChain,
+			fmt.Sprintf("Self-recursive function `%s` invokes `%s` (%s) across O(N) recursive steps, propagating to %s complexity (chain: `%s`).",
+				cl.SelfName, calleeName, recExtCost.BigO(), propCost.BigO(), strings.Join(fullChain, " -> ")),
+			"Hoist the superlinear call out of the recursive loop, pre-index with `builtins.listToAttrs` / `builtins.groupBy`, or replace the callee with an O(N) algorithm.",
+		)
+		if prevInLoop && prevExtCost.DominantDegree() < propCost.DominantDegree() {
+			prevExtCost = propCost
+			prevExtChain = fullChain
+		}
+		in.recordFnExternalSummaryCall(propCost, fullChain)
+	} else if totalCost.DominantDegree() >= 2 && (hasGrowingAcc || growOp2 != "") {
+		// Case 2: Quadratic accumulation in recursion (tail `go (acc ++ [x])` or non-tail `[h] ++ go t`).
 		opDesc := paramGrowOp
 		if opDesc == "" {
 			opDesc = "++"
@@ -1354,7 +1656,7 @@ func (in *interpreter) analyzeRecursiveCall(cl AbsVal, initArgs []AbsVal, callSp
 			suggestionForGrowOp(opDesc),
 		)
 	} else if totalCost.DominantDegree() >= 2 {
-		// Case 2: O(N) work (e.g. `elem`, `filter`, `map`) inside an O(N) recursive loop.
+		// Case 3: O(N) work (e.g. `elem`, `filter`, `map`) inside an O(N) recursive loop.
 		in.addFinding(
 			reportSpan,
 			fnLabel,
@@ -1435,18 +1737,69 @@ func joinCallSiteArgs(calls []recCallSite, nParams int) []AbsVal {
 	return out
 }
 
+// evalLoopCallback executes a loop combinator callback while tracking cross-file /
+// KnownLibSummaries invocations, multiplying their cost by iterSize, and emitting
+// `cross_file_superlinear` when external cost propagates into a superlinear loop.
+func (in *interpreter) evalLoopCallback(opName string, iterSize Poly, fn AbsVal, cbArgs []AbsVal, callSpan nixparse.Span) (AbsVal, Poly, bool) {
+	prevInLoop := in.inLoopStep
+	prevExtCost := in.stepExtCost
+	prevExtChain := in.stepExtChain
+	prevStepChain := in.stepCallChain
+
+	in.inLoopStep = true
+	in.stepExtCost = PolyZero()
+	in.stepExtChain = nil
+	in.stepCallChain = nil
+
+	retVal, bodyCost := in.applyCallback(fn, cbArgs, callSpan)
+	extCost := in.stepExtCost
+	extChain := in.stepExtChain
+	localHops := in.stepCallChain
+
+	in.inLoopStep = prevInLoop
+	in.stepExtCost = prevExtCost
+	in.stepExtChain = prevExtChain
+	in.stepCallChain = prevStepChain
+
+	emittedCrossFile := false
+	if len(extChain) > 0 && iterSize.DominantDegree() >= 1 && extCost.DominantDegree() >= 1 {
+		propCost := iterSize.Mul(extCost)
+		fullChain := in.buildCallerChain(in.currentFn, localHops, extChain)
+		calleeName := extChain[len(extChain)-1]
+		in.addFindingWithChain(
+			callSpan,
+			in.currentFn,
+			KindCrossFileSuperlinear,
+			propCost,
+			fullChain,
+			fmt.Sprintf("`%s` iterates over an %s collection and calls `%s` (%s), propagating to %s complexity (chain: `%s`).",
+				opName, iterSize.BigO(), calleeName, extCost.BigO(), propCost.BigO(), strings.Join(fullChain, " -> ")),
+			"Hoist the superlinear helper outside `"+opName+"`, pre-index lookup sets with `builtins.listToAttrs` / `builtins.groupBy`, or optimize the callee.",
+		)
+		emittedCrossFile = true
+		if prevInLoop && (in.stepExtCost.DominantDegree() < propCost.DominantDegree() || len(in.stepExtChain) == 0) {
+			in.stepExtCost = propCost
+			in.stepExtChain = fullChain
+		}
+		in.recordFnExternalSummaryCall(propCost, fullChain)
+	}
+	return retVal, bodyCost, emittedCrossFile
+}
+
 // evalBuiltin implements abstract transfer functions for Nix builtins and nixpkgs/lib combinators.
 func (in *interpreter) evalBuiltin(name string, args []AbsVal, callSpan nixparse.Span) (AbsVal, Poly) {
 	switch name {
 	case "map":
 		f, xs := args[0], ensureList(args[1])
 		elem := listElem(xs)
-		retVal, bodyCost := in.applyCallback(f, []AbsVal{elem}, callSpan)
+		retVal, bodyCost, crossEmitted := in.evalLoopCallback("map", xs.Size, f, []AbsVal{elem}, callSpan)
 		totalCost := xs.Size.Mul(bodyCost.Max(PolyConst(1)))
 		if totalCost.IsZero() {
 			totalCost = PolyConst(1)
 		}
-		if xs.Size.DominantDegree() >= 1 && bodyCost.DominantDegree() >= 2 {
+		if crossEmitted {
+			// Cross-file / KnownLib superlinear finding already emitted with full call chain.
+		} else if xs.Size.DominantDegree() >= 1 && bodyCost.DominantDegree() >= 2 {
 			// Inner callback already reported its own quadratic/exp finding.
 		} else if xs.Size.DominantDegree() >= 1 && bodyCost.DominantDegree() >= 1 {
 			in.addFinding(
@@ -1468,12 +1821,12 @@ func (in *interpreter) evalBuiltin(name string, args []AbsVal, callSpan nixparse
 	case "filter":
 		p, xs := args[0], ensureList(args[1])
 		elem := listElem(xs)
-		_, bodyCost := in.applyCallback(p, []AbsVal{elem}, callSpan)
+		_, bodyCost, crossEmitted := in.evalLoopCallback("filter", xs.Size, p, []AbsVal{elem}, callSpan)
 		totalCost := xs.Size.Mul(bodyCost.Max(PolyConst(1)))
 		if totalCost.IsZero() {
 			totalCost = PolyConst(1)
 		}
-		if xs.Size.DominantDegree() >= 1 && bodyCost.DominantDegree() == 1 {
+		if !crossEmitted && xs.Size.DominantDegree() >= 1 && bodyCost.DominantDegree() == 1 {
 			in.addFinding(
 				callSpan,
 				in.currentFn,
@@ -1489,7 +1842,7 @@ func (in *interpreter) evalBuiltin(name string, args []AbsVal, callSpan nixparse
 	case "concatMap":
 		f, xs := args[0], ensureList(args[1])
 		elem := listElem(xs)
-		retVal, bodyCost := in.applyCallback(f, []AbsVal{elem}, callSpan)
+		retVal, bodyCost, crossEmitted := in.evalLoopCallback("concatMap", xs.Size, f, []AbsVal{elem}, callSpan)
 		retSize := PolyConst(1)
 		retElem := AbsUnknown()
 		if retVal.Kind == KindList {
@@ -1503,7 +1856,7 @@ func (in *interpreter) evalBuiltin(name string, args []AbsVal, callSpan nixparse
 		if totalCost.IsZero() {
 			totalCost = PolyConst(1)
 		}
-		if xs.Size.DominantDegree() >= 1 && bodyCost.DominantDegree() == 1 {
+		if !crossEmitted && xs.Size.DominantDegree() >= 1 && bodyCost.DominantDegree() == 1 {
 			in.addFinding(
 				callSpan,
 				in.currentFn,
@@ -1519,12 +1872,12 @@ func (in *interpreter) evalBuiltin(name string, args []AbsVal, callSpan nixparse
 	case "any", "all":
 		p, xs := args[0], ensureList(args[1])
 		elem := listElem(xs)
-		_, bodyCost := in.applyCallback(p, []AbsVal{elem}, callSpan)
+		_, bodyCost, crossEmitted := in.evalLoopCallback(name, xs.Size, p, []AbsVal{elem}, callSpan)
 		totalCost := xs.Size.Mul(bodyCost.Max(PolyConst(1)))
 		if totalCost.IsZero() {
 			totalCost = PolyConst(1)
 		}
-		if xs.Size.DominantDegree() >= 1 && bodyCost.DominantDegree() == 1 {
+		if !crossEmitted && xs.Size.DominantDegree() >= 1 && bodyCost.DominantDegree() == 1 {
 			in.addFinding(
 				callSpan,
 				in.currentFn,
@@ -1561,12 +1914,12 @@ func (in *interpreter) evalBuiltin(name string, args []AbsVal, callSpan nixparse
 	case "mapAttrs":
 		f, s := args[0], ensureAttrSet(args[1])
 		valElem := joinAttrValues(s)
-		retVal, bodyCost := in.applyCallback(f, []AbsVal{AbsString(PolyConst(1)), valElem}, callSpan)
+		retVal, bodyCost, crossEmitted := in.evalLoopCallback("mapAttrs", s.Size, f, []AbsVal{AbsString(PolyConst(1)), valElem}, callSpan)
 		totalCost := s.Size.Mul(bodyCost.Max(PolyConst(1)))
 		if totalCost.IsZero() {
 			totalCost = PolyConst(1)
 		}
-		if s.Size.DominantDegree() >= 1 && bodyCost.DominantDegree() == 1 {
+		if !crossEmitted && s.Size.DominantDegree() >= 1 && bodyCost.DominantDegree() == 1 {
 			in.addFinding(
 				callSpan,
 				in.currentFn,
@@ -1586,12 +1939,12 @@ func (in *interpreter) evalBuiltin(name string, args []AbsVal, callSpan nixparse
 	case "filterAttrs":
 		p, s := args[0], ensureAttrSet(args[1])
 		valElem := joinAttrValues(s)
-		_, bodyCost := in.applyCallback(p, []AbsVal{AbsString(PolyConst(1)), valElem}, callSpan)
+		_, bodyCost, crossEmitted := in.evalLoopCallback("filterAttrs", s.Size, p, []AbsVal{AbsString(PolyConst(1)), valElem}, callSpan)
 		totalCost := s.Size.Mul(bodyCost.Max(PolyConst(1)))
 		if totalCost.IsZero() {
 			totalCost = PolyConst(1)
 		}
-		if s.Size.DominantDegree() >= 1 && bodyCost.DominantDegree() == 1 {
+		if !crossEmitted && s.Size.DominantDegree() >= 1 && bodyCost.DominantDegree() == 1 {
 			in.addFinding(
 				callSpan,
 				in.currentFn,
@@ -1614,12 +1967,12 @@ func (in *interpreter) evalBuiltin(name string, args []AbsVal, callSpan nixparse
 		if nVal.Kind == KindInt && nVal.HasInt && nVal.IntVal >= 0 {
 			nSize = PolyConst(nVal.IntVal)
 		}
-		retVal, bodyCost := in.applyCallback(f, []AbsVal{AbsInt()}, callSpan)
+		retVal, bodyCost, crossEmitted := in.evalLoopCallback("genList", nSize, f, []AbsVal{AbsInt()}, callSpan)
 		totalCost := nSize.Mul(bodyCost.Max(PolyConst(1)))
 		if totalCost.IsZero() {
 			totalCost = PolyConst(1)
 		}
-		if nSize.DominantDegree() >= 1 && bodyCost.DominantDegree() == 1 {
+		if !crossEmitted && nSize.DominantDegree() >= 1 && bodyCost.DominantDegree() == 1 {
 			in.addFinding(
 				callSpan,
 				in.currentFn,
@@ -1634,12 +1987,12 @@ func (in *interpreter) evalBuiltin(name string, args []AbsVal, callSpan nixparse
 
 	case "genAttrs":
 		xs, f := ensureList(args[0]), args[1]
-		retVal, bodyCost := in.applyCallback(f, []AbsVal{listElem(xs)}, callSpan)
+		retVal, bodyCost, crossEmitted := in.evalLoopCallback("genAttrs", xs.Size, f, []AbsVal{listElem(xs)}, callSpan)
 		totalCost := xs.Size.Mul(bodyCost.Max(PolyConst(1)))
 		if totalCost.IsZero() {
 			totalCost = PolyConst(1)
 		}
-		if xs.Size.DominantDegree() >= 1 && bodyCost.DominantDegree() == 1 {
+		if !crossEmitted && xs.Size.DominantDegree() >= 1 && bodyCost.DominantDegree() == 1 {
 			in.addFinding(
 				callSpan,
 				in.currentFn,
@@ -1675,7 +2028,7 @@ func (in *interpreter) evalBuiltin(name string, args []AbsVal, callSpan nixparse
 		} else {
 			f, xs = args[1], ensureList(args[2])
 		}
-		_, bodyCost := in.applyCallback(f, []AbsVal{listElem(xs)}, callSpan)
+		_, bodyCost, _ := in.evalLoopCallback(name, xs.Size, f, []AbsVal{listElem(xs)}, callSpan)
 		totalCost := xs.Size.Mul(bodyCost.Max(PolyConst(1)))
 		if totalCost.IsZero() {
 			totalCost = PolyConst(1)
@@ -1696,12 +2049,12 @@ func (in *interpreter) evalBuiltin(name string, args []AbsVal, callSpan nixparse
 
 	case "imap0", "imap1":
 		f, xs := args[0], ensureList(args[1])
-		retVal, bodyCost := in.applyCallback(f, []AbsVal{AbsInt(), listElem(xs)}, callSpan)
+		retVal, bodyCost, crossEmitted := in.evalLoopCallback(name, xs.Size, f, []AbsVal{AbsInt(), listElem(xs)}, callSpan)
 		totalCost := xs.Size.Mul(bodyCost.Max(PolyConst(1)))
 		if totalCost.IsZero() {
 			totalCost = PolyConst(1)
 		}
-		if xs.Size.DominantDegree() >= 1 && bodyCost.DominantDegree() == 1 {
+		if !crossEmitted && xs.Size.DominantDegree() >= 1 && bodyCost.DominantDegree() == 1 {
 			in.addFinding(
 				callSpan,
 				in.currentFn,
@@ -1747,12 +2100,12 @@ func (in *interpreter) evalBuiltin(name string, args []AbsVal, callSpan nixparse
 
 	case "groupBy":
 		f, xs := args[0], ensureList(args[1])
-		_, bodyCost := in.applyCallback(f, []AbsVal{listElem(xs)}, callSpan)
+		_, bodyCost, crossEmitted := in.evalLoopCallback("groupBy", xs.Size, f, []AbsVal{listElem(xs)}, callSpan)
 		totalCost := xs.Size.Mul(bodyCost.Max(PolyConst(1)))
 		if totalCost.IsZero() {
 			totalCost = PolyConst(1)
 		}
-		if xs.Size.DominantDegree() >= 1 && bodyCost.DominantDegree() == 1 {
+		if !crossEmitted && xs.Size.DominantDegree() >= 1 && bodyCost.DominantDegree() == 1 {
 			in.addFinding(
 				callSpan,
 				in.currentFn,
@@ -1802,12 +2155,16 @@ func (in *interpreter) evalFold(kind string, op, initVal, xsArg AbsVal, callSpan
 	prevSeqForced := in.stepSeqForced
 	prevSeqVars := in.stepSeqForcedVar
 	prevChain := in.stepCallChain
+	prevExtCost := in.stepExtCost
+	prevExtChain := in.stepExtChain
 	defer func() {
 		in.inLoopStep = prevInLoop
 		in.stepGrowOp = prevGrowOp
 		in.stepSeqForced = prevSeqForced
 		in.stepSeqForcedVar = prevSeqVars
 		in.stepCallChain = prevChain
+		in.stepExtCost = prevExtCost
+		in.stepExtChain = prevExtChain
 	}()
 
 	// Mark initial accumulator.
@@ -1831,6 +2188,8 @@ func (in *interpreter) evalFold(kind string, op, initVal, xsArg AbsVal, callSpan
 	in.stepSeqForced = false
 	in.stepSeqForcedVar = make(map[string]bool)
 	in.stepCallChain = nil
+	in.stepExtCost = PolyZero()
+	in.stepExtChain = nil
 
 	acc1, cost1 := in.applyCallback(op, foldStepArgs(kind, acc0, elem), callSpan)
 	growOp1 := in.stepGrowOp
@@ -1839,6 +2198,8 @@ func (in *interpreter) evalFold(kind string, op, initVal, xsArg AbsVal, callSpan
 	}
 	seq1 := in.stepSeqForced
 	chain1 := append([]string(nil), in.stepCallChain...)
+	extCost1 := in.stepExtCost
+	extChain1 := in.stepExtChain
 
 	// Determine whether the accumulator grew in size via a copying container op.
 	accGrew := growOp1 != ""
@@ -1873,6 +2234,8 @@ func (in *interpreter) evalFold(kind string, op, initVal, xsArg AbsVal, callSpan
 	in.stepSeqForced = false
 	in.stepSeqForcedVar = make(map[string]bool)
 	in.stepCallChain = nil
+	in.stepExtCost = PolyZero()
+	in.stepExtChain = nil
 
 	acc2, cost2 := in.applyCallback(op, foldStepArgs(kind, accW, elem), callSpan)
 	growOp2 := in.stepGrowOp
@@ -1886,6 +2249,12 @@ func (in *interpreter) evalFold(kind string, op, initVal, xsArg AbsVal, callSpan
 	if len(in.stepCallChain) > len(chain1) {
 		chain1 = append([]string(nil), in.stepCallChain...)
 	}
+	foldExtCost := in.stepExtCost
+	foldExtChain := in.stepExtChain
+	if foldExtCost.DominantDegree() < extCost1.DominantDegree() || (len(foldExtChain) == 0 && len(extChain1) > 0) {
+		foldExtCost = extCost1
+		foldExtChain = extChain1
+	}
 
 	stepCost := cost1.Max(cost2).Max(PolyConst(1))
 	totalCost := xs.Size.Mul(stepCost)
@@ -1894,7 +2263,26 @@ func (in *interpreter) evalFold(kind string, op, initVal, xsArg AbsVal, callSpan
 	}
 
 	// Classify fold findings.
-	if xs.Size.DominantDegree() >= 1 && totalCost.DominantDegree() >= 2 && (accGrew || growOp2 != "") {
+	if xs.Size.DominantDegree() >= 1 && len(foldExtChain) > 0 && foldExtCost.DominantDegree() >= 1 {
+		propCost := xs.Size.Mul(foldExtCost)
+		fullChain := in.buildCallerChain(in.currentFn, chain1, foldExtChain)
+		calleeName := foldExtChain[len(foldExtChain)-1]
+		in.addFindingWithChain(
+			callSpan,
+			in.currentFn,
+			KindCrossFileSuperlinear,
+			propCost,
+			fullChain,
+			fmt.Sprintf("`%s` invokes `%s` (%s) on each element of an %s list, propagating to %s complexity (chain: `%s`).",
+				kind, calleeName, foldExtCost.BigO(), xs.Size.BigO(), propCost.BigO(), strings.Join(fullChain, " -> ")),
+			"Hoist the superlinear call outside `"+kind+"`, pre-index lookup sets with `builtins.listToAttrs`, or optimize the callee.",
+		)
+		if prevInLoop && (prevExtCost.DominantDegree() < propCost.DominantDegree() || len(prevExtChain) == 0) {
+			prevExtCost = propCost
+			prevExtChain = fullChain
+		}
+		in.recordFnExternalSummaryCall(propCost, fullChain)
+	} else if xs.Size.DominantDegree() >= 1 && totalCost.DominantDegree() >= 2 && (accGrew || growOp2 != "") {
 		opLabel := growOp2
 		if opLabel == "" {
 			opLabel = "++"
@@ -1965,6 +2353,134 @@ func (in *interpreter) evalFold(kind string, op, initVal, xsArg AbsVal, callSpan
 		out.ThunkDepth = out.ThunkDepth.Max(xs.Size)
 	}
 	return out, totalCost
+}
+
+func (in *interpreter) tryEvalCrossFileImport(cp string, argExprs []nixparse.Expr, env *AbsEnv, callSpan nixparse.Span) (AbsVal, Poly, bool) {
+	var pathIdx int
+	var unwrapFactory bool
+	var applyStart int
+	switch {
+	case (cp == "import" || cp == "builtins.import") && len(argExprs) >= 1:
+		pathIdx = 0
+		unwrapFactory = false
+		applyStart = 1
+	case (cp == "callPackage" || strings.HasSuffix(cp, ".callPackage")) && len(argExprs) >= 1:
+		pathIdx = 0
+		unwrapFactory = true
+		applyStart = 2 // arg 1 is overrides `{ ... }`, args 2+ apply to returned value
+	case (cp == "callPackageWith" || strings.HasSuffix(cp, ".callPackageWith")) && len(argExprs) >= 2:
+		pathIdx = 1
+		unwrapFactory = true
+		applyStart = 3
+	default:
+		return AbsUnknown(), PolyConst(1), false
+	}
+
+	rel, ok := extractStaticRelPath(argExprs[pathIdx])
+	if !ok {
+		return AbsUnknown(), PolyConst(1), false
+	}
+	target, ok := resolveImportTarget(in.normFile, rel, in.repoFileKeys, false)
+	if !ok {
+		return AbsUnknown(), PolyConst(1), false
+	}
+	fs := in.repoSummaries[target]
+	if fs == nil {
+		return AbsUnknown(), PolyConst(1), false
+	}
+
+	cost := PolyConst(1)
+	// Evaluate non-path arguments for side findings and accurate local costs.
+	evalArgs := make([]AbsVal, len(argExprs))
+	for i, ae := range argExprs {
+		if i == pathIdx {
+			continue
+		}
+		av, ac := in.eval(ae, env)
+		evalArgs[i] = av
+		cost = cost.Add(ac)
+	}
+
+	val := fileSummaryToAbsVal(fs, unwrapFactory)
+	if applyStart < len(argExprs) && val.Kind == KindClosure {
+		resVal, callCost := in.applyClosure(val, evalArgs[applyStart:], callSpan)
+		return resVal, cost.Add(callCost), true
+	}
+	return val, cost, true
+}
+
+func (in *interpreter) recordExternalSummaryCall(cost Poly, chain []string) {
+	if len(chain) == 0 || cost.DominantDegree() < 1 {
+		return
+	}
+	in.recordFnExternalSummaryCall(cost, chain)
+	if in.inLoopStep {
+		if in.stepExtCost.DominantDegree() < cost.DominantDegree() ||
+			(in.stepExtCost.DominantDegree() == cost.DominantDegree() && in.stepExtCost.StrictlyGreater(cost)) ||
+			len(in.stepExtChain) == 0 {
+			in.stepExtCost = cost
+			in.stepExtChain = append([]string(nil), chain...)
+		}
+	}
+}
+
+func (in *interpreter) recordFnExternalSummaryCall(cost Poly, chain []string) {
+	if len(chain) == 0 || cost.DominantDegree() < 1 {
+		return
+	}
+	if in.fnExtCost.DominantDegree() < cost.DominantDegree() ||
+		(in.fnExtCost.DominantDegree() == cost.DominantDegree() && in.fnExtCost.StrictlyGreater(cost)) ||
+		len(in.fnExtChain) == 0 {
+		in.fnExtCost = cost
+		in.fnExtChain = append([]string(nil), chain...)
+	}
+}
+
+func (in *interpreter) buildCallerChain(callerFn string, localHops []string, extChain []string) []string {
+	callerSite := formatCallSite(in.fileDisplay, callerFn)
+	out := []string{callerSite}
+	for _, h := range dedupSlice(localHops) {
+		if h == "" || h == callerFn {
+			continue
+		}
+		hopSite := formatCallSite(in.fileDisplay, h)
+		if out[len(out)-1] != hopSite {
+			out = append(out, hopSite)
+		}
+	}
+	for _, c := range extChain {
+		if c != "" && out[len(out)-1] != c {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// allArgsAreSmallConstants reports whether every argument is a known constant-size
+// literal (not a symbolic unknown, symbolic integer, or O(N+) container).
+func allArgsAreSmallConstants(args []AbsVal) bool {
+	if len(args) == 0 {
+		return false
+	}
+	for _, a := range args {
+		switch a.Kind {
+		case KindUnknown, KindClosure, KindThunk:
+			return false
+		case KindInt:
+			if !a.HasInt {
+				return false
+			}
+		case KindList, KindAttrSet, KindString:
+			if a.Size.DominantDegree() >= 1 {
+				return false
+			}
+		case KindBool:
+			// constant scalar
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func foldStepArgs(kind string, acc, elem AbsVal) []AbsVal {

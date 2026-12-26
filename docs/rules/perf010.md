@@ -6,41 +6,41 @@
 | **Slug** | `map-attrs-via-list-to-attrs` |
 | **Severity** | `warning` |
 | **Category** | `evaluation` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `iets-amplified` |
 | **Suppress** | `# nixperf: ignore[PERF010]` |
 
-## Overview
+## Why it hurts
 
-Mapping over `builtins.attrNames` into `{ name; value; }` records and calling `builtins.listToAttrs` allocates keys, N temporary attrsets, and re-sorts bindings.
+Mapping over `builtins.attrNames s` into `{ name = k; value = ...; }` records and reassembling them with `builtins.listToAttrs` throws away the fact that `s`'s bindings are already sorted and unique:
 
-## Why this is slow
+- **C++ Nix**: Allocates (1) an `n`-element `attrNames` key list, (2) an `n`-element `map` list, (3) `n` temporary 2-binding `{ name; value; }` attrsets, performs `n` `O(log n)` lookups (`s.${k}`), and re-sorts all `n` entries in `O(n log n)` inside `listToAttrs` — roughly 3x–5x the allocations of native `O(n)` `builtins.mapAttrs`.
+- **`iets`**: All `n` throwaway `{ name; value; }` attrsets and both intermediate lists stay pinned in bump-allocated arenas without mid-eval GC, inflating permanent RSS ([RT031](#rt031)).
 
-Because keys are unchanged and already sorted in `set`, `builtins.mapAttrs` allocates the result attrset directly in O(n) without creating an `attrNames` list, N `{ name; value; }` attrsets, or re-sorting in `listToAttrs`.
-
-**Evaluation impact:** 3x–5x extra memory allocations and O(n log n) re-sorting vs native O(n) `builtins.mapAttrs`.
-
-## Bad
+## Before (slow)
 
 ```nix
+# Allocates attrNames + map list + N { name; value; } sets + O(n log n) re-sort
 builtins.listToAttrs (
-  builtins.map (k: { name = k; value = f set.${k}; }) (builtins.attrNames set)
+  builtins.map (k: {
+    name = k;
+    value = transform set.${k};
+  }) (builtins.attrNames set)
 )
 ```
 
-## Good
+## After (fast)
 
 ```nix
-builtins.mapAttrs (k: v: f v) set
+# Single-pass O(n) native primop preserving sorted bindings directly
+builtins.mapAttrs (_k: v: transform v) set
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Replace with `builtins.mapAttrs (k: v: ...) set`. Safe deterministic rewrite via `nixperf lint -fix`.
+- **Renamed or filtered keys**: `builtins.mapAttrs` preserves the exact key set of `set`. If the `name` field transforms `k` (e.g., `name = "prefix-${k}";`) or drops/duplicates keys, `builtins.listToAttrs` or `lib.mapAttrs'` is genuinely required.
+- **Lazy value semantics**: Both forms produce lazy attribute values; `builtins.mapAttrs` passes `v` directly without repeating the `set.${k}` lookup. Suppress exceptional cases with `# nixperf: ignore[PERF010]`.
 
-## Caveats
+## See also
 
-Only applies when the output attribute names equal the input attribute names (`name = k`). If keys are renamed, `lib.mapAttrs'` or `listToAttrs` is still needed.
-
-## Related
-
-[PERF029](#perf029), [PERF030](#perf030)
+[RT014](#rt014), [RT031](#rt031), [PERF029](#perf029), [PERF030](#perf030), [PERF034](#perf034), [PERF035](#perf035)

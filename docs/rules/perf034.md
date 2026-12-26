@@ -6,39 +6,40 @@
 | **Slug** | `map-attrs-prime-same-key` |
 | **Severity** | `warning` |
 | **Category** | `evaluation` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `iets-amplified` |
 | **Suppress** | `# nixperf: ignore[PERF034]` |
 
-## Overview
+## Why it hurts
 
-`lib.mapAttrs' (k: v: lib.nameValuePair k expr) s` (or `{ name = k; value = expr; }`) allocates N `{ name; value; }` attrsets and re-sorts bindings with `listToAttrs` even though keys do not change.
+In Nixpkgs, `lib.mapAttrs' f s` is defined as `builtins.listToAttrs (builtins.attrValues (builtins.mapAttrs f s))`. When `f` returns `lib.nameValuePair k expr` (or `{ name = k; value = expr; }`) with the **unchanged** input key `k`, it runs `builtins.mapAttrs` anyway and then piles three completely redundant layers on top — `n` `{ name; value; }` attrsets, an `attrValues` list, and an `O(n log n)` `listToAttrs` re-sort:
 
-## Why this is slow
+- **C++ Nix**: Measured across `n = 5..500`, replacing with `builtins.mapAttrs (k: v: expr) s` saves **63%–70% GC allocations**, **79%–96% thunks** ([RT009](#rt009)), and **10%–44% CPU**.
+- **`iets`**: Eliminates the throwaway intermediate attrset, the `attrValues` list, and all `n` `{ name; value; }` records that would otherwise remain permanently allocated in worker bump arenas ([RT031](#rt031)).
 
-`lib.mapAttrs'` is implemented as `listToAttrs (attrValues (mapAttrs f s))`. When the returned `name` is identical to the input key `k`, the extra `nameValuePair` attrsets, `attrValues` list, and `listToAttrs` re-sort are completely redundant.
+Observed across 10 sites in `nixpkgs` (100% sampled precision; all 10 auto-fixes parse cleanly).
 
-**Evaluation impact:** Measured across n=5..500: **63%–70% less GC allocation**, **79%–96% fewer thunks**, and **10%–44% less CPU**.
-
-## Bad
-
-```nix
-lib.mapAttrs' (k: v: lib.nameValuePair k (f v)) attrs
-```
-
-## Good
+## Before (slow)
 
 ```nix
-builtins.mapAttrs (k: v: f v) attrs
+# Allocates N `{ name; value; }` records, extracts attrValues, and re-sorts unchanged keys
+lib.mapAttrs' (k: v: lib.nameValuePair k (transform v)) attrs
+
+lib.mapAttrs' (k: v: { name = k; value = transform v; }) attrs
 ```
 
-## How to fix
+## After (fast)
 
-Replace with `builtins.mapAttrs (k: v: expr) attrs`. Safe deterministic rewrite via `nixperf lint -fix`.
+```nix
+# Single-pass O(n) native primop preserving sorted bindings directly
+builtins.mapAttrs (_k: v: transform v) attrs
+```
 
-## Caveats
+## When to ignore / Edge cases
 
-Only applies when the key is returned unchanged; keep `lib.mapAttrs'` when renaming keys.
+- **Key renaming**: Only applies when the output `name` is identical to the input key `k`. Keep `lib.mapAttrs'` whenever keys are prefixed, suffixed, normalized, or otherwise renamed.
+- **Value laziness**: `builtins.mapAttrs` is at least as lazy as `lib.mapAttrs'` because it never has to force `name` strings for `listToAttrs` sorting. Suppress rare edge cases with `# nixperf: ignore[PERF034]`.
 
-## Related
+## See also
 
-[PERF010](#perf010), [PERF035](#perf035)
+[RT009](#rt009), [RT031](#rt031), [PERF010](#perf010), [PERF035](#perf035)

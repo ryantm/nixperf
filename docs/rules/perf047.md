@@ -1,40 +1,41 @@
-# PERF047: `lib.concatMapAttrsStringSep` ignores the attribute key and allocates a throwaway attrset {#perf047}
+# PERF047 — `lib.concatMapAttrsStringSep` ignores the attribute key and allocates a throwaway attrset {#perf047}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF047` |
-| **Slug** | `concat-map-attrs-string-sep-unused-key` |
+| **Rule ID** | `PERF047` (`concat-map-attrs-string-sep-unused-key`) |
 | **Severity** | `warning` |
 | **Category** | `memory` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `iets-amplified` (C++ Nix & `iets`) |
 | **Suppress** | `# nixperf: ignore[PERF047]` |
 
-## Overview
+## Why it hurts
 
-`lib.concatMapAttrsStringSep sep (_: v: body) s` discards the attribute key while routing through `mapAttrsToList` / `builtins.mapAttrs`.
+`lib.concatMapAttrsStringSep sep f set` is defined in `nixpkgs/lib` as `builtins.concatStringsSep sep (builtins.attrValues (builtins.mapAttrs f set))`. When `f` ignores the key parameter, `builtins.mapAttrs` still constructs a full intermediate attribute set solely to discard all its keys on the very next call.
 
-## Why this is slow
+- **C++ Nix:** `builtins.mapAttrs` allocates a new `Bindings` array duplicating every key symbol and creates a 2-argument curried thunk per binding before `builtins.attrValues` copies the values out into a list. Mapping directly over `builtins.attrValues set` skips the entire intermediate attrset and halves closure arity.
+- **`iets`:** Because bump-allocated worker arenas do not free dead intermediates during evaluation, the throwaway mapped attrset and its per-key thunks permanently consume arena memory.
 
-`lib.concatMapAttrsStringSep` calls `builtins.concatStringsSep sep (builtins.attrValues (builtins.mapAttrs f set))`. When `f` ignores the key, `builtins.mapAttrs` still allocates a brand-new intermediate attribute set copying every key binding just to immediately discard the keys via `builtins.attrValues`. Mapping over `builtins.attrValues s` directly avoids allocating the throwaway attribute set.
+Measured across `n = 5..2000`: **12%–76% fewer GC allocations** and **up to 85% fewer thunks**. Appears 4 times in `nixpkgs` with 100% precision.
 
-**Evaluation impact:** Measured across n=5..2000: **12%–76% less GC allocation** and **up to 85% fewer thunks**.
-
-## Bad
+## Before (slow)
 
 ```nix
 lib.concatMapAttrsStringSep "\n" (_: grammar: grammar.text) grammars
 ```
 
-## Good
+## After (fast)
 
 ```nix
 builtins.concatStringsSep "\n" (builtins.map (grammar: grammar.text) (builtins.attrValues grammars))
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Replace with `builtins.concatStringsSep sep (builtins.map (v: body) (builtins.attrValues s))` (or `builtins.concatStringsSep sep (builtins.attrValues s)` when `body` is simply `v`). Safe deterministic rewrite via `nixperf lint -fix`.
+- **Identity value projection:** When the callback is `(_: v: v)`, you can drop `builtins.map` altogether and write `builtins.concatStringsSep sep (builtins.attrValues s)` (which `nixperf lint -fix` emits automatically).
+- **Order preservation:** Both `builtins.mapAttrs` + `builtins.attrValues` and `builtins.attrValues` alone iterate in sorted key order, so the joined string is bit-for-bit identical.
+- If the attribute key is actually needed, use `concatMapAttrsStringSep` (or if the *value* is unused, see [PERF097](#perf097)). Suppress exceptions with `# nixperf: ignore[PERF047]`.
 
-## Related
+## See also
 
-[PERF030](#perf030), [PERF049](#perf049)
+[PERF030](#perf030), [PERF049](#perf049), [PERF097](#perf097), [RT023](#rt023), [RT031](#rt031)

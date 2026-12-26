@@ -1,29 +1,36 @@
-# PERF218: `empty-gen-list-zero` {#perf218}
+# PERF218 — `builtins.genList f 0` invokes a primop only to return `[ ]` {#perf218}
 
-- **Severity**: `info`
-- **Category**: `memory`
-- **Auto-fix**: Yes (`nixperf lint -fix`)
+| Field | Value |
+| --- | --- |
+| **Rule ID** | `PERF218` (`empty-gen-list-zero`) |
+| **Severity** | `info` |
+| **Category** | `memory` |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
 
-## Problem
+## Why it hurts
 
-Calling `builtins.genList f 0` with a literal count of `0` invokes the `genList` primop and performs lookups only to always return `[ ]`.
+Calling `builtins.genList f 0` allocates the callback closure `f`, looks up `builtins.genList`, and invokes the C++ primop only to check `n == 0` and immediately return the empty list `[ ]`. When executed repeatedly inside generated Nix code or hot functions, this wastes closure `Env` frames, thunk allocations, and attribute lookups in C++ Nix (Boehm GC) and adds uncollected closure/thunk bytes to `iets`'s bump arena.
+
+Measured with `NIX_SHOW_STATS=1 NIX_COUNT_CALLS=1` across `n ∈ {50, 500, 2000}`: **-40.2% to -89.1% GC allocations** (at `n=500`/`2000`) and **-98.0% to -100.0% lookups**.
+
+## Before (slow)
 
 ```nix
-# Unnecessary primop call for empty list
-empty = builtins.genList (i: i) 0;
+builtins.genList (i: "item-${toString i}") 0
 ```
 
-## Fix
-
-Replace with `[ ]` directly:
+## After (fast)
 
 ```nix
-empty = [ ];
+[ ]
 ```
 
-## Benchmark Evidence
+## When to ignore / Edge cases
 
-Measured with `NIX_SHOW_STATS=1 NIX_COUNT_CALLS=1` subtracting pre-forced input baselines across $n \in \{50, 500, 2000\}$:
+- **Exact semantic equivalence**: `builtins.genList f 0` never invokes or forces `f`, so `[ ]` is strictly equivalent in all cases.
+- **Unit tests / parameterized templates**: Suppress with `# nixperf: ignore[PERF218]` in tests verifying `builtins.genList` edge cases or when `0` is a temporary placeholder count in a benchmark harness.
 
-- **GC Allocations**: `-40.2%` to `-89.1%` (at `n=500`/`2000`, `0.0%` at `n=50`)
-- **Lookups**: `-98.0%` to `-100.0%`
+## See also
+
+[PERF040](#perf040), [PERF206](#perf206), [PERF226](#perf226), [RT027](#rt027)

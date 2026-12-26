@@ -1,42 +1,47 @@
-# PERF068: `lib.optional`/`optionals`/`optionalAttrs`/`optionalString` inside traversal loop adds curried closure churn {#perf068}
+# PERF068 — `lib.optional`/`optionals`/`optionalAttrs`/`optionalString` inside traversal loop adds curried closure churn {#perf068}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF068` |
-| **Slug** | `optional-helper-in-loop` |
+| **Rule ID** | `PERF068` (`optional-helper-in-loop`) |
 | **Severity** | `info` |
 | **Category** | `evaluation` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF068]` |
 
-## Overview
+## Why it hurts
 
-Calling curried pure-Nix helpers (`lib.optional`, `lib.optionals`, `lib.optionalAttrs`, `lib.optionalString`) inside hot traversal callbacks (`map`, `filter`, `concatMap`, `foldl'`, `mapAttrs`, `mapAttrsToList`, `genList`, `genAttrs`) allocates extra function-application thunks and closure environments on every element.
+`lib.optional`, `lib.optionals`, `lib.optionalAttrs`, and `lib.optionalString` are 2-argument curried pure-Nix wrappers around `if cond then val else empty`. In real `nixperf profile` traces of NixOS and Home Manager evaluations, `lib.optionalAttrs` and `lib.optionals` routinely rank among the top most-invoked functions in the entire evaluator (tens of thousands of calls per eval).
 
-## Why this is slow
+- **C++ Nix:** Inside `map`, `filter`, `concatMap`, `foldl'`, `mapAttrs`, `mapAttrsToList`, `genList`, or `genAttrs`, each call resolves `lib.optional*`, allocates two curried application thunks and closure `Env` frames on the Boehm GC heap, and forces `cond` through a function boundary. Native `if cond then ... else ...` compiles to a single `ExprIf` AST node with zero function calls or `Env` allocations.
+- **`iets`:** Eliminates `2N` curried closure frames and dispatch thunks per loop from bump-allocated worker arenas, reducing both IR call overhead and permanent RSS.
 
-In live `nixperf profile` traces of NixOS and Home Manager evaluations, `lib.optionalAttrs` and `lib.optionals` are among the top most-invoked functions in the entire evaluator (tens of thousands of calls per eval). Each helper is a 2-argument curried pure-Nix wrapper around a single `if cond then x else empty` expression. Writing native `if ... then ... else ...` directly inside loops avoids the curried closure dispatch completely.
+Measured across `n = 5..2000`: **30%–95% fewer GC allocations** and **50%–93% fewer thunks**. Very widespread — appears **210 times** across `nixpkgs` with 100% precision.
 
-**Evaluation impact:** Measured across n=5..2000: **30%–95% less GC allocation** and **50%–93% fewer thunks**.
-
-## Bad
-
-```nix
-builtins.map (x: lib.optionalAttrs x.enable { name = x.name; }) items
-builtins.map (x: lib.optionals x.enable [ x.pkg ]) items
-```
-
-## Good
+## Before (slow)
 
 ```nix
-builtins.map (x: if x.enable then { name = x.name; } else { }) items
-builtins.map (x: if x.enable then [ x.pkg ] else [ ]) items
+{
+  attrs = builtins.map (x: lib.optionalAttrs x.enable { name = x.name; }) items;
+  pkgs = builtins.concatMap (x: lib.optionals x.enable [ x.pkg ]) items;
+}
 ```
 
-## How to fix
+## After (fast)
 
-Replace `lib.optional` / `lib.optionals` / `lib.optionalAttrs` / `lib.optionalString` inside loop callbacks with native `if cond then ... else ...`. Safe deterministic rewrite via `nixperf lint -fix`.
+```nix
+{
+  attrs = builtins.map (x: if x.enable then { name = x.name; } else { }) items;
+  pkgs = builtins.concatMap (x: if x.enable then [ x.pkg ] else [ ]) items;
+}
+```
 
-## Related
+## When to ignore / Edge cases
 
-[PERF048](#perf048), [PERF057](#perf057)
+- **Semantic equivalence:** Because Nix is lazy, both `lib.optionalAttrs cond expr` and `if cond then expr else { }` evaluate `expr` only when `cond` is `true` — identical laziness and error behavior.
+- **Outer / cold call sites:** Outside traversal loops (e.g., top-level `buildInputs = [ a ] ++ lib.optionals stdenv.hostPlatform.isLinux [ b ];`), this rule intentionally does **not** fire because one-shot calls are negligible and idiomatic.
+- **Readability in cold loops:** Marked `info`; if a loop always runs over 2–3 elements and you prefer `lib.optional*` for readability, suppress with `# nixperf: ignore[PERF068]`.
+
+## See also
+
+[PERF048](#perf048), [PERF057](#perf057), [PERF112](#perf112), [RT016](#rt016)

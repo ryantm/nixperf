@@ -1,40 +1,37 @@
-# PERF114: Redundant non-empty guard in `lib.optionals`/`optionalString`/`optionalAttrs` {#perf114}
+# PERF114 — Redundant non-empty guard in `lib.optionals`/`optionalString`/`optionalAttrs` {#perf114}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF114` |
-| **Slug** | `redundant-nonempty-optional-guard` |
+| **Rule ID** | `PERF114` (`redundant-nonempty-optional-guard`) |
 | **Severity** | `warning` |
 | **Category** | `evaluation` |
-| **Auto-Fixable** | Yes |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF114]` |
 
-## Overview
+## Why it hurts
 
-Patterns like `lib.optionals (xs != [ ]) xs`, `lib.optionals (xs != [ ]) (map f xs)`, `lib.optionalString (s != "") s`, `lib.optionalString (xs != [ ]) (concatStringsSep sep xs)`, and `lib.optionalAttrs (s != { }) s` add an equality check and a curried pure-Nix `optional*` call even though the guarded expression already evaluates to the empty list, string, or attrset when its input is empty.
+`lib.optionals`, `lib.optionalString`, and `lib.optionalAttrs` are curried two-argument pure-Nix functions (`cond: body: if cond then body else ...`). Wrapping an expression that **already** evaluates to the empty value when its input is empty—such as `lib.optionals (xs != [ ]) (map f xs)`, `lib.optionalString (xs != [ ]) (concatStringsSep sep xs)`, `lib.optionalString (s != "") s`, or `lib.optionalAttrs (a != { }) a`—adds a redundant equality comparison, two closure `Env` frames, and extra `if`/thunk overhead on every evaluation.
 
-## Why this is slow
+Removing the redundant guard lets the native builtin handle empty inputs directly in O(1), cutting 31%–73% of GC allocations, 94%–99.9% of thunks, and 50%–67% of closure `Env` frames in C++ Nix, and eliminating dead wrapper closures in `iets`.
 
-Removing the redundant guard eliminates pure-Nix closure allocation and redundant equality checks, cutting GC allocations by **31%–73%**, thunks by **94%–99.9%**, and closure `Env` frames by **50%–67%**.
-
-## Bad
+## Before (slow)
 
 ```nix
-lib.optionals (cfg.labels != [ ]) (map (l: "--label=${l}") cfg.labels)
-lib.optionalString (cfg.extraConfig != "") cfg.extraConfig
+lib.optionals (cfg.extraArgs != [ ]) (map (arg: "--opt=${arg}") cfg.extraArgs)
 ```
 
-## Good
+## After (fast)
 
 ```nix
-map (l: "--label=${l}") cfg.labels
-cfg.extraConfig
+map (arg: "--opt=${arg}") cfg.extraArgs
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Remove the redundant `optionals`/`optionalString`/`optionalAttrs` wrapper. Run `nixperf lint -fix` to simplify automatically.
+- **Prefix/suffix added when non-empty**: Guards like `lib.optionalString (xs != [ ]) ("--flags=" + concatStringsSep "," xs)` are **not** redundant because the prefix `"--flags="` would otherwise remain on empty input; `PERF114` only flags bodies whose empty-input result is provably `[]`, `""`, or `{}`.
+- **Laziness of `f` or `sep`**: `map f []` does not call `f`, and `concatStringsSep sep []` does not force elements, though `builtins.concatStringsSep sep []` does force `sep` to verify it is a string (whereas `optionalString (xs != [])` leaves `sep` unevaluated when `xs == []`). If `sep` could throw when `xs == []`, keep the guard and suppress with `# nixperf: ignore[PERF114]`.
 
-## Related
+## See also
 
-[PERF068](#perf068), [PERF076](#perf076)
+[PERF068](#perf068), [PERF076](#perf076), [RT016](#rt016)

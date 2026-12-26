@@ -1,46 +1,50 @@
-# PERF084: Redundant `lib.mkMerge` on a singleton or disjoint static attrsets {#perf084}
+# PERF084 — Redundant `lib.mkMerge` on a singleton or disjoint static attrsets {#perf084}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF084` |
-| **Slug** | `module-mkmerge-redundant` |
+| **Rule ID** | `PERF084` (`module-mkmerge-redundant`) |
 | **Severity** | `warning` |
 | **Category** | `nixpkgs` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF084]` |
 
-## Overview
+## Why it hurts
 
-Wrapping a single definition (`lib.mkMerge [ x ]`) or multiple plain attrsets with provably disjoint top-level static keys (`lib.mkMerge [ { a = 1; } { b = 2; } ]`) in `lib.mkMerge` invokes NixOS module multi-layer definition merging unnecessarily.
+`lib.mkMerge` wraps its argument in `{ _type = "merge"; contents = [ ... ]; }`, forcing `lib.modules.dischargeProperties` and `lib.modules.pushDownProperties` to walk an extra wrapper layer and splice definitions during `evalModules`. When given a singleton list (`lib.mkMerge [ x ]`), nested `lib.mkMerge` calls, or plain non-recursive attrsets whose top-level static keys are provably disjoint, that wrapper performs pure overhead with zero semantic benefit.
 
-## Why this is slow
+Across C++ Nix (Boehm GC) and `iets` (bump-allocated worker arenas with no mid-eval GC), redundant `mkMerge` layers account for 8%–14% extra allocations and 5%–10% more module-merge thunks—amplified across large NixOS configurations where every module option traverses the merge pipeline.
 
-Benchmarked in `lib.evalModules` across `n = 5..100` module definitions:
-- Merging 4 disjoint static attrsets via `lib.mkMerge` vs one attrset literal: **-14.2% GC allocations, -9.8% thunks**.
-- Singleton `lib.mkMerge [ x ]` vs `x`: **-8.0% to -9.3% GC allocations, -4.3% to -5.3% thunks**.
-
-## Bad
+## Before (slow)
 
 ```nix
-config.services.demo = lib.mkMerge [
-  { enable = true; }
-  { port = 8080; }
-];
+{ lib, ... }:
+{
+  config = lib.mkMerge [
+    { services.openssh.enable = true; }
+    { networking.firewall.enable = true; }
+  ];
+}
 ```
 
-## Good
+## After (fast)
 
 ```nix
-config.services.demo = {
-  enable = true;
-  port = 8080;
-};
+{ ... }:
+{
+  config = {
+    services.openssh.enable = true;
+    networking.firewall.enable = true;
+  };
+}
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Unwrap singleton `lib.mkMerge [ x ]` to `x`, or combine disjoint static attrset literals into a single attrset. Safe deterministic auto-fix via `nixperf lint -fix` (never fires when keys overlap or when `mkIf`/`mkDefault`/dynamic keys are present).
+- **Overlapping keys or dynamic conditions**: `lib.mkMerge` *is* necessary when combining `lib.mkIf` blocks or two attrsets that define the same top-level key (e.g. both define `services.nginx` or `systemd.services`). The linter only flags singletons, nested `mkMerge` lists, and plain attrsets with provably disjoint single-segment static keys.
+- **Module-system unit tests**: Tests specifically exercising `lib.mkMerge` behavior (e.g. `lib/tests/misc.nix` in Nixpkgs) should suppress with `# nixperf: ignore[PERF084]`.
+- **Laziness**: Merging disjoint static attrsets into one literal preserves exact key laziness and avoids allocating intermediate `_type = "merge"` records.
 
-## Related
+## See also
 
-[PERF070](#perf070), [PERF082](#perf082)
+[PERF070](#perf070), [PERF082](#perf082), [PERF116](#perf116), [RT026](#rt026)

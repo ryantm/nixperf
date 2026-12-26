@@ -1,40 +1,47 @@
-# PERF057: `lib.nameValuePair` inside `listToAttrs (map ...)` or `lib.mapAttrs'` adds per-element closure overhead {#perf057}
+# PERF057 — `lib.nameValuePair` inside `listToAttrs (map ...)` or `lib.mapAttrs'` adds per-element closure overhead {#perf057}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF057` |
-| **Slug** | `list-to-attrs-name-value-pair` |
+| **Rule ID** | `PERF057` (`list-to-attrs-name-value-pair`) |
 | **Severity** | `info` |
 | **Category** | `evaluation` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF057]` |
 
-## Overview
+## Why it hurts
 
-Calling `lib.nameValuePair k v` inside `builtins.listToAttrs (builtins.map (x: ...) xs)` or `lib.mapAttrs' (k: v: ...)` invokes a curried 2-argument pure-Nix helper on every element instead of constructing `{ name = k; value = v; }` directly.
+`lib.nameValuePair` is defined in pure Nix as a curried 2-argument function `name: value: { inherit name value; }`. Calling it inside every iteration of `builtins.listToAttrs (builtins.map ...)` or `lib.mapAttrs'` pays two function-call dispatches and intermediate closure allocations just to construct a 2-key literal attrset.
 
-## Why this is slow
+- **C++ Nix:** Each `lib.nameValuePair k v` performs an attribute lookup on `lib` (unless hoisted), allocates two curried application thunks and two closure `Env` frames, and evaluates `inherit name value;` into a 2-binding attrset. Writing `{ name = k; value = v; }` directly compiles to a single `ExprAttrs` literal with zero function calls.
+- **`iets`:** Eliminates `2N` curried closure frames and `lib.nameValuePair` dispatch thunks from bump-allocated worker arenas across large package/module maps.
 
-`lib.nameValuePair` is defined in pure Nix as `name: value: { inherit name value; }`. Each invocation allocates two curried function-application thunks and an intermediate closure environment before producing the 2-key attrset. An inline `{ name = k; value = v; }` literal is constructed directly by the evaluator with zero function dispatch overhead.
+Measured across `n = 5..2000`: **13%–72% fewer GC allocations** and **up to 85% fewer thunks**. Very common in real codebases — appears **232 times** across `nixpkgs` with 100% precision.
 
-**Evaluation impact:** Measured across n=5..2000: **13%–72% less GC allocation** and **up to 85% fewer thunks**.
-
-## Bad
-
-```nix
-builtins.listToAttrs (builtins.map (x: lib.nameValuePair x.name x.val) items)
-```
-
-## Good
+## Before (slow)
 
 ```nix
-builtins.listToAttrs (builtins.map (x: { name = x.name; value = x.val; }) items)
+{
+  byName = builtins.listToAttrs (builtins.map (x: lib.nameValuePair x.name x.val) items);
+  prefixed = lib.mapAttrs' (k: v: lib.nameValuePair "x_${k}" v) attrs;
+}
 ```
 
-## How to fix
+## After (fast)
 
-Replace `lib.nameValuePair k v` with `{ name = k; value = v; }`. Safe deterministic rewrite via `nixperf lint -fix`.
+```nix
+{
+  byName = builtins.listToAttrs (builtins.map (x: { name = x.name; value = x.val; }) items);
+  prefixed = lib.mapAttrs' (k: v: { name = "x_${k}"; value = v; }) attrs;
+}
+```
 
-## Related
+## When to ignore / Edge cases
 
-[PERF010](#perf010), [PERF034](#perf034)
+- **Semantic equivalence:** `{ name = k; value = v; }` is 100% identical in value and laziness to `lib.nameValuePair k v`.
+- **Small cold call sites:** Marked `info` because on a 2–3 element one-shot attrset the absolute time saved is microseconds; it matters most inside NixOS module merges, overlay generators, or hot loops over hundreds of entries.
+- If a codebase enforces `lib.nameValuePair` as a style convention, suppress with `# nixperf: ignore[PERF057]` or disable `PERF057` in config.
+
+## See also
+
+[PERF010](#perf010), [PERF034](#perf034), [PERF068](#perf068), [RT016](#rt016)

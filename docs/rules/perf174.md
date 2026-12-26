@@ -1,4 +1,4 @@
-# PERF174: `builtins.attrNames` on a plain static attrset literal allocates an attrset to list known keys {#perf174}
+# PERF174 — `builtins.attrNames` on a plain static attrset literal {#perf174}
 
 | Field | Value |
 | --- | --- |
@@ -6,33 +6,38 @@
 | **Slug** | `static-attr-names-literal` |
 | **Severity** | `info` |
 | **Category** | `memory` |
-| **Auto-Fixable** | Yes |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF174]` |
 
-## Overview
+## Why it hurts
 
-Calling `builtins.attrNames { b = ...; a = ...; }` on a plain non-recursive attrset literal with static keys allocates the attrset and its value thunks just to produce its sorted key list.
+Calling `builtins.attrNames { b = ...; a = ...; }` on a plain, non-recursive attrset literal with statically known keys allocates an entire `Bindings` attrset and thunks for every bound value, then immediately calls `builtins.attrNames` to extract a sorted list of string keys and discards the attrset and all of its values.
 
-## Why this is slow
+- **C++ Nix**: Writing the sorted key list literal `[ "a" "b" ]` directly skips attrset construction, value-thunk allocation, and primop dispatch, cutting **67%–72% of GC allocations** and **98%–100% of thunks and lookups**.
+- **`iets`**: Prevents allocating a dead attrset and its discarded value thunks into bump-allocated worker arenas where they cannot be freed mid-evaluation.
 
-Writing the sorted key list literal `[ "a" "b" ]` directly eliminates **67%–72% of GC allocations** and **98%–100% of thunks and lookups** (preserving laziness in the discarded values).
-
-## Bad
-
-```nix
-builtins.attrNames { b = 1; a = 2; }
-```
-
-## Good
+## Before (slow)
 
 ```nix
-[ "a" "b" ]
+builtins.attrNames {
+  zebra = 1;
+  alpha = 2;
+}
 ```
 
-## How to fix
+## After (fast)
 
-Run `nixperf lint -fix` or write the sorted key list literal directly.
+```nix
+[ "alpha" "zebra" ]
+```
 
-## Related
+## When to ignore / Edge cases
 
-[PERF011](#perf011), [PERF076](#perf076), [PERF139](#perf139)
+- **Laziness preserved**: `builtins.attrNames` never forces the attribute values of an attrset, so replacing `builtins.attrNames { a = throw "unused"; }` with `[ "a" ]` preserves exact Nix laziness semantics.
+- **Matcher scope**: `PERF174` only fires on plain non-`rec`, non-legacy attrset literals with `<= 16` unique static top-level keys (no dynamic `${k}` keys, nested paths like `a.b = 1;`, or `inherit` clauses).
+- **Empty attrset**: `builtins.attrNames { }` always simplifies directly to `[ ]`. Suppress intentional test cases with `# nixperf: ignore[PERF174]`.
+
+## See also
+
+[PERF011](#perf011), [PERF076](#perf076), [PERF139](#perf139), [PERF172](#perf172)

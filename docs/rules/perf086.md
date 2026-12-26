@@ -1,51 +1,51 @@
-# PERF086: `builtins.elem` linearly scans a large static string list (>=12 items) inside a loop {#perf086}
+# PERF086 — `builtins.elem` linearly scans a large static string list (>=12 items) inside a loop {#perf086}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF086` |
-| **Slug** | `elem-large-static-list-in-loop` |
+| **Rule ID** | `PERF086` (`elem-large-static-list-in-loop`) |
 | **Severity** | `warning` |
 | **Category** | `complexity` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix` for direct `filter`/`any`/`all`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF086]` |
 
-## Overview
+## Why it hurts
 
-Calling `builtins.elem x [ "k0" "k1" ... ]` with 12 or more static string literals inside a traversal loop (`filter`, `any`, `all`, `map`, `foldl'`, etc.) performs an $O(m)$ linear scan on every iteration ($O(n \cdot m)$ overall).
+`builtins.elem x list` performs an O(m) linear scan comparing `x` against every element until a match is found. When `list` is a static literal of 12 or more strings evaluated inside `filter`, `any`, `all`, `map`, `concatMap`, or a fold over `n` items, total work becomes O(n * m) string comparisons—and in Nix the list literal inside the lambda body is also re-instantiated per iteration.
 
-## Why this is slow
+Hoisting the static strings once into an attrset `{ "k0" = true; ... }` outside the loop switches membership testing to `set ? ${x}`, which performs an O(log m) binary search over Nix's sorted `Bindings` array (or hash/binary lookup in `iets`) with zero per-iteration list allocations. This eliminates 40%–78% of GC allocations and 27%–35% of thunks on both C++ Nix and `iets`.
 
-Hoisting a static lookup attrset **once outside the loop** turns each lookup into an $O(\log m)$ zero-allocation C++ binary search (`set ? ${x}`):
-- 12-item static list (`n = 500..2000`): **-40.0% to -43.9% GC allocations, -26.9% to -34.8% thunks**.
-- 32-item static list: **-56.6% to -65.5% GC allocations**.
-- 64-item static list: **-71.6% to -78.2% GC allocations**.
-
-Important: **do not inline `{ ... } ? ${x}` inside the lambda** — Nix re-allocates inline attrset literals on every invocation (+23% to +61% allocation regression). Always hoist the attrset into a `let` outside the loop.
-
-## Bad
+## Before (slow)
 
 ```nix
-builtins.filter (x: builtins.elem x [
-  "k0" "k1" "k2" "k3" "k4" "k5"
-  "k6" "k7" "k8" "k9" "k10" "k11"
-]) xs
+builtins.filter (
+  x:
+  builtins.elem x [
+    "c" "cpp" "go" "rust" "zig" "python"
+    "ruby" "perl" "java" "kotlin" "swift" "haskell"
+  ]
+) languages
 ```
 
-## Good
+## After (fast)
 
 ```nix
-(let
-  __nixperfSet = {
-    "k0" = true; "k1" = true; "k2" = true; "k3" = true; "k4" = true; "k5" = true;
-    "k6" = true; "k7" = true; "k8" = true; "k9" = true; "k10" = true; "k11" = true;
+let
+  allowed = {
+    c = true; cpp = true; go = true; rust = true; zig = true; python = true;
+    ruby = true; perl = true; java = true; kotlin = true; swift = true; haskell = true;
   };
-in builtins.filter (x: builtins.isString x && (__nixperfSet ? ${x})) xs)
+in
+builtins.filter (x: builtins.isString x && (allowed ? ${x})) languages
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-For direct `filter`/`any`/`all` predicates, `nixperf lint -fix` safely hoists the lookup attrset into a `let` binding outside the loop and guards with `builtins.isString x` so non-string elements behave identically to `builtins.elem`. When `elem` is nested deeper in a loop body, hoist the attrset manually outside the loop.
+- **Non-string elements**: `builtins.elem` safely returns `false` when `x` is an int, null, or attrset, whereas `set ? ${x}` throws on non-strings unless guarded by `builtins.isString x && ...` (the auto-fixer always includes this guard).
+- **Do NOT inline the attrset inside the lambda**: Placing `{ ... } ? ${x}` inside `(x: ...)` allocates a brand-new attrset on every iteration (see [PERF104](#perf104)); always hoist it to an outer `let`.
+- **Small lists**: For fewer than 12 items, linear `builtins.elem` is already fast in C++/Rust and not flagged.
+- Suppress with `# nixperf: ignore[PERF086]`.
 
-## Related
+## See also
 
-[PERF005](#perf005), [PERF009](#perf009), [PERF074](#perf074)
+[PERF005](#perf005), [PERF009](#perf009), [PERF074](#perf074), [PERF104](#perf104), [RT014](#rt014)

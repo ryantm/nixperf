@@ -6,47 +6,56 @@
 | **Slug** | `mkderivation-rec` |
 | **Severity** | `info` |
 | **Category** | `nixpkgs` |
-| **Auto-Fixable** | No (manual refactor) |
+| **Auto-fixable** | No (manual refactor) |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF022]` |
 
-## Overview
+## Why it hurts
 
-Using `rec { ... }` with `mkDerivation` allocates recursive closure environments and prevents `overrideAttrs` from updating dependent attributes cleanly.
+Passing `rec { ... }` to `stdenv.mkDerivation` (or `buildPythonPackage`, `buildGoModule`, etc.) creates an eager recursive lexical scope that locks sibling references to pre-override values:
 
-## Why this is slow
+- **C++ Nix**: Allocates an extra recursive `Env` frame (`envs.bytes`, [RT016](#rt016)) closing over every derivation attribute, and forces overrides via `overrideAttrs` to duplicate/re-specify dependent attributes (`src`, `cmakeFlags`, `meta.changelog`) because `rec` captured the old `version` statically.
+- **`iets`**: Allocates the same unnecessary recursive `Env` frame and thunk wrappers in worker bump arenas across thousands of package derivations.
 
-With `rec`, attributes like `src` capture the pre-override `version` statically inside a recursive `Env`. Using `finalAttrs: { ... }` lets `mkDerivation` resolve overrides cleanly through a single fixed-point without extra `rec` frames.
+The single most frequent advisory pattern in `nixpkgs` (7,682 hits across 45,995 files, led by `buildPythonPackage` and `stdenv.mkDerivation`; kept at `info` severity).
 
-**Evaluation impact:** Extra recursive `Env` overhead and broken/redundant re-evaluation on `overrideAttrs`.
-
-## Bad
+## Before (slow)
 
 ```nix
 stdenv.mkDerivation rec {
   pname = "foo";
-  version = "1.0";
-  src = fetchFromGitHub { rev = "v${version}"; };
+  version = "1.0.0";
+
+  src = fetchFromGitHub {
+    owner = "example";
+    repo = pname;
+    rev = "v${version}";
+    hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+  };
 }
 ```
 
-## Good
+## After (fast)
 
 ```nix
 stdenv.mkDerivation (finalAttrs: {
   pname = "foo";
-  version = "1.0";
-  src = fetchFromGitHub { rev = "v${finalAttrs.version}"; };
+  version = "1.0.0";
+
+  src = fetchFromGitHub {
+    owner = "example";
+    repo = finalAttrs.pname;
+    rev = "v${finalAttrs.version}";
+    hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+  };
 })
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Convert `stdenv.mkDerivation rec { ... }` to `stdenv.mkDerivation (finalAttrs: { ... })` and reference `finalAttrs.version`, `finalAttrs.pname`, etc.
+- **Builders without `finalAttrs` support**: Some older or custom wrapper builders do not yet accept a function argument (`finalAttrs: { ... }`); check the builder's definition or use a `let` binding for shared constants (`version`, `pname`) instead of `rec`.
+- **Advisory priority**: Keep refactoring focused on actively edited derivations or hot package sets; suppress legacy packages with `# nixperf: ignore[PERF022]`.
 
-## Caveats
+## See also
 
-Older custom derivation builders that do not support the function-argument `finalAttrs:` protocol still require `let` or `rec`.
-
-## Related
-
-[PERF019](#perf019)
+[RT016](#rt016), [PERF019](#perf019)

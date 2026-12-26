@@ -1,38 +1,38 @@
-# PERF105: Chained binary string `+` allocates quadratic copies and re-parses string context at each `+` {#perf105}
+# PERF105 — Chained binary string `+` allocates quadratic copies and re-parses string context at each `+` {#perf105}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF105` |
-| **Slug** | `chained-string-plus` |
+| **Rule ID** | `PERF105` (`chained-string-plus`) |
 | **Severity** | `info` |
 | **Category** | `memory` |
-| **Auto-Fixable** | No |
+| **Auto-fixable** | No |
+| **Evaluator impact** | `iets-amplified` |
 | **Suppress** | `# nixperf: ignore[PERF105]` |
 
-## Overview
+## Why it hurts
 
-In C++ Nix's parser (`src/libexpr/parser/parser.y`), binary string concatenation `a + b + c + d` is **not** flattened — it creates `k - 1` nested two-element `ExprConcatStrings` nodes. In contrast, a single interpolated string `"${a}${b}${c}${d}"` is parsed as one flat `ExprConcatStrings` node.
+Unlike string interpolation `"${a}/${b}/${c}"`—which Nix's parser flattens into a **single** multi-part `ExprConcatStrings` node that builds the result in one pass—chained binary `+` operators (`a + "/" + b + "/" + c + "/" + d`) parse into a left-nested tree of binary `ExprConcatStrings` nodes. Evaluating a chain of `k` `+` operators allocates `k` intermediate strings, copies the growing prefix O(k^2) bytes, and merges `NixStringContext` sets at every single `+` step.
 
-## Why this is slow
+In C++ Nix, this causes 22%–90% extra Boehm GC allocations (worst when concatenating strings carrying store-path contexts like derivation paths). In `iets`, the impact is amplified because every intermediate string buffer stays permanently allocated inside the worker's bump arena until evaluation ends.
 
-Evaluating `s1 + s2 + ... + sK` copies the growing prefix into `K - 1` intermediate `StringData` buffers (quadratic prefix copying) and re-parses and re-serializes `NixStringContext` into a `std::set` at every `+` operator. Combining into a single interpolated string reduces GC allocations by **22%–90%** across `n = 50..2000` (and more when strings carry store-path context).
-
-## Bad
+## Before (slow)
 
 ```nix
-"a/" + s + "/b/" + t + "/c"
+"prefix-" + a + "-" + b + "-" + c + "-suffix"
 ```
 
-## Good
+## After (fast)
 
 ```nix
-"a/${s}/b/${t}/c"
+"prefix-${a}-${b}-${c}-suffix"
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Combine chained string `+` expressions into a single interpolated string `"..."` or indented string `''...''`. Note: do **not** convert path concatenations like `./dir + "/sub"` to `"${./dir}/sub"`, as path interpolation copies `./dir` into `/nix/store` (see [PERF080](#perf080)).
+- **NEVER convert path concatenation (`./dir + "/sub"`) to `"${./dir}/sub"`**: Adding a string to a Nix path literal (`./dir + "/file"`) produces a pure path value without touching `/nix/store`, whereas interpolating `"${./dir}/file"` copies the entire `./dir` tree into `/nix/store` (see [PERF080](#perf080)). `PERF105` automatically skips chains containing path literals.
+- **Readability on multi-line build scripts**: For multi-line shell scripts or config files, indented strings `''...''` with `${...}` interpolation are both faster and cleaner than chaining `+ "\n" +`.
+- **Short 1–2 `+` expressions**: Chains with fewer than 3 `+` operators are not flagged. Suppress with `# nixperf: ignore[PERF105]`.
 
-## Related
+## See also
 
-[PERF003](#perf003), [PERF080](#perf080), [PERF099](#perf099)
+[PERF003](#perf003), [PERF080](#perf080), [PERF099](#perf099), [RT023](#rt023), [RT031](#rt031)

@@ -1,38 +1,45 @@
-# PERF117: `lib.getAttrs` with a static literal list runs pure-Nix `genAttrs`/`listToAttrs` instead of `inherit` {#perf117}
+# PERF117 — `lib.getAttrs` with a static literal list runs pure-Nix `genAttrs`/`listToAttrs` instead of `inherit` {#perf117}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF117` |
-| **Slug** | `get-attrs-static-list` |
+| **Rule ID** | `PERF117` (`get-attrs-static-list`) |
 | **Severity** | `warning` |
 | **Category** | `evaluation` |
-| **Auto-Fixable** | Yes |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF117]` |
 
-## Overview
+## Why it hurts
 
-`lib.getAttrs names attrs` is implemented in pure Nix as `lib.genAttrs names (name: attrs.${name})`, which allocates a list of `{ name; value; }` attrsets, performs dynamic lookups, and calls `builtins.listToAttrs`.
+In Nixpkgs `lib/attrsets.nix`, `lib.getAttrs names attrs` is defined in pure Nix as `genAttrs names (name: attrs.${name})`. Passing a static literal list like `lib.getAttrs [ "name" "version" "src" ] drv` allocates the string list, runs `builtins.map` to build N `{ name; value; }` attrsets with dynamic `attrs.${name}` thunks, and then runs `builtins.listToAttrs` to re-sort and construct the final attrset.
 
-## Why this is slow
+By contrast, `{ inherit (drv) name version src; }` is compiled directly into a single static `ExprAttrs` literal whose keys are sorted once at parse time and whose `drv` reference is shared via one `Env` frame—saving 72%–94% GC allocations, ~40% thunks, 82% `Env` frames, and 91% function calls in C++ Nix, and eliminating all intermediate `{ name; value; }` allocations in `iets`.
 
-When `names` is a static literal list of strings (`[ "a" "b" "c" ]`), native Nix `{ inherit (attrs) a b c; }` constructs the exact same attribute set in C++ with **72%–94% fewer GC allocations**, **40% fewer thunks**, **82% fewer `Env` frames**, and **91% fewer function calls**.
-
-## Bad
+## Before (slow)
 
 ```nix
-lib.getAttrs [ "name" "version" "src" ] drv
+lib.getAttrs [ "pname" "version" "src" "meta" ] drv
 ```
 
-## Good
+## After (fast)
 
 ```nix
-{ inherit (drv) name version src; }
+{
+  inherit (drv)
+    pname
+    version
+    src
+    meta
+    ;
+}
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Replace `lib.getAttrs [ "a" "b" ] s` with `{ inherit (s) a b; }`. Run `nixperf lint -fix` to apply automatically.
+- **Duplicate keys in list**: If a static list repeats a key name, `{ inherit (s) a a; }` would be a duplicate-attribute syntax error; `PERF117` automatically skips lists containing duplicate names.
+- **Dynamic or shared key lists**: When `names` is a variable or reused across multiple call sites, `lib.getAttrs names s` (or `builtins.intersectAttrs`) is appropriate and not flagged.
+- **Single-attribute inherit inside loops**: Note that for a *single* attribute inside a loop (`lib.getAttrs [ "a" ] s`), `{ a = s.a; }` avoids even the `inherit` frame (see [PERF095](#perf095)). Suppress with `# nixperf: ignore[PERF117]`.
 
-## Related
+## See also
 
-[PERF045](#perf045), [PERF035](#perf035)
+[PERF035](#perf035), [PERF045](#perf045), [PERF095](#perf095), [RT014](#rt014), [RT016](#rt016)

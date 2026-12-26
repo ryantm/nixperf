@@ -6,39 +6,42 @@
 | **Slug** | `length-filter-check` |
 | **Severity** | `warning` |
 | **Category** | `evaluation` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `iets-amplified` |
 | **Suppress** | `# nixperf: ignore[PERF006]` |
 
-## Overview
+## Why it hurts
 
-Checking `builtins.length (builtins.filter pred xs) == 0` (or `> 0`, `!= 0`, `filter pred xs == []`) evaluates `pred` on every element and allocates a filtered list.
+Expressions like `builtins.length (builtins.filter pred xs) > 0`, `!= 0`, `== 0`, or `builtins.filter pred xs == [ ]` force `builtins.filter` to evaluate `pred` on *every* element of `xs` and allocate a new contiguous list containing all matches before discarding it:
 
-## Why this is slow
+- **C++ Nix**: Pays `O(n)` predicate evaluations plus temporary list allocation and Boehm GC pressure, even when element `0` already satisfies `pred`.
+- **`iets`**: The discarded filtered list and every unnecessary predicate thunk remain permanently allocated in the bump arena ([RT031](#rt031)) instead of short-circuiting in `O(1)` best-case time and zero list allocations via `builtins.any`.
 
-`builtins.filter` must test every element of `xs` and allocate a new list of matching elements before `length` or `== []` can inspect it. `builtins.any` stops immediately on the first matching element and allocates no list.
+Observed across 6 sites in `nixpkgs` (100% sampled precision; all auto-fixes parse cleanly).
 
-**Evaluation impact:** Unnecessary O(n) predicate evaluations and intermediate list allocations instead of O(1) best-case short-circuiting.
-
-## Bad
-
-```nix
-builtins.length (builtins.filter (x: x > 10) xs) > 0
-```
-
-## Good
+## Before (slow)
 
 ```nix
-builtins.any (x: x > 10) xs
+# Evaluates `pred` on every element and allocates a throwaway filtered list
+builtins.length (builtins.filter (x: x.enable) services) > 0
+
+builtins.filter (x: x.enable) services == [ ]
 ```
 
-## How to fix
+## After (fast)
 
-Replace `length (filter pred xs) > 0` / `!= 0` / `filter pred xs != []` with `builtins.any pred xs`, and `== 0` / `== []` with `!(builtins.any pred xs)`. Safe deterministic rewrite via `nixperf lint -fix`.
+```nix
+# Stops on the first match with zero list allocation
+builtins.any (x: x.enable) services
 
-## Caveats
+!(builtins.any (x: x.enable) services)
+```
 
-None for pure boolean predicates; note that `builtins.any` will not force elements after the first match, which is strictly lazier.
+## When to ignore / Edge cases
 
-## Related
+- **Strictness difference**: `builtins.any` is strictly lazier than `filter` — it never evaluates elements after the first `true`. If a later element would `throw` or fail a type check that `filter` previously surfaced eagerly, `any` will not trigger it once an earlier match succeeds.
+- **Reused filtered list**: If you actually need the filtered elements later in the same scope, bind `let matches = builtins.filter pred xs; in ...` once rather than calling both `any` and `filter`. Suppress intentional cases with `# nixperf: ignore[PERF006]`.
 
-[PERF007](#perf007), [PERF028](#perf028)
+## See also
+
+[RT031](#rt031), [PERF007](#perf007), [PERF028](#perf028), [PERF036](#perf036), [PERF037](#perf037), [PERF051](#perf051)

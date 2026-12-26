@@ -1,39 +1,43 @@
-# PERF096: Chained `//` updates of adjacent plain attrset literals allocate intermediate attrsets {#perf096}
+# PERF096 — Chained `//` updates of adjacent plain attrset literals allocate intermediate attrsets {#perf096}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF096` |
-| **Slug** | `chained-literal-attrset-update` |
+| **Rule ID** | `PERF096` (`chained-literal-attrset-update`) |
 | **Severity** | `warning` |
 | **Category** | `memory` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `iets-amplified` |
 | **Suppress** | `# nixperf: ignore[PERF096]` |
 
-## Overview
+## Why it hurts
 
-Chaining `//` across adjacent plain non-recursive attrset literals with disjoint static keys (`base // { a = 1; } // { b = 2; }` or `{ a = 1; } // { b = 2; }`) constructs intermediate attrsets and copies existing bindings at every `//` step.
+Because `//` is left-associative, `base // { a = 1; } // { b = 2; }` evaluates `(base // { a = 1; })`, allocating a full intermediate `Bindings` array and copying every binding from `base` plus `a`, and then immediately evaluates `... // { b = 2; }`, allocating a second full `Bindings` array and copying everything again. Even without `base`, `{ a = 1; } // { b = 2; } // { c = 3; }` allocates and merges every intermediate literal attrset at runtime instead of constructing one sorted attrset directly.
 
-## Why this is slow
+In C++ Nix, merging adjacent disjoint literals into one `{ a = 1; b = 2; }` eliminates 15%–38% of GC allocations and `nrOpUpdateValuesCopied`. In `iets`, the savings are amplified because bump-allocated worker arenas never reclaim dead intermediate attrsets during evaluation, so every eliminated `//` step permanently reduces peak RSS.
 
-Each `//` allocates a new sorted binding array and copies all entries from its left-hand operand. Merging adjacent disjoint attrset literals cuts both attrset allocations and `nrOpUpdateValuesCopied`:
-- Benchmarked across `n = 50..2000` (`base // { a = 1; } // { b = 2; } // { c = 3; }` → `base // { a = 1; b = 2; c = 3; }`): **-15.2% to -38.3% GC Alloc**.
-
-## Bad
+## Before (slow)
 
 ```nix
-base // { a = 1; } // { b = 2; } // { c = 3; }
+base // { enable = true; } // { port = 8080; } // { host = "127.0.0.1"; }
 ```
 
-## Good
+## After (fast)
 
 ```nix
-base // { a = 1; b = 2; c = 3; }
+base // {
+  enable = true;
+  port = 8080;
+  host = "127.0.0.1";
+}
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Combine adjacent disjoint plain attrset literals into a single attrset literal. Safe deterministic auto-fix via `nixperf lint -fix` (never merges when keys overlap or when `rec`/`inherit`/dynamic keys are present).
+- **Duplicate keys**: If two adjacent literals define the same key (`{ a = 1; } // { a = 2; }`), merging them directly into `{ a = 1; a = 2; }` is a Nix syntax error; `PERF096` only merges plain non-recursive literals with provably disjoint single-segment static keys.
+- **Comments between operands**: Check the diff after `nixperf lint -fix` if inline comments separate the chained attrset literals.
+- **Conditional `optionalAttrs`**: Chained `lib.optionalAttrs` updates are handled separately by [PERF149](#perf149).
+- Suppress with `# nixperf: ignore[PERF096]`.
 
-## Related
+## See also
 
-[PERF002](#perf002), [PERF061](#perf061), [PERF084](#perf084)
+[PERF002](#perf002), [PERF061](#perf061), [PERF084](#perf084), [PERF149](#perf149), [RT001](#rt001), [RT031](#rt031)

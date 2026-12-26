@@ -1,29 +1,40 @@
-# PERF183: `filter-attrs-key-only-of-map-attrs` {#perf183}
+# PERF183 — Key-only `lib.filterAttrs` wrapping `builtins.mapAttrs` {#perf183}
 
-- **Severity**: `warning`
-- **Category**: `memory`
-- **Auto-fix**: Yes (`nixperf lint -fix`)
+| Field | Value |
+| --- | --- |
+| **Rule ID** | `PERF183` |
+| **Slug** | `filter-attrs-key-only-of-map-attrs` |
+| **Severity** | `warning` |
+| **Category** | `memory` |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `iets-amplified` |
+| **Suppress** | `# nixperf: ignore[PERF183]` |
 
-## Problem
+## Why it hurts
 
-Wrapping `builtins.mapAttrs` inside a key-only `lib.filterAttrs (k: _: pred) (builtins.mapAttrs f s)` maps every attribute in `s` first—allocating an intermediate attrset and a closure thunk for every entry—and then immediately discards every entry whose key fails `pred`. Because `mapAttrs` preserves all attribute names and the predicate never inspects values, filtering first is semantically identical and avoids allocating mapped thunks for discarded keys.
+Wrapping `builtins.mapAttrs` inside a key-only `lib.filterAttrs (k: _: pred) (builtins.mapAttrs f s)` applies `mapAttrs` to *every* key in `s` first — allocating a full-size intermediate `Bindings` attrset and a closure thunk for every entry — and then immediately discards all entries whose key fails `pred`. Because `builtins.mapAttrs` never adds, removes, or renames keys and `pred` does not inspect values, filtering before mapping is algebraically identical and avoids allocating mapped thunks for dropped keys.
+
+- **C++ Nix**: Pushing the key-only filter inside `builtins.mapAttrs` saves **4%–12% of GC allocations** even at moderate selectivities, and scales dramatically higher when `pred` drops most keys (e.g., filtering a large package set down to a handful of entries) or when `f` builds heavy closures.
+- **`iets` (amplified)**: In `iets`, the oversized intermediate attrset and every discarded mapped thunk remain permanently allocated in bump-allocated worker arenas; filtering first eliminates those dead arena allocations ([RT031](#rt031)).
+
+## Before (slow)
 
 ```nix
-# Slow: allocates mapped attrset entries for keys that will be discarded
-lib.filterAttrs (k: _: k != "default") (builtins.mapAttrs (k: v: mkPkg k v) inputs)
+lib.filterAttrs (k: _: k != "default") (builtins.mapAttrs (k: v: mkPackage k v) inputs)
 ```
 
-## Fix
-
-Push the key-only `filterAttrs` inside `builtins.mapAttrs`:
+## After (fast)
 
 ```nix
-# Fast: filters keys first so mapAttrs only runs on surviving entries
-builtins.mapAttrs (k: v: mkPkg k v) (lib.filterAttrs (k: _: k != "default") inputs)
+builtins.mapAttrs (k: v: mkPackage k v) (lib.filterAttrs (k: _: k != "default") inputs)
 ```
 
-## Benchmark Evidence
+## When to ignore / Edge cases
 
-Measured with `NIX_SHOW_STATS=1 NIX_COUNT_CALLS=1` subtracting pre-forced input baselines across $n \in \{50, 500, 2000\}$:
+- **Single-key exclusion**: If the predicate simply excludes fixed keys (`k != "default"`), go one step further and replace `lib.filterAttrs` with native C++ `builtins.removeAttrs inputs [ "default" ]` ([PERF031](#perf031)) — zero pure-Nix filtering at all!
+- **Value-dependent predicates**: If `filterAttrs` inspects the mapped value `v`, you cannot reorder the filter before `mapAttrs`; `PERF183` only triggers when `v` is unused in the predicate.
+- **High pass-through ratio**: If `pred` keeps nearly 100% of keys, both orders allocate roughly the same surviving thunks, though filtering first still never regresses. Suppress with `# nixperf: ignore[PERF183]`.
 
-- **GC Allocations**: `-3.9%` to `-11.9%` (scales higher as the filtered-out ratio grows, with 0% regression even at low filter ratios)
+## See also
+
+[PERF031](#perf031), [PERF171](#perf171), [PERF181](#perf181), [PERF184](#perf184), [RT031](#rt031)

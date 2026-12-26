@@ -874,3 +874,161 @@ func TestCLIWave8IntegratedEngines(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIWave11OptimizeHTMLDuelArgsAndStaticInterproc(t *testing.T) {
+	// 1. expandExtraArgs supports both space-separated flag strings and repeatable flags (plus quotes).
+	gotSingle := expandExtraArgs([]string{"--lint absolute-path-in-drv=off"})
+	if len(gotSingle) != 2 || gotSingle[0] != "--lint" || gotSingle[1] != "absolute-path-in-drv=off" {
+		t.Fatalf("expandExtraArgs single string = %#v", gotSingle)
+	}
+	gotRepeat := expandExtraArgs([]string{"--option warn-dirty false", "--argstr msg 'hello world'", "--impure"})
+	wantRepeat := []string{"--option", "warn-dirty", "false", "--argstr", "msg", "hello world", "--impure"}
+	if strings.Join(gotRepeat, "|") != strings.Join(wantRepeat, "|") {
+		t.Fatalf("expandExtraArgs repeatable = %#v, want %#v", gotRepeat, wantRepeat)
+	}
+
+	// extractModeFlag respects -nix-args and -iets-args as known value flags.
+	if ok, _, _ := extractModeFlag([]string{"-iets-args", "-duel"}, "duel", nil); ok {
+		t.Fatal("expected -duel after -iets-args to be treated as flag value, not mode flag")
+	}
+	if ok, _, rest := extractModeFlag([]string{"-duel", "-nix-args", "--option warn-dirty false", "-iets-args", "--lint absolute-path-in-drv=off", "-expr", "1 + 1"}, "duel", nil); !ok || len(rest) != 6 {
+		t.Fatalf("extractModeFlag duel with extra args: ok=%v rest=%#v", ok, rest)
+	}
+
+	// 2. Whole-repo inter-procedural complexity -static (cross-file O(N^3) + NixOS static findings; offline).
+	repoDir := t.TempDir()
+	aSrc := `{
+  quad = xs: builtins.foldl' (acc: x: acc ++ [ x ]) [] xs;
+}
+`
+	bSrc := `let
+  a = import ./a.nix;
+in
+{
+  runQuad = groups: map (g: a.quad g) groups;
+}
+`
+	modSrc := `{ config, lib, pkgs, ... }:
+{
+  options.services.demo.enable = lib.mkEnableOption "demo";
+  config = lib.optionalAttrs config.services.demo.enable {
+    environment.systemPackages = [ pkgs.hello ];
+  };
+}
+`
+	for name, content := range map[string]string{"a.nix": aSrc, "b.nix": bSrc, "mod.nix": modSrc} {
+		if err := os.WriteFile(filepath.Join(repoDir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	code, staticJSON := captureStdout(t, func() int {
+		return run([]string{"complexity", "-static", "-format", "json", "-fail-superlinear", repoDir})
+	})
+	if code != 1 {
+		t.Fatalf("expected complexity -static -fail-superlinear exit 1, got %d\n%s", code, staticJSON)
+	}
+	var staticRep struct {
+		Findings []struct {
+			Kind         string   `json:"kind"`
+			BigO         string   `json:"big_o"`
+			FunctionName string   `json:"function_name"`
+			CallChain    []string `json:"call_chain"`
+		} `json:"findings"`
+	}
+	if err := json.Unmarshal([]byte(staticJSON), &staticRep); err != nil {
+		t.Fatalf("invalid complexity -static json: %v\n%s", err, staticJSON)
+	}
+	foundCrossFile := false
+	foundNixOS := false
+	for _, f := range staticRep.Findings {
+		if f.Kind == "cross_file_superlinear" && f.BigO == "O(N^3)" && f.FunctionName == "runQuad" {
+			foundCrossFile = true
+		}
+		if f.Kind == "nixos_unconditional_eval" {
+			foundNixOS = true
+		}
+	}
+	if !foundCrossFile {
+		t.Fatalf("expected cross_file_superlinear O(N^3) finding for runQuad, got: %+v", staticRep.Findings)
+	}
+	if !foundNixOS {
+		t.Fatalf("expected nixos_unconditional_eval finding for mod.nix, got: %+v", staticRep.Findings)
+	}
+
+	code, staticLLM := captureStdout(t, func() int {
+		return run([]string{"complexity", "-static", "-format", "llm", repoDir})
+	})
+	if code != 0 || !strings.Contains(staticLLM, "cross_file_superlinear") || !strings.Contains(staticLLM, "nixos_unconditional_eval") {
+		t.Fatalf("complexity -static llm missing expected sections: code=%d out=\n%s", code, staticLLM)
+	}
+
+	// 3. Live optimize -format html (Executive Performance Studio; guarded on nix).
+	if _, err := exec.LookPath("nix"); err == nil {
+		tmp := t.TempDir()
+		slowFile := filepath.Join(tmp, "slow.nix")
+		src := `let xs = builtins.genList (i: i) 40; in builtins.foldl' (acc: x: acc ++ [ (x + 1) ]) [ ] xs`
+		if err := os.WriteFile(slowFile, []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		htmlOut := filepath.Join(tmp, "studio.html")
+		if code := run([]string{"optimize", "-format", "html", "-out", htmlOut, "-file", slowFile}); code != 0 {
+			t.Fatalf("optimize -format html -out exited %d", code)
+		}
+		raw, err := os.ReadFile(htmlOut)
+		if err != nil {
+			t.Fatalf("read optimize html: %v", err)
+		}
+		htmlStr := string(raw)
+		for _, want := range []string{"<!DOCTYPE html>", "Executive Overview", "Lint &amp; Fixes"} {
+			if !strings.Contains(htmlStr, want) {
+				t.Fatalf("optimize -format html missing %q (len=%d)", want, len(htmlStr))
+			}
+		}
+
+		// Also verify stdout output when -out is omitted.
+		code, stdoutHTML := captureStdout(t, func() int {
+			return run([]string{"optimize", "-format", "html", "-file", slowFile})
+		})
+		if code != 0 || !strings.Contains(stdoutHTML, "<!DOCTYPE html>") {
+			t.Fatalf("optimize -format html stdout: code=%d len=%d", code, len(stdoutHTML))
+		}
+	}
+
+	// 4. Live duel / compare -duel with -nix-args, -iets-args, and non-zero exit on EvalFailed.
+	if _, err := exec.LookPath("nix"); err == nil {
+		if _, err := exec.LookPath("iets"); err == nil {
+			code, duelJSON := captureStdout(t, func() int {
+				return run([]string{
+					"compare", "-duel",
+					"-runs", "1",
+					"-format", "json",
+					"-nix-args", "--option warn-dirty false",
+					"-iets-args", "--lint absolute-path-in-drv=off",
+					"-expr", "1 + 1",
+				})
+			})
+			if code != 0 {
+				t.Fatalf("compare -duel with -nix-args/-iets-args exited %d\n%s", code, duelJSON)
+			}
+			var duelObj map[string]any
+			if err := json.Unmarshal([]byte(duelJSON), &duelObj); err != nil {
+				t.Fatalf("invalid duel json: %v\n%s", err, duelJSON)
+			}
+			if eq, _ := duelObj["output_equivalent"].(bool); !eq {
+				t.Fatalf("expected output_equivalent=true, got %#v", duelObj["output_equivalent"])
+			}
+
+			// EvalFailed must print the formatted report (including stderr) AND exit 1.
+			code, failLLM := captureStdout(t, func() int {
+				return run([]string{"duel", "-runs", "1", "-format", "llm", "-expr", `throw "wave11-boom"`})
+			})
+			if code != 1 {
+				t.Fatalf("expected duel EvalFailed exit 1, got %d\n%s", code, failLLM)
+			}
+			if !strings.Contains(failLLM, "wave11-boom") || !strings.Contains(failLLM, "Evaluator Failure") {
+				t.Fatalf("expected stderr and Evaluator Failure banner in duel report, got:\n%s", failLLM)
+			}
+		}
+	}
+}

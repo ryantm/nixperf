@@ -1,38 +1,42 @@
-# PERF089: `runCommand` spawns a full `stdenv` builder sandbox for a trivial static file or symlink {#perf089}
+# PERF089 — `runCommand` spawns a full `stdenv` builder sandbox for a trivial static file or symlink {#perf089}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF089` |
-| **Slug** | `heavy-builder-for-static-file` |
+| **Rule ID** | `PERF089` (`heavy-builder-for-static-file`) |
 | **Severity** | `info` |
 | **Category** | `build` |
-| **Auto-Fixable** | No |
+| **Auto-fixable** | No |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF089]` |
 
-## Overview
+## Why it hurts
 
-Using `pkgs.runCommand` or `pkgs.runCommandLocal` solely to run `echo ... > $out`, `printf ... > $out`, a plain `cat <<EOF > $out` heredoc, or a single `ln -s ... $out` spawns a full `stdenv` builder sandbox and shell setup for work that Nix can do much more cheaply.
+`pkgs.runCommand` (as opposed to `pkgs.writeText`, `pkgs.linkFarm`, or `builtins.toFile`) instantiates a full `stdenv` derivation and spawns a Linux/macOS build sandbox, `/bin/sh` process, and stdenv setup hook just to execute a one-line `echo ... > $out`, `printf ... > $out`, simple `cat <<EOF > $out` heredoc, or `ln -s ... $out`.
 
-## Why this is slow
+At evaluation time, `runCommand` forces the heavier `stdenv` closure into `derivationStrict` in both C++ Nix and `iets` (and increases `derivationStrict` instantiation overhead). At build time, spawning a sandboxed bash builder for trivial files adds tens to hundreds of milliseconds of fork/sandbox latency per derivation—especially noticeable in NixOS system builds with dozens of generated config files.
 
-Every `runCommand` derivation initializes a build sandbox, sets up `stdenv` environment hooks, executes bash, and records a separate derivation build. Dedicated helpers like `pkgs.writeText`, `pkgs.writeTextFile`, `pkgs.linkFarm`, or `builtins.toFile` avoid unnecessary shell/sandbox overhead.
-
-## Bad
+## Before (slow)
 
 ```nix
-pkgs.runCommand "config" { } "echo 'port=8080' > $out"
+pkgs.runCommand "motd" { } ''
+  echo "Welcome" > $out
+''
 ```
 
-## Good
+## After (fast)
 
 ```nix
-pkgs.writeText "config" "port=8080\n"
+pkgs.writeText "motd" ''
+  Welcome
+''
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Use `pkgs.writeText` / `pkgs.writeTextFile` for static text files (or `builtins.toFile` when there are no store-path references), and `pkgs.linkFarm` or `pkgs.runCommandNoCC` for simple symlinks.
+- **Store references vs `builtins.toFile`**: `pkgs.writeText` supports store-path references (string context) via `passAsFile` and `stdenvNoCC`; `builtins.toFile` avoids a build derivation completely during evaluation, **but** forbids store-path references in the content.
+- **Symlinks & directories**: For symlinks, prefer `pkgs.linkFarm` (or `pkgs.runCommandLocal` / `pkgs.runCommandNoCC` when a single raw symlink output is required).
+- **Shell expansion**: If the command deliberately relies on runtime shell variables or `nativeBuildInputs` rather than static text, `runCommandLocal` or `runCommand` is appropriate; suppress with `# nixperf: ignore[PERF089]`.
 
-## Related
+## See also
 
-[PERF090](#perf090), [PERF091](#perf091)
+[PERF090](#perf090), [PERF091](#perf091), [PERF123](#perf123), [RT021](#rt021)

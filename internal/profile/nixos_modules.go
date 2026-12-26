@@ -574,7 +574,7 @@ func findDeepestModuleFile(frames []string, scopeByNorm map[string]string) (stri
 	// Pass 1: prefer concrete module files (NixOS/HM/darwin modules or user .nix files outside core lib/).
 	for i := len(frames) - 1; i >= 0; i-- {
 		file, _ := splitDisplayFrame(frames[i])
-		if file == "" || file == "<expr>" || strings.HasPrefix(file, "primop") || strings.HasPrefix(file, "<root>") {
+		if file == "" || file == "<expr>" || strings.HasPrefix(file, "primop") || strings.HasPrefix(file, "<root>") || isRuntimePseudoPath(file) {
 			continue
 		}
 		if isCoreNixpkgsLibFile(file) {
@@ -583,6 +583,9 @@ func findDeepestModuleFile(frames []string, scopeByNorm map[string]string) (stri
 		sc := scopeByNorm[file]
 		if sc == "" {
 			sc = inferFrameScope(frames[i])
+		}
+		if sc == "runtime" || sc == "internal" {
+			continue
 		}
 		if isSystemModuleTreePath(file) || sc == "user" || strings.Contains(file, "/modules/") {
 			return file, sc
@@ -634,6 +637,7 @@ func isCoreNixpkgsLibFile(file string) bool {
 	if strings.Contains(low, "nixpkgs/lib/") ||
 		strings.Contains(low, "<nixpkgs>/lib/") ||
 		strings.Contains(low, "<source>/lib/") ||
+		(strings.Contains(low, "nixpkgs") && strings.Contains(low, "»/lib/")) ||
 		strings.HasPrefix(low, "lib/") {
 		// Check if it's a known nixpkgs lib helper file rather than a user module directory.
 		for _, helper := range []string{
@@ -694,6 +698,9 @@ func parseDisplayParts(display string) (file string, line int, col int, name str
 			}
 		}
 	}
+	if isRuntimePseudoPath(display) {
+		return "", 0, 0, display
+	}
 	return display, 0, 0, ""
 }
 
@@ -720,7 +727,41 @@ var (
 	reNixAttrAssignLHS = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_-]*(?:\.(?:[A-Za-z_][A-Za-z0-9_-]*|"[^"]+"))*)\s*=([^=]|$)`)
 	// Matches known top-level NixOS / Home Manager / nix-darwin option paths in snippets.
 	reKnownOptionPath = regexp.MustCompile(`\b((?:services|systemd|environment|networking|boot|programs|security|users|hardware|virtualisation|nix|nixpkgs|system|fileSystems|swapDevices|console|i18n|time|fonts|sound|powerManagement|documentation|xdg|home|wayland|xserver|qt|gtk|targets|launchd|homebrew)\.[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)*)`)
+	// Matches Nix error-context frames such as `while evaluating the option 'services.openssh.enable':`
+	// or `primop addErrorContext:while evaluating the option `systemd.services.foo':`.
+	reEvalOptionCtx = regexp.MustCompile(`while evaluating the option [` + "`'\"" + `]([^` + "`'\"" + `]+)[` + "`'\"" + `]`)
+	// Fallback match for addErrorContext frames mentioning `option '<dotted.path>'`.
+	reAddErrCtxOption = regexp.MustCompile(`addErrorContext.*\boption\s+[` + "`'\"" + `]([A-Za-z_][A-Za-z0-9_"-]*\.[A-Za-z0-9_."-]+)[` + "`'\"" + `]`)
 )
+
+// noisyBareOptionNames are generic single-word submodule/attrset field names that should
+// never be reported as top-level NixOS options unless qualified with a dotted prefix.
+var noisyBareOptionNames = map[string]bool{
+	"type":        true,
+	"gid":         true,
+	"uid":         true,
+	"text":        true,
+	"user":        true,
+	"group":       true,
+	"name":        true,
+	"value":       true,
+	"enable":      true,
+	"package":     true,
+	"source":      true,
+	"target":      true,
+	"mode":        true,
+	"default":     true,
+	"description": true,
+	"example":     true,
+	"script":      true,
+	"command":     true,
+	"settings":    true,
+	"extraConfig": true,
+	"path":        true,
+	"args":        true,
+	"deps":        true,
+	"data":        true,
+}
 
 var knownOptionNamespaces = map[string]bool{
 	"services":        true,
@@ -844,7 +885,18 @@ func extractTopNixOSOptions(
 	}
 
 	resolveDiskPath := func(normFile string) string {
-		if normFile == "" || normFile == "<expr>" || strings.HasPrefix(normFile, "«") || strings.HasPrefix(normFile, "primop") {
+		if normFile == "" || normFile == "<expr>" || strings.HasPrefix(normFile, "primop") || isRuntimePseudoPath(normFile) {
+			return ""
+		}
+		if strings.HasPrefix(normFile, "«path:") {
+			if end := strings.Index(normFile, "»/"); end > 0 {
+				localRoot := normFile[len("«path:"):end]
+				subPath := normFile[end+len("»/"):]
+				return filepath.Join(localRoot, subPath)
+			}
+			return ""
+		}
+		if strings.HasPrefix(normFile, "«") {
 			return ""
 		}
 		if orig := origFiles[normFile]; orig != "" {
@@ -944,10 +996,16 @@ func extractTopNixOSOptions(
 			mergeStackSamples += st.Samples
 		}
 
-		// Scan from leaf to root for the deepest non-core-lib frame yielding an option path.
+		// Scan from leaf to root for the deepest frame yielding an option path.
 		var foundOpt, foundMod, foundSnip string
 		for i := len(st.Frames) - 1; i >= 0; i-- {
 			fr := st.Frames[i]
+			// Check addErrorContext / `while evaluating the option '...'` even on lib/modules.nix frames!
+			if opt := extractOptionPathFromErrorContext(fr); opt != "" {
+				foundOpt = opt
+				foundSnip = snippetByDisplay[fr]
+				break
+			}
 			nf, ln, _, fnName := parseDisplayParts(fr)
 			if nf != "" && isCoreNixpkgsLibFile(nf) {
 				continue
@@ -1283,6 +1341,23 @@ func extractOptionPathFromSnippet(snippet string, cfgAliases map[string]string) 
 	return ""
 }
 
+func extractOptionPathFromErrorContext(frame string) string {
+	if frame == "" {
+		return ""
+	}
+	if m := reEvalOptionCtx.FindStringSubmatch(frame); m != nil {
+		if opt := normalizeOptionPath(m[1]); opt != "" {
+			return opt
+		}
+	}
+	if m := reAddErrCtxOption.FindStringSubmatch(frame); m != nil {
+		if opt := normalizeOptionPath(m[1]); opt != "" {
+			return opt
+		}
+	}
+	return ""
+}
+
 func extractOptionPathFromFrameName(name string) string {
 	name = strings.TrimSpace(name)
 	if name == "" || strings.HasPrefix(name, "primop") {
@@ -1392,6 +1467,9 @@ func normalizeOptionPath(path string) string {
 	}
 	first := strings.Trim(segs[0], `"`)
 	if ignoredOptionLeadingTokens[first] || first == "config" || first == "options" || first == "cfg" {
+		return ""
+	}
+	if len(segs) == 1 && noisyBareOptionNames[first] {
 		return ""
 	}
 	if len(segs) > 4 {

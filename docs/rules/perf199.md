@@ -1,31 +1,46 @@
-# PERF199: `identity-concat-map` {#perf199}
+# PERF199 — Identity `concatMap (x: x)` / `concatMap lib.id` instead of `builtins.concatLists` {#perf199}
 
-- **Severity**: `warning`
-- **Category**: `memory`
-- **Auto-fix**: Yes (`nixperf lint -fix`)
+| Field | Value |
+| --- | --- |
+| **Rule ID** | `PERF199` |
+| **Slug** | `identity-concat-map` |
+| **Severity** | `warning` |
+| **Category** | `memory` |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
+| **Suppress** | `# nixperf: ignore[PERF199]` |
 
-## Problem
+## Why it hurts
 
-Calling `builtins.concatMap (x: x) xs` (or `builtins.concatMap lib.id xs`) invokes a Nix closure and allocates an `Env` frame on every element when native C++ `builtins.concatLists xs` flattens the list directly with zero closures.
+`builtins.concatMap f xs` invokes the Nix closure `f` on every element of `xs`, allocating an `Env` frame and thunk per element before concatenating the resulting sublists. When `f` is the identity function `(x: x)` or `lib.id`, all $n$ closure dispatches return each element unchanged — work that native C++ `builtins.concatLists xs` skips entirely.
+
+- **C++ Nix**: `builtins.concatLists xs` computes the total output length in a tight C++ loop, allocates one flat `Value*` array, and copies pointers directly without invoking a single Nix closure, cutting **50%–67% of GC allocations** and **100% of `Env` frames and Nix function calls**.
+- **`iets`**: Eliminates $n$ dead closure-application `Env` frames from worker bump arenas and lets `concatLists` run in a single native primop pass.
+
+## Before (slow)
 
 ```nix
-# Slow: runs N identity closures before concatenating
-builtins.concatMap (x: x) listOfLists
-builtins.concatMap lib.id listOfLists
+{
+  flat1 = builtins.concatMap (x: x) listOfLists;
+  flat2 = builtins.concatMap lib.id listOfLists;
+}
 ```
 
-## Fix
-
-Call `builtins.concatLists` directly:
+## After (fast)
 
 ```nix
-# Fast: zero closures, native C++ primop
-builtins.concatLists listOfLists
+{
+  flat1 = builtins.concatLists listOfLists;
+  flat2 = builtins.concatLists listOfLists;
+}
 ```
 
-## Benchmark Evidence
+## When to ignore / Edge cases
 
-Measured with `NIX_SHOW_STATS=1 NIX_COUNT_CALLS=1` subtracting pre-forced input baselines across $n \in \{50, 500, 2000\}$:
+- **Exact semantic equivalence**: For any list of lists `xs`, `builtins.concatMap (x: x) xs` and `builtins.concatLists xs` produce identical values, preserve element laziness identically, and raise the same type error if an element is not a list.
+- **Empty list**: `builtins.concatMap f [ ]` simplifies directly to `[ ]` ([PERF200](#perf200)).
+- **Non-identity mappings**: Only identity callbacks (`x: x`, `lib.id`, `id`) trigger `PERF199`. Suppress with `# nixperf: ignore[PERF199]` only in synthetic tests.
 
-- **GC Allocations**: `-50.0%` to `-66.9%`
-- **Envs / Function Calls**: `-100.0%`
+## See also
+
+[PERF008](#perf008), [PERF023](#perf023), [PERF076](#perf076), [PERF188](#perf188), [RT002](#rt002), [RT016](#rt016)

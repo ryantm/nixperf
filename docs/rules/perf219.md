@@ -1,42 +1,46 @@
-# PERF219: Recursive attrset helpers on empty literals (`updateManyAttrsByPath [ ]`, `filterAttrsRecursive`/`mapAttrsRecursive` on `{ }`) {#perf219}
+# PERF219 — Recursive attrset helpers on empty literals (`updateManyAttrsByPath [ ]`, `filterAttrsRecursive`/`mapAttrsRecursive` on `{ }`) {#perf219}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF219` |
-| **Slug** | `empty-recursive-attrset-ops` |
+| **Rule ID** | `PERF219` (`empty-recursive-attrset-ops`) |
 | **Severity** | `info` |
 | **Category** | `memory` |
-| **Auto-Fixable** | Yes |
-| **Suppress** | `# nixperf: ignore[PERF219]` |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
 
-## Overview
+## Why it hurts
 
-Calling `lib.updateManyAttrsByPath [ ] s`, `lib.filterAttrsRecursive p { }`, `lib.mapAttrsRecursive f { }`, or `lib.mapAttrsRecursiveCond c f { }` invokes pure-Nix recursive attrset machinery on empty inputs only to return `s` or `{ }`.
+`lib.updateManyAttrsByPath`, `lib.filterAttrsRecursive`, `lib.mapAttrsRecursive`, and `lib.mapAttrsRecursiveCond` are pure-Nix recursive combinators that allocate helper closures (`recurse`, `foldl'`, `mapAttrs`, `filterAttrs`) and `Env` frames before discovering that the update list or target attrset is empty. In C++ Nix, this creates bursts of short-lived thunks and `Env` objects for Boehm GC; in `iets`, those transient recursive closures stay allocated in the bump arena for the rest of evaluation.
 
-## Why this is slow
+Measured with `NIX_SHOW_STATS=1 NIX_COUNT_CALLS=1`: **73%–79% extra GC allocations**, **99.9%–100% more thunks**, and **75%–83% more function calls**.
 
-These recursive helpers set up pure-Nix `foldl'`, `mapAttrs`, and recursion closures before discovering the input is empty — causing **73%–79% extra GC allocations**, **99.9%–100% more thunks**, and **75%–83% more function calls**.
-
-## Bad
+## Before (slow)
 
 ```nix
-lib.updateManyAttrsByPath [ ] baseSet
-lib.filterAttrsRecursive (_: v: v != null) { }
-lib.mapAttrsRecursive (_: v: v) { }
+{
+  unchanged = lib.updateManyAttrsByPath [ ] baseSet;
+  filtered = lib.filterAttrsRecursive (_: v: v != null) { };
+  mapped = lib.mapAttrsRecursive (_: v: toString v) { };
+  condMapped = lib.mapAttrsRecursiveCond (as: !(as ? _type)) (_: v: v) { };
+}
 ```
 
-## Good
+## After (fast)
 
 ```nix
-baseSet
-{ }
-{ }
+{
+  unchanged = baseSet;
+  filtered = { };
+  mapped = { };
+  condMapped = { };
+}
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Run `nixperf lint -fix` or replace directly with `s` / `{ }`.
+- **No semantic difference**: On literal `[ ]` / `{ }`, none of these functions invoke their user callback or force `baseSet` (for `updateManyAttrsByPath [ ] baseSet`), so returning `baseSet` or `{ }` is exact.
+- **Unit tests**: In `nixpkgs`, the sole hit (`lib/tests/misc.nix`) unit-tests `updateManyAttrsByPath` with an empty update list. Suppress in test suites with `# nixperf: ignore[PERF219]`.
 
-## Related
+## See also
 
-[PERF076](#perf076), [PERF085](#perf085), [PERF213](#perf213)
+[PERF076](#perf076), [PERF085](#perf085), [PERF213](#perf213), [RT016](#rt016)

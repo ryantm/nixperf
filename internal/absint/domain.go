@@ -57,14 +57,16 @@ type AbsVal struct {
 	KnownKeys map[string]AbsVal
 
 	// Closure metadata for KindClosure.
-	Params    []string
-	Formals   []string
-	Body      nixparse.Expr
-	Env       *AbsEnv
-	SelfName  string
-	DefSpan   nixparse.Span
-	Builtin   string   // non-empty for builtin or partially applied builtin closures
-	BoundArgs []AbsVal // already-applied arguments for partially applied builtins
+	Params        []string
+	Formals       []string
+	Body          nixparse.Expr
+	Env           *AbsEnv
+	SelfName      string
+	DefSpan       nixparse.Span
+	Builtin       string           // non-empty for builtin or partially applied builtin closures
+	BoundArgs     []AbsVal         // already-applied arguments for partially applied builtins/summaries
+	Summary       *FunctionSummary // non-empty for imported cross-file or KnownLibSummaries closures
+	ModuleFactory *FileSummary     // non-nil for imported `{ lib, ... }: ...` module factory closures
 
 	// Thunk metadata for KindThunk (and nested unforced thunk depth).
 	ThunkDepth Poly
@@ -284,9 +286,11 @@ func Join(a, b AbsVal) AbsVal {
 		return out
 
 	case KindClosure:
-		// Keep a's closure structure if identical, else prefer the one with a body.
+		// Keep a's closure structure if populated, else prefer the richer closure.
 		out := a
-		if out.Body == nil && out.Builtin == "" {
+		if out.Body == nil && out.Builtin == "" && out.Summary == nil && out.ModuleFactory == nil {
+			out = b
+		} else if a.Summary != nil && b.Summary != nil && a.Summary.Cost.StrictlyGreater(b.Summary.Cost) {
 			out = b
 		}
 		out.IsAcc = isAcc

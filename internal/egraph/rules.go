@@ -466,9 +466,11 @@ func (g *EGraph) applyAppRules(id EClassID, n ENode, emit func(EClassID, EClassI
 		case "mapAttrs":
 			if len(app.args) == 2 {
 				f, s := app.args[0], app.args[1]
-				// mapAttrs (_: v: v) s == s
+				// mapAttrs (_: v: v) s == s (only when s is statically proven to be an attrset)
 				if vParam, body, ok := g.matchIgnoreFirstArgLam(f); ok && g.isIdentClass(body, vParam) {
-					emit(id, s, "mapAttrs-id-elim", "eliminate identity `mapAttrs (_: v: v) s` -> `s`")
+					if sEC := g.Class(s); sEC != nil && sEC.Data.IsAttrExpr {
+						emit(id, s, "mapAttrs-id-elim", "eliminate identity `mapAttrs (_: v: v) s` -> `s`")
+					}
 				}
 				// mapAttrs f (mapAttrs g s) -> mapAttrs (k: v: f k (g k v)) s (when both f and g are 2-arg lambdas!)
 				if g.isTwoArgLam(f) {
@@ -505,9 +507,11 @@ func (g *EGraph) applyAppRules(id EClassID, n ENode, emit func(EClassID, EClassI
 			}
 		case "reverseList":
 			if len(app.args) == 1 {
-				// reverseList (reverseList xs) == xs
+				// reverseList (reverseList xs) == xs (only when xs is statically proven to be a list)
 				for _, inner := range g.matchBuiltinAppClass(app.args[0], "reverseList", 1) {
-					emit(id, inner[0], "reverse-involution", "cancel `reverseList (reverseList xs)` -> `xs`")
+					if xsEC := g.Class(inner[0]); xsEC != nil && xsEC.Data.IsListExpr {
+						emit(id, inner[0], "reverse-involution", "cancel `reverseList (reverseList xs)` -> `xs`")
+					}
 				}
 				// reverseList [ e0 ... ek ] == [ ek ... e0 ]
 				for _, ln := range g.nodesOfOp(app.args[0], OpList) {
@@ -653,9 +657,11 @@ func (g *EGraph) applyAppRules(id EClassID, n ENode, emit func(EClassID, EClassI
 		case "map":
 			if len(app.args) == 2 {
 				f, xs := app.args[0], app.args[1]
-				// map (x: x) xs == xs
+				// map (x: x) xs == xs (only when xs is statically proven to be a list)
 				if g.isIdentityLam(f) {
-					emit(id, xs, "map-id-elim", "eliminate identity `map (x: x) xs` -> `xs`")
+					if xsEC := g.Class(xs); xsEC != nil && xsEC.Data.IsListExpr {
+						emit(id, xs, "map-id-elim", "eliminate identity `map (x: x) xs` -> `xs`")
+					}
 				}
 				// map f (map g xs) -> map (x: f (g x)) xs
 				// Allowed for both inline lambdas (which beta-reduce on all targets) and opaque
@@ -679,16 +685,20 @@ func (g *EGraph) applyAppRules(id EClassID, n ENode, emit func(EClassID, EClassI
 					}
 				}
 				// map f (filter p xs):
-				// (a) Special case: map (x: x.k) (filter (x: x ? k) xs) == builtins.catAttrs "k" xs!
+				// (a) Special case: map (x: x.k) (filter (x: x ? k) xs) == builtins.catAttrs "k" xs
+				//     ONLY when every element of xs is statically proven to be an attrset!
+				//     (`catAttrs` crashes on non-attrset elements like ints/null, whereas `x ? k` returns false.)
 				// (b) General case when both f and p are inline lambdas: fuse to concatMap (x: if p x then [ f x ] else []) xs
-				//     (empirically verified -20% to -33% calls/Envs across all selectivities!).
+				//     (empirically verified -20% to -33% calls/Envs across all selectivities, and 100% sound on heterogeneous lists!).
 				for _, inner := range g.matchBuiltinAppClass(xs, "filter", 2) {
 					p, base := inner[0], inner[1]
-					if attrK, ok := g.matchSelectLam(f); ok {
-						if hasK, ok2 := g.matchHasAttrLam(p); ok2 && attrK == hasK {
-							kStr := g.Add(ENode{Op: OpString, Label: attrK})
-							res := g.mkApp2(g.mkBuiltin("catAttrs"), kStr, base)
-							emit(id, res, "map-filter-catAttrs", fmt.Sprintf("fuse `map (x: x.%s) (filter (x: x ? %s) xs)` -> `builtins.catAttrs %q xs`", attrK, attrK, attrK))
+					if baseEC := g.Class(base); baseEC != nil && baseEC.Data.AllElemsAttrSet {
+						if attrK, ok := g.matchSelectLam(f); ok {
+							if hasK, ok2 := g.matchHasAttrLam(p); ok2 && attrK == hasK {
+								kStr := g.Add(ENode{Op: OpString, Label: attrK})
+								res := g.mkApp2(g.mkBuiltin("catAttrs"), kStr, base)
+								emit(id, res, "map-filter-catAttrs", fmt.Sprintf("fuse `map (x: x.%s) (filter (x: x ? %s) xs)` -> `builtins.catAttrs %q xs`", attrK, attrK, attrK))
+							}
 						}
 					}
 					if g.hasOp(f, OpLam) && g.hasOp(p, OpLam) {
@@ -715,10 +725,13 @@ func (g *EGraph) applyAppRules(id EClassID, n ENode, emit func(EClassID, EClassI
 			if len(app.args) == 2 {
 				f, xs := app.args[0], app.args[1]
 				// concatMap (x: if x ? k then [ x.k ] else []) xs == builtins.catAttrs "k" xs
-				if attrK, ok := g.matchConditionalSelectSingletonLam(f); ok {
-					kStr := g.Add(ENode{Op: OpString, Label: attrK})
-					res := g.mkApp2(g.mkBuiltin("catAttrs"), kStr, xs)
-					emit(id, res, "concatMap-catAttrs", fmt.Sprintf("fuse `concatMap` attribute projection into `builtins.catAttrs %q`", attrK))
+				// ONLY when every element of xs is statically proven to be an attrset!
+				if xsEC := g.Class(xs); xsEC != nil && xsEC.Data.AllElemsAttrSet {
+					if attrK, ok := g.matchConditionalSelectSingletonLam(f); ok {
+						kStr := g.Add(ENode{Op: OpString, Label: attrK})
+						res := g.mkApp2(g.mkBuiltin("catAttrs"), kStr, xs)
+						emit(id, res, "concatMap-catAttrs", fmt.Sprintf("fuse `concatMap` attribute projection into `builtins.catAttrs %q`", attrK))
+					}
 				}
 				// concatMap (x: [ (body) ]) xs == builtins.map (x: body) xs
 				if lamParam, elemClass, ok := g.matchSingletonListLam(f); ok {
@@ -779,12 +792,15 @@ func (g *EGraph) applyAppRules(id EClassID, n ENode, emit func(EClassID, EClassI
 					emit(id, res, "cata-elem-concatMap", "fuse `elem x (concatMap f ys)` -> `builtins.any (y: builtins.elem x (f y)) ys`")
 				}
 				// elem x (filter p ys) == any (y: p y && y == x) ys
+				// ONLY when p is a pure predicate (cannot throw on later elements that `any` short-circuits past).
 				for _, inner := range g.matchBuiltinAppClass(xs, "filter", 2) {
-					v := g.FreshVar("y")
-					vID := g.mkIdent(v)
-					pred := g.mkLam(v, g.mkBin("&&", g.mkApp(inner[0], vID), g.mkBin("==", vID, x)))
-					res := g.mkApp2(g.mkBuiltin("any"), pred, inner[1])
-					emit(id, res, "elem-filter-any", "fuse `elem x (filter p ys)` -> short-circuiting `builtins.any (y: p y && y == x) ys`")
+					if g.isPurePredicate(inner[0]) {
+						v := g.FreshVar("y")
+						vID := g.mkIdent(v)
+						pred := g.mkLam(v, g.mkBin("&&", g.mkApp(inner[0], vID), g.mkBin("==", vID, x)))
+						res := g.mkApp2(g.mkBuiltin("any"), pred, inner[1])
+						emit(id, res, "elem-filter-any", "fuse `elem x (filter p ys)` -> short-circuiting `builtins.any (y: p y && y == x) ys`")
+					}
 				}
 				// elem x (map f ys) == any (y: f y == x) ys (when f is a lambda so beta-reduction eliminates Env!)
 				for _, inner := range g.matchBuiltinAppClass(xs, "map", 2) {
@@ -823,7 +839,11 @@ func (g *EGraph) applyAppRules(id EClassID, n ENode, emit func(EClassID, EClassI
 				}
 				// any p (filter q ys) == any (y: q y && p y) ys
 				// all p (filter q ys) == all (y: !(q y) || p y) ys
+				// ONLY when q is a pure predicate (cannot throw on later elements that short-circuiting skips).
 				for _, inner := range g.matchBuiltinAppClass(xs, "filter", 2) {
+					if !g.isPurePredicate(inner[0]) {
+						continue
+					}
 					v := g.FreshVar("y")
 					vID := g.mkIdent(v)
 					var body EClassID
@@ -847,21 +867,33 @@ func (g *EGraph) applyAppRules(id EClassID, n ENode, emit func(EClassID, EClassI
 		case "filterAttrs":
 			if len(app.args) == 2 {
 				pred, sClass := app.args[0], app.args[1]
+				sEC := g.Class(sClass)
+				sNonEmpty := sEC != nil && sEC.Data.IsNonEmptyAttr
 				// filterAttrs (k: _: hasAttr k t) s == builtins.intersectAttrs t s
+				// ONLY when t is proven pure+attrset OR s is proven non-empty (otherwise
+				// `filterAttrs ... {}` never forces `t`, whereas `intersectAttrs`/`attrNames` forces `t` eagerly!).
 				if tClass, negated, ok := g.matchFilterAttrsHasAttrLam(pred); ok {
-					if !negated {
-						res := g.mkApp2(g.mkBuiltin("intersectAttrs"), tClass, sClass)
-						emit(id, res, "filterAttrs-intersectAttrs", "replace `filterAttrs (k: _: hasAttr k t) s` with `builtins.intersectAttrs t s`")
-					} else {
-						names := g.mkApp(g.mkBuiltin("attrNames"), tClass)
-						res := g.mkApp2(g.mkBuiltin("removeAttrs"), sClass, names)
-						emit(id, res, "filterAttrs-removeAttrs", "replace negated `filterAttrs` with `builtins.removeAttrs s (builtins.attrNames t)`")
+					tEC := g.Class(tClass)
+					tPureAttr := tEC != nil && tEC.Data.IsPure && tEC.Data.IsAttrExpr
+					if tPureAttr || sNonEmpty {
+						if !negated {
+							res := g.mkApp2(g.mkBuiltin("intersectAttrs"), tClass, sClass)
+							emit(id, res, "filterAttrs-intersectAttrs", "replace `filterAttrs (k: _: hasAttr k t) s` with `builtins.intersectAttrs t s`")
+						} else {
+							names := g.mkApp(g.mkBuiltin("attrNames"), tClass)
+							res := g.mkApp2(g.mkBuiltin("removeAttrs"), sClass, names)
+							emit(id, res, "filterAttrs-removeAttrs", "replace negated `filterAttrs` with `builtins.removeAttrs s (builtins.attrNames t)`")
+						}
 					}
 				}
 				// filterAttrs (k: _: !(elem k ks)) s == builtins.removeAttrs s ks
+				// ONLY when ks is statically a list of strings AND (ks is pure OR s is proven non-empty).
 				if ksClass, ok := g.matchFilterAttrsNotElemLam(pred); ok {
-					res := g.mkApp2(g.mkBuiltin("removeAttrs"), sClass, ksClass)
-					emit(id, res, "filterAttrs-not-elem-removeAttrs", "replace `filterAttrs (k: _: !(elem k ks)) s` with `builtins.removeAttrs s ks`")
+					ksEC := g.Class(ksClass)
+					if ksEC != nil && ksEC.Data.AllElemsString && (ksEC.Data.IsPure || sNonEmpty) {
+						res := g.mkApp2(g.mkBuiltin("removeAttrs"), sClass, ksClass)
+						emit(id, res, "filterAttrs-not-elem-removeAttrs", "replace `filterAttrs (k: _: !(elem k ks)) s` with `builtins.removeAttrs s ks`")
+					}
 				}
 			}
 		case "listToAttrs":
@@ -875,8 +907,10 @@ func (g *EGraph) applyAppRules(id EClassID, n ENode, emit func(EClassID, EClassI
 							// Replace s.${kParam} inside valExpr with vIdent if present!
 							selNode := g.Add(ENode{Op: OpSelectDyn, Children: []EClassID{sClass, g.mkIdent(kParam)}})
 							if g.Find(selNode) == g.Find(valExpr) {
-								// Exact `value = s.${k}` -> just `s`!
-								emit(id, sClass, "listToAttrs-identity-attrNames", "eliminate round-trip `listToAttrs (map (k: { name = k; value = s.${k}; }) (attrNames s))` -> `s`")
+								// Exact `value = s.${k}` -> just `s` (only when s is statically an attrset)!
+								if sEC := g.Class(sClass); sEC != nil && sEC.Data.IsAttrExpr {
+									emit(id, sClass, "listToAttrs-identity-attrNames", "eliminate round-trip `listToAttrs (map (k: { name = k; value = s.${k}; }) (attrNames s))` -> `s`")
+								}
 							} else {
 								vParam := g.FreshVarAvoiding("v", g.ClassFreeVars(valExpr), map[string]bool{kParam: true})
 								res := g.mkApp2(g.mkBuiltin("mapAttrs"), g.mkLam(kParam, g.mkLam(vParam, valExpr)), sClass)
@@ -1078,11 +1112,11 @@ func (g *EGraph) applyBinRules(id EClassID, n ENode, emit func(EClassID, EClassI
 			emit(id, g.Add(ENode{Op: OpInt, Label: fmt.Sprintf("%d", quot)}), "const-fold-int-div", "fold integer division")
 		}
 	case "++":
-		// xs ++ [] == xs, [] ++ xs == xs
-		if rd.Data.IsEmptyList {
+		// xs ++ [] == xs, [] ++ xs == xs (only when operand is statically proven to be a list)
+		if rd.Data.IsEmptyList && ld.Data.IsListExpr {
 			emit(id, l, "concat-empty-right", "simplify `xs ++ [ ]` -> `xs`")
 		}
-		if ld.Data.IsEmptyList {
+		if ld.Data.IsEmptyList && rd.Data.IsListExpr {
 			emit(id, r, "concat-empty-left", "simplify `[ ] ++ xs` -> `xs`")
 		}
 		// [ a b ] ++ [ c d ] == [ a b c d ]
@@ -1104,10 +1138,10 @@ func (g *EGraph) applyBinRules(id EClassID, n ENode, emit func(EClassID, EClassI
 			emit(id, res, "concat-chain-flatten", fmt.Sprintf("flatten %d-way `++` chain into single `builtins.concatLists`", len(chain)))
 		}
 	case "//":
-		if rd.Data.IsEmptyAttr {
+		if rd.Data.IsEmptyAttr && ld.Data.IsAttrExpr {
 			emit(id, l, "update-empty-right", "simplify `a // { }` -> `a`")
 		}
-		if ld.Data.IsEmptyAttr {
+		if ld.Data.IsEmptyAttr && rd.Data.IsAttrExpr {
 			emit(id, r, "update-empty-left", "simplify `{ } // a` -> `a`")
 		}
 	case "==", "!=", ">", "<", ">=", "<=":
@@ -1129,7 +1163,9 @@ func (g *EGraph) applyBinRules(id EClassID, n ENode, emit func(EClassID, EClassI
 	case "->":
 		if ld.Data.HasBoolLit {
 			if ld.Data.BoolLit {
-				emit(id, r, "implies-true-left", "simplify `true -> x` -> `x`")
+				if rd.Data.IsBoolExpr {
+					emit(id, r, "implies-true-left", "simplify `true -> x` -> `x`")
+				}
 			} else {
 				emit(id, g.Add(ENode{Op: OpBool, Label: "true"}), "implies-false-left", "simplify `false -> x` -> `true`")
 			}
@@ -1137,29 +1173,31 @@ func (g *EGraph) applyBinRules(id EClassID, n ENode, emit func(EClassID, EClassI
 	case "&&":
 		if ld.Data.HasBoolLit {
 			if ld.Data.BoolLit {
-				emit(id, r, "and-true-left", "simplify `true && x` -> `x`")
+				if rd.Data.IsBoolExpr {
+					emit(id, r, "and-true-left", "simplify `true && x` -> `x`")
+				}
 			} else {
 				emit(id, l, "and-false-left", "simplify `false && x` -> `false`")
 			}
 		}
-		if rd.Data.HasBoolLit && rd.Data.BoolLit {
+		if rd.Data.HasBoolLit && rd.Data.BoolLit && ld.Data.IsBoolExpr {
 			emit(id, l, "and-true-right", "simplify `x && true` -> `x`")
 		}
-		if g.Find(l) == g.Find(r) {
+		if g.Find(l) == g.Find(r) && ld.Data.IsBoolExpr {
 			emit(id, l, "and-idempotent", "simplify `x && x` -> `x`")
 		}
 	case "||":
 		if ld.Data.HasBoolLit {
 			if ld.Data.BoolLit {
 				emit(id, l, "or-true-left", "simplify `true || x` -> `true`")
-			} else {
+			} else if rd.Data.IsBoolExpr {
 				emit(id, r, "or-false-left", "simplify `false || x` -> `x`")
 			}
 		}
-		if rd.Data.HasBoolLit && !rd.Data.BoolLit {
+		if rd.Data.HasBoolLit && !rd.Data.BoolLit && ld.Data.IsBoolExpr {
 			emit(id, l, "or-false-right", "simplify `x || false` -> `x`")
 		}
-		if g.Find(l) == g.Find(r) {
+		if g.Find(l) == g.Find(r) && ld.Data.IsBoolExpr {
 			emit(id, l, "or-idempotent", "simplify `x || x` -> `x`")
 		}
 	}
@@ -1172,7 +1210,11 @@ func (g *EGraph) applyLengthFilterComparisonRules(id EClassID, op string, l, r E
 	}
 	// Pattern A: `length (filter p xs) > 0` / `!= 0` / `>= 1` -> `builtins.any p xs`
 	// Pattern B: `length (filter p xs) == 0` / `<= 0` -> `!(builtins.any p xs)`
+	// ONLY when p is a pure predicate (cannot throw on later elements that `any` short-circuits past).
 	emitAny := func(filterArgs []EClassID, negated bool, desc string) {
+		if !g.isPurePredicate(filterArgs[0]) {
+			return
+		}
 		anyExpr := g.mkApp2(g.mkBuiltin("any"), filterArgs[0], filterArgs[1])
 		if negated {
 			emit(id, g.mkUnary("!", anyExpr), "length-filter-not-any", desc)
@@ -1193,13 +1235,16 @@ func (g *EGraph) applyLengthFilterComparisonRules(id EClassID, op string, l, r E
 			}
 		}
 		// length (attrNames s) == 0 -> s == { }, length (attrNames s) > 0 -> s != { }
+		// (only when s is statically proven to be an attrset, since `42 == {}` returns false instead of throwing)
 		for _, anArgs := range g.matchBuiltinAppClass(lenArgs[0], "attrNames", 1) {
 			if rd.Data.HasIntLit && rd.Data.IntLit == 0 {
-				emptyAttr := g.Add(ENode{Op: OpAttr})
-				if op == "==" || op == "<=" {
-					emit(id, g.mkBin("==", anArgs[0], emptyAttr), "length-attrNames-empty", "replace `length (attrNames s) == 0` with `s == { }`")
-				} else if op == ">" || op == "!=" {
-					emit(id, g.mkBin("!=", anArgs[0], emptyAttr), "length-attrNames-nonempty", "replace `length (attrNames s) > 0` with `s != { }`")
+				if sEC := g.Class(anArgs[0]); sEC != nil && sEC.Data.IsAttrExpr {
+					emptyAttr := g.Add(ENode{Op: OpAttr})
+					if op == "==" || op == "<=" {
+						emit(id, g.mkBin("==", anArgs[0], emptyAttr), "length-attrNames-empty", "replace `length (attrNames s) == 0` with `s == { }`")
+					} else if op == ">" || op == "!=" {
+						emit(id, g.mkBin("!=", anArgs[0], emptyAttr), "length-attrNames-nonempty", "replace `length (attrNames s) > 0` with `s != { }`")
+					}
 				}
 			}
 		}
@@ -1225,14 +1270,16 @@ func (g *EGraph) applyLengthFilterComparisonRules(id EClassID, op string, l, r E
 		}
 	}
 
-	// `attrNames s == []` -> `s == {}`
+	// `attrNames s == []` -> `s == {}` (only when s is statically proven to be an attrset)
 	for _, anArgs := range g.matchBuiltinAppClass(l, "attrNames", 1) {
 		if rd.Data.IsEmptyList {
-			emptyAttr := g.Add(ENode{Op: OpAttr})
-			if op == "==" {
-				emit(id, g.mkBin("==", anArgs[0], emptyAttr), "attrNames-empty", "replace `attrNames s == [ ]` with `s == { }`")
-			} else if op == "!=" {
-				emit(id, g.mkBin("!=", anArgs[0], emptyAttr), "attrNames-nonempty", "replace `attrNames s != [ ]` with `s != { }`")
+			if sEC := g.Class(anArgs[0]); sEC != nil && sEC.Data.IsAttrExpr {
+				emptyAttr := g.Add(ENode{Op: OpAttr})
+				if op == "==" {
+					emit(id, g.mkBin("==", anArgs[0], emptyAttr), "attrNames-empty", "replace `attrNames s == [ ]` with `s == { }`")
+				} else if op == "!=" {
+					emit(id, g.mkBin("!=", anArgs[0], emptyAttr), "attrNames-nonempty", "replace `attrNames s != [ ]` with `s != { }`")
+				}
 			}
 		}
 	}
@@ -1254,10 +1301,12 @@ func (g *EGraph) applyUnaryRules(id EClassID, n ENode, emit func(EClassID, EClas
 	if n.Label != "!" {
 		return
 	}
-	// !!x -> x
+	// !!x -> x (only when x is statically proven to be a boolean)
 	for _, un := range g.nodesOfOp(sub, OpUnary) {
 		if un.Label == "!" && len(un.Children) == 1 {
-			emit(id, un.Children[0], "double-neg-elim", "simplify `!!x` -> `x`")
+			if innerEC := g.Class(un.Children[0]); innerEC != nil && innerEC.Data.IsBoolExpr {
+				emit(id, un.Children[0], "double-neg-elim", "simplify `!!x` -> `x`")
+			}
 		}
 	}
 	// !true -> false, !false -> true
@@ -1390,20 +1439,25 @@ func (g *EGraph) applyIfRules(id EClassID, n ENode, emit func(EClassID, EClassID
 		return
 	}
 	c, t, e := n.Children[0], n.Children[1], n.Children[2]
-	if cd := g.Class(c); cd != nil && cd.Data.HasBoolLit {
+	cd := g.Class(c)
+	if cd != nil && cd.Data.HasBoolLit {
 		if cd.Data.BoolLit {
 			emit(id, t, "if-true", "fold `if true then t else e` -> `t`")
 		} else {
 			emit(id, e, "if-false", "fold `if false then t else e` -> `e`")
 		}
 	}
-	if g.Find(t) == g.Find(e) {
+	// if c then x else x -> x ONLY when c is proven pure AND boolean (never drop throw/non-bool!).
+	if g.Find(t) == g.Find(e) && cd != nil && cd.Data.IsBoolExpr && cd.Data.IsPure {
 		emit(id, t, "if-same-branch", "simplify `if c then x else x` -> `x`")
 	}
-	// if c then true else false -> c (only when c is known bool or comparison/unary !)
+	// if c then true else false -> c ONLY when c is statically proven to be a boolean.
+	// if c then false else true -> !c (always sound because `!c` enforces boolean type & forces c).
 	if td, ed := g.Class(t), g.Class(e); td != nil && ed != nil && td.Data.HasBoolLit && ed.Data.HasBoolLit {
 		if td.Data.BoolLit && !ed.Data.BoolLit {
-			emit(id, c, "if-bool-id", "simplify `if c then true else false` -> `c`")
+			if cd != nil && cd.Data.IsBoolExpr {
+				emit(id, c, "if-bool-id", "simplify `if c then true else false` -> `c`")
+			}
 		} else if !td.Data.BoolLit && ed.Data.BoolLit {
 			emit(id, g.mkUnary("!", c), "if-bool-not", "simplify `if c then false else true` -> `!c`")
 		}

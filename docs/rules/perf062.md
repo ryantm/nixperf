@@ -1,40 +1,46 @@
-# PERF062: `lib.imap0` / `lib.imap1` ignores the index parameter instead of using `builtins.map` {#perf062}
+# PERF062 — `lib.imap0` / `lib.imap1` ignores the index parameter instead of using `builtins.map` {#perf062}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF062` |
-| **Slug** | `imap-unused-index` |
+| **Rule ID** | `PERF062` (`imap-unused-index`) |
 | **Severity** | `warning` |
 | **Category** | `evaluation` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF062]` |
 
-## Overview
+## Why it hurts
 
-`lib.imap0 (_: v: body) xs` and `lib.imap1 (_: v: body) xs` never reference the index parameter, yet pay pure-Nix `genList` + `elemAt` indexing overhead on every element.
+`lib.imap0 f list` and `lib.imap1 f list` are pure-Nix wrappers implemented on top of `builtins.genList` and `builtins.elemAt`:
 
-## Why this is slow
+```nix
+builtins.genList (ind: f ind (builtins.elemAt list ind)) (builtins.length list)
+```
 
-`lib.imap0` and `lib.imap1` are implemented in pure Nix as `builtins.genList (ind: f ind (builtins.elemAt list ind)) (builtins.length list)`, creating an index integer, a bounds-checked `elemAt` lookup, and a curried 2-argument function application per element. Native `builtins.map (v: body) xs` iterates directly in C++.
+When the callback ignores the index parameter (`_`), every element still pays the full indexing and currying tax.
 
-**Evaluation impact:** Measured across n=5..2000: **40%–95% less GC allocation** and **95%–99.9% fewer thunks**.
+- **C++ Nix:** For every element, `imap0`/`imap1` allocates a `genList` thunk, an integer index value (plus `ind + 1` addition for `imap1`), a bounds-checked `builtins.elemAt` call, and a 2-argument curried closure application `Env`. Native `builtins.map (v: body) list` iterates the contiguous `Value*` array directly in C++ with single-argument thunks and zero `elemAt` dispatch (`RT027`).
+- **`iets`:** Eliminates the `genList` wrapper thunks, index arithmetic, and extra curried closure frames from bump-allocated worker arenas, and gives `iets`'s parallel thunk graph simpler 1-arg map nodes.
 
-## Bad
+Measured across `n = 5..2000`: **40%–95% fewer GC allocations** and **95%–99.9% fewer thunks**. Occurs in `nixpkgs` (e.g., ClickHouse NixOS tests).
+
+## Before (slow)
 
 ```nix
 lib.imap0 (_: item: item.name) items
 ```
 
-## Good
+## After (fast)
 
 ```nix
 builtins.map (item: item.name) items
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Replace with `builtins.map (v: body) xs`. Safe deterministic rewrite via `nixperf lint -fix`.
+- **Semantic equivalence:** `builtins.map (v: body) xs` produces the identical list with identical element laziness whenever the index argument is unused.
+- **Library tests:** Unit tests explicitly testing `lib.imap0`, `lib.imap1`, or `lib.ifilter0` (such as `lib/tests/misc.nix` in `nixpkgs`) intentionally pass dummy callbacks; suppress with `# nixperf: ignore[PERF062]`.
 
-## Related
+## See also
 
-[PERF012](#perf012), [PERF040](#perf040)
+[PERF012](#perf012), [PERF040](#perf040), [PERF046](#perf046), [RT027](#rt027)

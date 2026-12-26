@@ -28,10 +28,10 @@ const (
 )
 
 type absBinding struct {
-	taint      taintFlags
-	taintSrc   string            // human-readable origin expression (e.g. `./.` or `pkgs.runCommand`)
-	foldSum    foldHelperSummary // non-zero if binding is a 2-arg/3-arg quadratic fold step helper
-	foldSumOp  string
+	taint     taintFlags
+	taintSrc  string            // human-readable origin expression (e.g. `./.` or `pkgs.runCommand`)
+	foldSum   foldHelperSummary // non-zero if binding is a 2-arg/3-arg quadratic fold step helper
+	foldSumOp string
 }
 
 func (a *analyzer) lookupAbs(name string) (absBinding, bool) {

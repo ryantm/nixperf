@@ -6,39 +6,38 @@
 | **Slug** | `root-read-dir` |
 | **Severity** | `warning` |
 | **Category** | `io` |
-| **Auto-Fixable** | No (manual refactor) |
+| **Auto-fixable** | No (manual refactor) |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF020]` |
 
-## Overview
+## Why it hurts
 
-Calling `builtins.readDir` on `./.` or `../.` enumerates every top-level entry and invalidates evaluation cache whenever unrelated root files change.
+Calling `builtins.readDir ./.` or `builtins.readDir ../.` scans every entry at the directory root during evaluation — including unrelated files, build outputs (`result`), `.git`, lockfiles, and editor artifacts:
 
-## Why this is slow
+- **C++ Nix**: Issues `readdir`/`stat` syscalls across all top-level entries, interns unnecessary symbols and attrset bindings, and invalidates flake/evaluator caches whenever any top-level file is added or removed ([RT006](#rt006)).
+- **`iets`**: Same filesystem I/O stall plus permanent bump-arena allocations for every irrelevant top-level directory entry string and binding.
 
-Scanning the repository root stats every top-level file/directory (including build outputs, lockfiles, and docs) and makes the evaluation depend on the root directory listing.
+Observed across 3 sites in `nixpkgs` (100% sampled precision).
 
-**Evaluation impact:** Filesystem stat overhead, extra symbol/attr allocations, and frequent eval-cache misses; related to [RT006](#rt006).
-
-## Bad
+## Before (slow)
 
 ```nix
-builtins.readDir ./. 
+# Enumerates every file at the root and busts eval cache on unrelated additions
+builtins.readDir ./.
 ```
 
-## Good
+## After (fast)
 
 ```nix
+# Scope directory discovery to a dedicated subdirectory
 builtins.readDir ./modules
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Scope `builtins.readDir` to a dedicated subdirectory (such as `./modules`, `./hosts`, or `./pkgs`).
+- **Subdirectory `default.nix` files**: When `./.` appears inside a dedicated subdirectory such as `pkgs/my-suite/default.nix`, `./.` refers to that subdirectory rather than the repository root. If that subdirectory holds only the files meant to be discovered, the overhead is small — suppress with `# nixperf: ignore[PERF020]`.
+- **Static module lists**: Prefer explicit import lists `[ ./a.nix ./b.nix ]` over `readDir` when the set of modules is small and stable, avoiding evaluation-time directory scanning altogether.
 
-## Caveats
+## See also
 
-If your repository legitimately auto-discovers top-level files, suppress with `# nixperf: ignore[PERF020]`.
-
-## Related
-
-[PERF016](#perf016), [PERF021](#perf021), [RT006](#rt006)
+[RT006](#rt006), [PERF016](#perf016), [PERF021](#perf021), [PERF044](#perf044), [PERF242](#perf242)

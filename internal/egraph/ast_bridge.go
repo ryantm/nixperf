@@ -8,109 +8,128 @@ import (
 	"github.com/ryantm/nixperf/internal/nixparse"
 )
 
+// WithScopeShadowKey is a sentinel key in a `shadowed` map indicating that the current
+// expression is inside a `with <expr>; body` scope, where any non-global identifier
+// (such as `lib`) may be dynamically shadowed by the `with` namespace.
+const WithScopeShadowKey = "*"
+
+// isNixGlobalBuiltin reports whether name is a true Nix top-level global binding
+// that cannot be shadowed by `with <expr>;` (only by lexical let/lambda/rec bindings).
+func isNixGlobalBuiltin(name string) bool {
+	switch name {
+	case "builtins", "map", "toString", "foldl'", "import", "throw", "abort",
+		"derivation", "baseNameOf", "dirOf", "removeAttrs", "isNull", "fetchTarball",
+		"true", "false", "null":
+		return true
+	}
+	return false
+}
+
 // canonicalBuiltins maps recognized Nix builtin/lib call paths to canonical names.
 // Only functions whose semantics are universally identical to builtins.* (or standard lib.*)
-// are mapped here.
+// are mapped here. Bare unqualified names are ONLY listed when they are genuine Nix globals
+// (e.g., `map`, `toString` — never `filter`, `elem`, `length`, etc.).
 var canonicalBuiltins = map[string]string{
-	// Core Nix builtins (safe both bare and with builtins. prefix)
-	"map":              "map",
-	"builtins.map":     "map",
-	"filter":           "filter",
-	"builtins.filter":  "filter",
-	"builtins.concatLists": "concatLists",
-	"lib.concatLists":      "concatLists",
-	"lib.lists.concatLists": "concatLists",
-	"builtins.concatMap":   "concatMap",
-	"lib.concatMap":        "concatMap",
-	"lib.lists.concatMap":  "concatMap",
-	"builtins.foldl'":      "foldl'",
-	"lib.foldl'":           "foldl'",
-	"builtins.elem":        "elem",
-	"lib.elem":             "elem",
-	"lib.lists.elem":       "elem",
-	"builtins.any":         "any",
-	"lib.any":              "any",
-	"lib.lists.any":        "any",
-	"builtins.all":         "all",
-	"lib.all":              "all",
-	"lib.lists.all":        "all",
-	"builtins.length":      "length",
-	"lib.length":           "length",
-	"builtins.head":        "head",
-	"lib.head":             "head",
-	"builtins.tail":        "tail",
-	"lib.tail":             "tail",
-	"builtins.elemAt":      "elemAt",
-	"lib.elemAt":           "elemAt",
-	"builtins.attrNames":   "attrNames",
-	"lib.attrNames":        "attrNames",
-	"builtins.attrValues":  "attrValues",
-	"lib.attrValues":       "attrValues",
-	"builtins.hasAttr":     "hasAttr",
-	"lib.hasAttr":          "hasAttr",
-	"builtins.removeAttrs": "removeAttrs",
-	"builtins.intersectAttrs": "intersectAttrs",
-	"builtins.mapAttrs":    "mapAttrs",
-	"lib.mapAttrs":         "mapAttrs",
-	"builtins.listToAttrs": "listToAttrs",
-	"lib.listToAttrs":      "listToAttrs",
-	"builtins.catAttrs":    "catAttrs",
-	"lib.catAttrs":         "catAttrs",
-	"builtins.concatStringsSep": "concatStringsSep",
-	"lib.concatStringsSep":      "concatStringsSep",
+	// Core Nix builtins (bare names ONLY for genuine Nix top-level globals)
+	"map":                          "map",
+	"builtins.map":                 "map",
+	"builtins.filter":              "filter",
+	"lib.filter":                   "filter",
+	"lib.lists.filter":             "filter",
+	"builtins.concatLists":         "concatLists",
+	"lib.concatLists":              "concatLists",
+	"lib.lists.concatLists":        "concatLists",
+	"builtins.concatMap":           "concatMap",
+	"lib.concatMap":                "concatMap",
+	"lib.lists.concatMap":          "concatMap",
+	"builtins.foldl'":              "foldl'",
+	"lib.foldl'":                   "foldl'",
+	"builtins.elem":                "elem",
+	"lib.elem":                     "elem",
+	"lib.lists.elem":               "elem",
+	"builtins.any":                 "any",
+	"lib.any":                      "any",
+	"lib.lists.any":                "any",
+	"builtins.all":                 "all",
+	"lib.all":                      "all",
+	"lib.lists.all":                "all",
+	"builtins.length":              "length",
+	"lib.length":                   "length",
+	"builtins.head":                "head",
+	"lib.head":                     "head",
+	"builtins.tail":                "tail",
+	"lib.tail":                     "tail",
+	"builtins.elemAt":              "elemAt",
+	"lib.elemAt":                   "elemAt",
+	"builtins.attrNames":           "attrNames",
+	"lib.attrNames":                "attrNames",
+	"builtins.attrValues":          "attrValues",
+	"lib.attrValues":               "attrValues",
+	"builtins.hasAttr":             "hasAttr",
+	"lib.hasAttr":                  "hasAttr",
+	"builtins.removeAttrs":         "removeAttrs",
+	"builtins.intersectAttrs":      "intersectAttrs",
+	"builtins.mapAttrs":            "mapAttrs",
+	"lib.mapAttrs":                 "mapAttrs",
+	"builtins.listToAttrs":         "listToAttrs",
+	"lib.listToAttrs":              "listToAttrs",
+	"builtins.catAttrs":            "catAttrs",
+	"lib.catAttrs":                 "catAttrs",
+	"builtins.concatStringsSep":    "concatStringsSep",
+	"lib.concatStringsSep":         "concatStringsSep",
 	"lib.strings.concatStringsSep": "concatStringsSep",
-	"builtins.genList":     "genList",
-	"lib.genList":          "genList",
-	"builtins.sort":        "sort",
-	"lib.sort":             "sort",
-	"builtins.groupBy":     "groupBy",
-	"builtins.partition":   "partition",
-	"builtins.isList":      "isList",
-	"builtins.isAttrs":     "isAttrs",
-	"builtins.isString":    "isString",
-	"builtins.isInt":       "isInt",
-	"builtins.isBool":      "isBool",
-	"builtins.isNull":      "isNull",
-	"builtins.toString":    "toString",
-	"toString":             "toString",
+	"builtins.genList":             "genList",
+	"lib.genList":                  "genList",
+	"builtins.sort":                "sort",
+	"lib.sort":                     "sort",
+	"builtins.groupBy":             "groupBy",
+	"builtins.partition":           "partition",
+	"builtins.isList":              "isList",
+	"builtins.isAttrs":             "isAttrs",
+	"builtins.isString":            "isString",
+	"builtins.isInt":               "isInt",
+	"builtins.isBool":              "isBool",
+	"builtins.isNull":              "isNull",
+	"builtins.toString":            "toString",
+	"toString":                     "toString",
 
 	// Pure nixpkgs lib combinators (normalized only when written with explicit lib.* prefix)
-	"lib.reverseList":            "reverseList",
-	"lib.lists.reverseList":      "reverseList",
-	"lib.unique":                 "unique",
-	"lib.lists.unique":           "unique",
-	"lib.filterAttrs":            "filterAttrs",
-	"lib.attrsets.filterAttrs":   "filterAttrs",
-	"lib.flatten":                "flatten",
-	"lib.lists.flatten":          "flatten",
-	"lib.mergeAttrsList":         "mergeAttrsList",
-	"lib.attrsets.mergeAttrsList": "mergeAttrsList",
-	"lib.foldr":                  "foldr",
-	"lib.lists.foldr":            "foldr",
-	"lib.foldl":                  "foldl",
-	"lib.lists.foldl":            "foldl",
-	"lib.mapAttrsToList":         "mapAttrsToList",
-	"lib.attrsets.mapAttrsToList": "mapAttrsToList",
-	"lib.optional":               "optional",
-	"lib.lists.optional":         "optional",
-	"lib.optionals":              "optionals",
-	"lib.lists.optionals":        "optionals",
-	"lib.concatMapStrings":       "concatMapStrings",
-	"lib.strings.concatMapStrings": "concatMapStrings",
-	"lib.concatMapStringsSep":    "concatMapStringsSep",
+	"lib.reverseList":                 "reverseList",
+	"lib.lists.reverseList":           "reverseList",
+	"lib.unique":                      "unique",
+	"lib.lists.unique":                "unique",
+	"lib.filterAttrs":                 "filterAttrs",
+	"lib.attrsets.filterAttrs":        "filterAttrs",
+	"lib.flatten":                     "flatten",
+	"lib.lists.flatten":               "flatten",
+	"lib.mergeAttrsList":              "mergeAttrsList",
+	"lib.attrsets.mergeAttrsList":     "mergeAttrsList",
+	"lib.foldr":                       "foldr",
+	"lib.lists.foldr":                 "foldr",
+	"lib.foldl":                       "foldl",
+	"lib.lists.foldl":                 "foldl",
+	"lib.mapAttrsToList":              "mapAttrsToList",
+	"lib.attrsets.mapAttrsToList":     "mapAttrsToList",
+	"lib.optional":                    "optional",
+	"lib.lists.optional":              "optional",
+	"lib.optionals":                   "optionals",
+	"lib.lists.optionals":             "optionals",
+	"lib.concatMapStrings":            "concatMapStrings",
+	"lib.strings.concatMapStrings":    "concatMapStrings",
+	"lib.concatMapStringsSep":         "concatMapStringsSep",
 	"lib.strings.concatMapStringsSep": "concatMapStringsSep",
-	"lib.count":                  "count",
-	"lib.lists.count":            "count",
-	"lib.pipe":                   "pipe",
-	"lib.trivial.pipe":           "pipe",
-	"lib.id":                     "id",
-	"lib.trivial.id":             "id",
-	"lib.const":                  "const",
-	"lib.trivial.const":          "const",
-	"lib.flip":                   "flip",
-	"lib.trivial.flip":           "flip",
-	"lib.compose":                "compose",
-	"lib.trivial.compose":        "compose",
+	"lib.count":                       "count",
+	"lib.lists.count":                 "count",
+	"lib.pipe":                        "pipe",
+	"lib.trivial.pipe":                "pipe",
+	"lib.id":                          "id",
+	"lib.trivial.id":                  "id",
+	"lib.const":                       "const",
+	"lib.trivial.const":               "const",
+	"lib.flip":                        "flip",
+	"lib.trivial.flip":                "flip",
+	"lib.compose":                     "compose",
+	"lib.trivial.compose":             "compose",
 }
 
 // builtinRenderName maps canonical builtin names back to valid Nix syntax.
@@ -193,8 +212,11 @@ func (g *EGraph) lowerRec(expr nixparse.Expr, src []byte, shadowed map[string]bo
 				rootVar = path[:idx]
 			}
 			// Never treat a locally shadowed variable (like `map` or `lib`) as a builtin!
-			// Note: `builtins.*` is only shadowed if `builtins` itself is shadowed.
-			if !shadowed[rootVar] {
+			// Note: `builtins.*` is only shadowed if `builtins` itself is lexically shadowed.
+			// Inside a `with` scope (`shadowed[WithScopeShadowKey]`), any non-global root
+			// identifier (including `lib`) may be bound by the `with` namespace.
+			withShadowed := shadowed[WithScopeShadowKey] && !isNixGlobalBuiltin(rootVar)
+			if !shadowed[rootVar] && !withShadowed {
 				if rootVar == "lib" {
 					g.HasLibScope = true
 				}
@@ -214,7 +236,7 @@ func (g *EGraph) lowerRec(expr nixparse.Expr, src []byte, shadowed map[string]bo
 		if n.Name == "null" && !shadowed["null"] {
 			return g.Add(ENode{Op: OpNull})
 		}
-		if n.Name == "lib" {
+		if n.Name == "lib" && !shadowed["lib"] && !shadowed[WithScopeShadowKey] {
 			g.HasLibScope = true
 		}
 		return g.Add(ENode{Op: OpIdent, Label: n.Name})
@@ -924,13 +946,13 @@ func isNixKeyword(s string) bool {
 }
 
 func isAtomicOpaque(s string) bool {
-	if len(s) < 2 {
-		return true
+	pf := nixparse.ParseBytes("<opaque-atom>", []byte(s))
+	if pf == nil || pf.Root == nil || len(pf.Errors) > 0 {
+		return false
 	}
-	if (s[0] == '(' && s[len(s)-1] == ')') ||
-		(s[0] == '[' && s[len(s)-1] == ']') ||
-		(s[0] == '{' && s[len(s)-1] == '}') ||
-		(s[0] == '"' && s[len(s)-1] == '"') {
+	switch pf.Root.(type) {
+	case *nixparse.Ident, *nixparse.IntLit, *nixparse.FloatLit, *nixparse.StringExpr,
+		*nixparse.PathExpr, *nixparse.ParenExpr, *nixparse.ListExpr, *nixparse.AttrSetExpr:
 		return true
 	}
 	return false

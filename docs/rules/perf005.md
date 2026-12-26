@@ -6,44 +6,45 @@
 | **Slug** | `elem-in-loop` |
 | **Severity** | `warning` |
 | **Category** | `complexity` |
-| **Auto-Fixable** | No (manual refactor) |
+| **Auto-fixable** | No (manual refactor) |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF005]` |
 
-## Overview
+## Why it hurts
 
-Calling `builtins.elem` or `lib.elem` inside `map`, `filter`, `concatMap`, `foldl'`, `any`, or `all` performs an O(m) linear scan on every element.
+`builtins.elem` scans a list sequentially from index `0` to `m - 1`, forcing each compared element until a match is found. Nesting `elem` inside `map`, `filter`, `concatMap`, `foldl'`, `any`, or `all` over `n` items yields `O(n * m)` equality checks:
 
-## Why this is slow
+- **C++ Nix**: Generates high `elem` call and equality-comparison CPU counts ([RT014](#rt014)), turning package, module, or test filters into quadratic evaluation hotspots.
+- **`iets`**: Same `O(n * m)` algorithmic complexity; each linear scan inside a worker task burns CPU and forces elements sequentially instead of performing `O(log m)` sorted-table lookup.
 
-`builtins.elem` compares elements sequentially from index 0 to `m - 1`. Nesting it inside a traversal of `n` items produces O(n * m) comparisons, which quickly becomes a hotspot on package lists, module lists, or test filters.
+Common in real codebases: 88 hits across `nixpkgs`.
 
-**Evaluation impact:** O(n * m) evaluation time on large collections.
-
-## Bad
+## Before (slow)
 
 ```nix
+# O(n * m): scans the entire `allowed` list for every element in `items`
 builtins.filter (x: builtins.elem x allowed) items
 ```
 
-## Good
+## After (fast)
 
 ```nix
+# O(m log m + n log m): build an attrset once, then binary-search per item
 let
   allowedSet = builtins.listToAttrs (
-    builtins.map (k: { name = k; value = true; }) allowed
+    builtins.map (name: { inherit name; value = true; }) allowed
   );
 in
 builtins.filter (x: allowedSet ? ${x}) items
 ```
 
-## How to fix
+When filtering an attribute set by a key list, prefer `builtins.intersectAttrs` or `builtins.removeAttrs` directly ([PERF031](#perf031), [PERF032](#perf032)). If both needle and haystack are loop-invariant (neither depends on the loop variable), hoist the `elem` call into a `let` binding outside the loop instead.
 
-When elements are strings without context, convert the searched list into an attrset once outside the loop (`builtins.listToAttrs` or `lib.genAttrs`) and test `set ? ${x}` in O(log m). For attrset keys, use `builtins.intersectAttrs` or `builtins.removeAttrs` directly.
+## When to ignore / Edge cases
 
-## Caveats
+- **Non-string or context-bearing elements**: Nix attrset keys must be strings without string context. Lists of integers, derivations, attrsets, or store-path strings cannot be indexed by an attrset; suppress with `# nixperf: ignore[PERF005]`.
+- **Small lists**: When `m` is tiny (e.g., 2–8 items), building a `listToAttrs` lookup table costs more than the linear scan itself.
 
-Attrset keys can only be strings without string context. For polymorphic lists (integers, derivations, attrsets, or strings with context), `elem` cannot be replaced by an attrset lookup; suppress with `# nixperf: ignore[PERF005]`.
+## See also
 
-## Related
-
-[PERF009](#perf009), [RT010](#rt010)
+[RT010](#rt010), [RT014](#rt014), [PERF009](#perf009), [PERF031](#perf031), [PERF032](#perf032), [PERF039](#perf039)

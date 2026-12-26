@@ -32,28 +32,61 @@ func FormatLLM(rep *Report) string {
 	// Group findings by kind in descending severity order.
 	kindOrder := []string{
 		KindExponentialRecursion,
+		KindCrossFileSuperlinear,
 		KindQuadraticFold,
 		KindRecursiveQuadratic,
 		KindNestedLinearScan,
 		KindThunkTower,
+		KindNixOSUnconditionalEval,
+		KindNixOSMkMergeLoop,
+		KindNixOSSubmoduleFanout,
+	}
+	rendered := make(map[string]bool, len(kindOrder))
+	renderGroup := func(kind string, group []Finding) {
+		fmt.Fprintf(&b, "## `%s` (%d)\n\n", kind, len(group))
+		for _, f := range group {
+			fmt.Fprintf(&b, "### `%s` (%s) at `%s:%d:%d`\n",
+				f.FunctionName, f.BigO, f.File, f.Line, f.Col)
+			if f.Polynomial != "" {
+				fmt.Fprintf(&b, "- **Cost polynomial**: `%s`\n", f.Polynomial)
+			}
+			if len(f.CallChain) > 0 {
+				fmt.Fprintf(&b, "- **Call chain**: `%s`\n", strings.Join(f.CallChain, " -> "))
+			}
+			fmt.Fprintf(&b, "- **Analysis**: %s\n", f.Explanation)
+			fmt.Fprintf(&b, "- **Suggestion**: %s\n\n", f.Suggestion)
+		}
 	}
 	for _, kind := range kindOrder {
+		rendered[kind] = true
 		var group []Finding
 		for _, f := range rep.Findings {
 			if f.Kind == kind {
 				group = append(group, f)
 			}
 		}
-		if len(group) == 0 {
-			continue
+		if len(group) > 0 {
+			renderGroup(kind, group)
 		}
-		fmt.Fprintf(&b, "## `%s` (%d)\n\n", kind, len(group))
-		for _, f := range group {
-			fmt.Fprintf(&b, "### `%s` (%s) at `%s:%d:%d`\n",
-				f.FunctionName, f.BigO, f.File, f.Line, f.Col)
-			fmt.Fprintf(&b, "- **Cost polynomial**: `%s`\n", f.Polynomial)
-			fmt.Fprintf(&b, "- **Analysis**: %s\n", f.Explanation)
-			fmt.Fprintf(&b, "- **Suggestion**: %s\n\n", f.Suggestion)
+	}
+	// Render any additional finding kinds not in kindOrder.
+	var extraKinds []string
+	extraSeen := make(map[string]bool)
+	for _, f := range rep.Findings {
+		if !rendered[f.Kind] && !extraSeen[f.Kind] {
+			extraSeen[f.Kind] = true
+			extraKinds = append(extraKinds, f.Kind)
+		}
+	}
+	for _, kind := range extraKinds {
+		var group []Finding
+		for _, f := range rep.Findings {
+			if f.Kind == kind {
+				group = append(group, f)
+			}
+		}
+		if len(group) > 0 {
+			renderGroup(kind, group)
 		}
 	}
 	return b.String()

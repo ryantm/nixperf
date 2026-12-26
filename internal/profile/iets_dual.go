@@ -26,7 +26,7 @@ type DualFrameCorrelation struct {
 	AllocPct            float64 `json:"alloc_pct"`
 	AllocSelfPct        float64 `json:"alloc_self_pct"`
 	AllocIntensityRatio float64 `json:"alloc_intensity_ratio"`
-	Classification      string  `json:"classification"` // "alloc-heavy-bloat", "cpu-tight-loop", "balanced-hot", "low-impact"
+	Classification      string  `json:"classification"` // "alloc-heavy-bloat", "cpu-tight-loop", "delegated-cpu", "balanced-hot", "low-impact"
 	Snippet             string  `json:"snippet,omitempty"`
 }
 
@@ -38,6 +38,7 @@ type DualProfileResult struct {
 	Target            string                 `json:"target,omitempty"`
 	EvalProfile       *ProfileResult         `json:"eval_profile,omitempty"`
 	AllocProfile      *ProfileResult         `json:"alloc_profile,omitempty"`
+	NixOSModules      *NixOSModuleSummary    `json:"nixos_modules,omitempty"`
 	TotalTimeSamples  int64                  `json:"total_time_samples"`
 	TotalAllocSamples int64                  `json:"total_alloc_samples"`
 	ArenaBytes        int64                  `json:"arena_bytes"`
@@ -275,7 +276,7 @@ func CorrelateIetsDual(evalRes, allocRes *ProfileResult, topN int) *DualProfileR
 		}
 
 		ratio := allocPct / math.Max(0.1, timePct)
-		cls := classifyDualFrame(timePct, allocPct, ratio)
+		cls := classifyDualFrame(timePct, timeSelfPct, allocPct, allocSelfPct, ratio)
 
 		frames = append(frames, DualFrameCorrelation{
 			Display:             key,
@@ -333,6 +334,9 @@ func CorrelateIetsDual(evalRes, allocRes *ProfileResult, topN int) *DualProfileR
 		return bloat[i].Display < bloat[j].Display
 	})
 	sort.Slice(cpuLoops, func(i, j int) bool {
+		if cpuLoops[i].TimeSelfPct != cpuLoops[j].TimeSelfPct {
+			return cpuLoops[i].TimeSelfPct > cpuLoops[j].TimeSelfPct
+		}
 		if cpuLoops[i].TimePct != cpuLoops[j].TimePct {
 			return cpuLoops[i].TimePct > cpuLoops[j].TimePct
 		}
@@ -365,15 +369,35 @@ func CorrelateIetsDual(evalRes, allocRes *ProfileResult, topN int) *DualProfileR
 	res.AllocHeavyBloat = bloat
 	res.CPUTightLoops = cpuLoops
 	res.BalancedHot = balanced
+	if evalRes != nil {
+		if evalRes.NixOSModules != nil && evalRes.NixOSModules.Detected {
+			res.NixOSModules = evalRes.NixOSModules
+		} else if nm := DetectNixOSModules(evalRes, topN); nm != nil && nm.Detected {
+			res.NixOSModules = nm
+		}
+	}
+	if res.NixOSModules == nil && allocRes != nil {
+		if allocRes.NixOSModules != nil && allocRes.NixOSModules.Detected {
+			res.NixOSModules = allocRes.NixOSModules
+		} else if nm := DetectNixOSModules(allocRes, topN); nm != nil && nm.Detected {
+			res.NixOSModules = nm
+		}
+	}
 	return res
 }
 
-func classifyDualFrame(timePct, allocPct, ratio float64) string {
+func classifyDualFrame(timePct, timeSelfPct, allocPct, allocSelfPct, ratio float64) string {
+	_ = allocSelfPct
 	if allocPct >= 1.0 && ratio >= 2.0 {
 		return "alloc-heavy-bloat"
 	}
 	if timePct >= 1.0 && ratio <= 0.5 {
-		return "cpu-tight-loop"
+		// Distinguish genuine self-time CPU tight loops from entry-point wrappers
+		// (e.g. a module line that merely forces `pkgs.openssh` with ~0% self time).
+		if timeSelfPct >= 0.5 || (timeSelfPct > 0 && timeSelfPct/timePct >= 0.10) {
+			return "cpu-tight-loop"
+		}
+		return "delegated-cpu"
 	}
 	if timePct >= 1.0 || allocPct >= 1.0 {
 		return "balanced-hot"
@@ -428,11 +452,11 @@ func FormatDualLLM(r *DualProfileResult) string {
 	}
 
 	b.WriteString("## 1. Unified Time × Alloc Matrix\n\n")
-	b.WriteString("| Frame | Scope | Time % | Alloc % | Alloc/Time Ratio | Classification |\n")
+	b.WriteString("| Frame | Scope | Time % (Self %) | Alloc % (Self %) | Alloc/Time Ratio | Classification |\n")
 	b.WriteString("| --- | --- | ---: | ---: | ---: | --- |\n")
 	for _, f := range r.Frames[:min(20, len(r.Frames))] {
-		fmt.Fprintf(&b, "| `%s` | %s | %.1f%% | %.1f%% | %.2fx | `%s` |\n",
-			f.Display, f.Scope, f.TimePct, f.AllocPct, f.AllocIntensityRatio, f.Classification)
+		fmt.Fprintf(&b, "| `%s` | %s | %.1f%% (%.1f%%) | %.1f%% (%.1f%%) | %.2fx | `%s` |\n",
+			f.Display, f.Scope, f.TimePct, f.TimeSelfPct, f.AllocPct, f.AllocSelfPct, f.AllocIntensityRatio, f.Classification)
 	}
 	b.WriteString("\n")
 
@@ -440,8 +464,8 @@ func FormatDualLLM(r *DualProfileResult) string {
 		b.WriteString("## 2. Allocation-Heavy Bloat (`alloc-heavy-bloat`)\n")
 		b.WriteString("*High arena allocation share with relatively low CPU share — prime targets for reducing `//`/`++` copies, temporary attrsets, or un-hoisted thunks.*\n\n")
 		for i, f := range r.AllocHeavyBloat[:min(10, len(r.AllocHeavyBloat))] {
-			fmt.Fprintf(&b, "%d. **`%s`** — Alloc **%.1f%%**, Time %.1f%% (ratio **%.2fx**)\n",
-				i+1, f.Display, f.AllocPct, f.TimePct, f.AllocIntensityRatio)
+			fmt.Fprintf(&b, "%d. **`%s`** — Alloc **%.1f%%** (self %.1f%%), Time %.1f%% (self %.1f%%, ratio **%.2fx**)\n",
+				i+1, f.Display, f.AllocPct, f.AllocSelfPct, f.TimePct, f.TimeSelfPct, f.AllocIntensityRatio)
 			if f.Snippet != "" {
 				fmt.Fprintf(&b, "   - Code: `%s`\n", f.Snippet)
 			}
@@ -451,10 +475,10 @@ func FormatDualLLM(r *DualProfileResult) string {
 
 	if len(r.CPUTightLoops) > 0 {
 		b.WriteString("## 3. CPU-Tight Loops (`cpu-tight-loop`)\n")
-		b.WriteString("*High CPU time share with relatively low arena allocation — optimize algorithmic complexity, lookup hot loops, or regex/string scans.*\n\n")
+		b.WriteString("*High self CPU time share with relatively low arena allocation — optimize algorithmic complexity, lookup hot loops, or regex/string scans.*\n\n")
 		for i, f := range r.CPUTightLoops[:min(10, len(r.CPUTightLoops))] {
-			fmt.Fprintf(&b, "%d. **`%s`** — Time **%.1f%%**, Alloc %.1f%% (ratio %.2fx)\n",
-				i+1, f.Display, f.TimePct, f.AllocPct, f.AllocIntensityRatio)
+			fmt.Fprintf(&b, "%d. **`%s`** — Time **%.1f%%** (self **%.1f%%**), Alloc %.1f%% (self %.1f%%, ratio %.2fx)\n",
+				i+1, f.Display, f.TimePct, f.TimeSelfPct, f.AllocPct, f.AllocSelfPct, f.AllocIntensityRatio)
 			if f.Snippet != "" {
 				fmt.Fprintf(&b, "   - Code: `%s`\n", f.Snippet)
 			}
@@ -466,13 +490,21 @@ func FormatDualLLM(r *DualProfileResult) string {
 		b.WriteString("## 4. Balanced Hotspots (`balanced-hot`)\n")
 		b.WriteString("*Significant in both CPU time and bump-arena allocations.*\n\n")
 		for i, f := range r.BalancedHot[:min(10, len(r.BalancedHot))] {
-			fmt.Fprintf(&b, "%d. **`%s`** — Time **%.1f%%**, Alloc **%.1f%%** (ratio %.2fx)\n",
-				i+1, f.Display, f.TimePct, f.AllocPct, f.AllocIntensityRatio)
+			fmt.Fprintf(&b, "%d. **`%s`** — Time **%.1f%%** (self %.1f%%), Alloc **%.1f%%** (self %.1f%%, ratio %.2fx)\n",
+				i+1, f.Display, f.TimePct, f.TimeSelfPct, f.AllocPct, f.AllocSelfPct, f.AllocIntensityRatio)
 			if f.Snippet != "" {
 				fmt.Fprintf(&b, "   - Code: `%s`\n", f.Snippet)
 			}
 		}
 		b.WriteString("\n")
+	}
+
+	nm := r.NixOSModules
+	if nm == nil && r.EvalProfile != nil && r.EvalProfile.NixOSModules != nil && r.EvalProfile.NixOSModules.Detected {
+		nm = r.EvalProfile.NixOSModules
+	}
+	if nm != nil && nm.Detected {
+		writeNixOSModulesMarkdown(&b, "## 5. NixOS / `evalModules` Module & Phase Attribution", nm)
 	}
 
 	return b.String()

@@ -1,4 +1,4 @@
-# PERF168: `lib.composeManyExtensions` on 0 or 1 overlay adds pure-Nix `foldr` wrapper overhead {#perf168}
+# PERF168 — Trivial `lib.composeManyExtensions` on 0 or 1 overlay {#perf168}
 
 | Field | Value |
 | --- | --- |
@@ -6,33 +6,40 @@
 | **Slug** | `compose-many-extensions-trivial` |
 | **Severity** | `info` |
 | **Category** | `nixpkgs` |
-| **Auto-Fixable** | Yes |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF168]` |
 
-## Overview
+## Why it hurts
 
-Calling `lib.composeManyExtensions [ ]` or `lib.composeManyExtensions [ f ]` wraps the overlay in pure-Nix `foldr composeExtensions` closures on every fixpoint evaluation.
+In Nixpkgs, `lib.composeManyExtensions` folds overlays with `lib.foldr lib.composeExtensions (_: _: { })`. Even when given an empty list `[ ]` or a single overlay `[ myOverlay ]`, it allocates the list, enters `foldr`, and wraps the overlay in `composeExtensions` curried closures (`final: prev: let prev' = ...; in prev' // ...`) that run on every fixpoint evaluation.
 
-## Why this is slow
+- **C++ Nix**: Unwrapping 0- or 1-element calls removes the redundant `foldr` and `composeExtensions` closures plus the vacuous `prev // { }` attrset merge layer, saving **56%–75% of GC allocations**, **88%–95% of thunks**, and **75%–79% of `Env` frames and Nix calls** for overlay dispatch.
+- **`iets`**: Avoids allocating extra closure thunks and intermediate fixpoint merge layers in worker bump arenas during Nixpkgs overlay evaluation.
 
-Unwrapping trivial 0- or 1-element `lib.composeManyExtensions` calls eliminates **56%–75% of GC allocations**, **88%–95% of thunks**, and **75%–79% of `Env` frames and Nix calls**.
-
-## Bad
-
-```nix
-lib.composeManyExtensions [ myOverlay ]
-```
-
-## Good
+## Before (slow)
 
 ```nix
-myOverlay
+{
+  emptyOverlay = lib.composeManyExtensions [ ];
+  singleOverlay = lib.composeManyExtensions [ myOverlay ];
+}
 ```
 
-## How to fix
+## After (fast)
 
-Run `nixperf lint -fix` or unwrap the single overlay directly.
+```nix
+{
+  emptyOverlay = final: prev: { };
+  singleOverlay = myOverlay;
+}
+```
 
-## Related
+## When to ignore / Edge cases
 
-[PERF015](#perf015), [PERF069](#perf069)
+- **Growing overlay lists**: If a flake temporarily has only one overlay in `lib.composeManyExtensions [ myOverlay ]` as a placeholder where more overlays will soon be added, the single-site overhead is tiny; keep it and suppress with `# nixperf: ignore[PERF168]` if readability matters more.
+- **Dynamic overlay lists**: Only literal 0- or 1-element lists are flagged; computed lists (e.g., `lib.composeManyExtensions overlayList`) are untouched.
+
+## See also
+
+[PERF015](#perf015), [PERF069](#perf069), [RT005](#rt005), [RT016](#rt016)

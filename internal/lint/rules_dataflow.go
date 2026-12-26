@@ -20,14 +20,6 @@ type foldLeakCtx struct {
 	deepForced   bool
 }
 
-func cloneBoolMap(m map[string]bool) map[string]bool {
-	out := make(map[string]bool, len(m))
-	for k, v := range m {
-		out[k] = v
-	}
-	return out
-}
-
 func cloneStringMap(m map[string]string) map[string]string {
 	out := make(map[string]string, len(m))
 	for k, v := range m {
@@ -40,9 +32,9 @@ func (c *foldLeakCtx) clone() *foldLeakCtx {
 	return &foldLeakCtx{
 		accParam:     c.accParam,
 		destructured: c.destructured,
-		forcedVars:   cloneBoolMap(c.forcedVars),
-		forcedFields: cloneBoolMap(c.forcedFields),
-		taintedLet:   cloneBoolMap(c.taintedLet),
+		forcedVars:   cloneSet(c.forcedVars),
+		forcedFields: cloneSet(c.forcedFields),
+		taintedLet:   cloneSet(c.taintedLet),
 		aliasField:   cloneStringMap(c.aliasField),
 		leakyFields:  c.leakyFields,
 		leakyIndices: c.leakyIndices,
@@ -431,7 +423,7 @@ func (a *analyzer) checkFoldlWHNFThunkLeak(app *nixparse.AppExpr, fnName string,
 		canFix := true
 		seqTargets := make([]string, 0, len(fieldList))
 		for _, k := range fieldList {
-			if !isValidNixIdentifier(k) {
+			if !isValidNixIdent(k) {
 				canFix = false
 				break
 			}

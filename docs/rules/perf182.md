@@ -1,32 +1,48 @@
-# PERF182: `static-trim-and-empty-string-builders` {#perf182}
+# PERF182 — Static `lib.trim` or empty string-builder helpers {#perf182}
 
-- **Severity**: `info`
-- **Category**: `memory`
-- **Auto-fix**: Yes (`nixperf lint -fix`)
+| Field | Value |
+| --- | --- |
+| **Rule ID** | `PERF182` |
+| **Slug** | `static-trim-and-empty-string-builders` |
+| **Severity** | `info` |
+| **Category** | `memory` |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
+| **Suppress** | `# nixperf: ignore[PERF182]` |
 
-## Problem
+## Why it hurts
 
-Calling `lib.trim` on a static string literal runs pure-Nix regex matching (`builtins.match`) at evaluation time to strip leading and trailing ASCII whitespace. Similarly, calling `lib.makeBinPath [ ]`, `lib.makeLibraryPath [ ]`, `lib.makeSearchPath sub [ ]`, or `lib.escapeShellArgs [ ]` on an empty list literal allocates closures and runs string-joining logic only to always return `""`.
+Calling `lib.trim` on a constant string literal executes a pure-Nix regex (`builtins.match "[[:space:]]*(.*[^[:space:]])[[:space:]]*"`) on every evaluation just to strip whitespace already known at write time. Likewise, passing an empty list `[ ]` to `lib.makeBinPath`, `lib.makeLibraryPath`, `lib.makeSearchPath sub`, or `lib.escapeShellArgs` invokes pure-Nix closures, `map`, and `concatStringsSep` only to return `""`.
+
+- **C++ Nix**: Folding these calls directly to string literals eliminates regex compilation/execution and pure-Nix helper overhead, cutting **87%–98% of GC allocations**, **99.8%–100% of thunks**, and **100% of `Env` frames and Nix calls**.
+- **`iets`**: Prevents allocating dead regex match lists and curried helper thunks in bump-allocated worker arenas.
+
+## Before (slow)
 
 ```nix
-# Unnecessary eval-time regex and helper overhead
-trimmed = lib.trim "  hello world  \n";
-emptyPath = lib.makeBinPath [ ];
+{
+  banner = lib.trim "  hello world  \n";
+  extraPath = lib.makeBinPath [ ];
+  extraFlags = lib.escapeShellArgs [ ];
+}
 ```
 
-## Fix
-
-Fold constant `lib.trim` literals and empty string-builder calls directly into string literals:
+## After (fast)
 
 ```nix
-trimmed = "hello world";
-emptyPath = "";
+{
+  banner = "hello world";
+  extraPath = "";
+  extraFlags = "";
+}
 ```
 
-## Benchmark Evidence
+## When to ignore / Edge cases
 
-Measured with `NIX_SHOW_STATS=1 NIX_COUNT_CALLS=1` subtracting pre-forced input baselines across $n \in \{50, 500, 2000\}$:
+- **Multiline indented strings**: Occasionally `lib.trim ''...''` is written intentionally to remove the trailing newline of a Nix `''...''` multiline block for readability; in a cold top-level definition, keeping it and suppressing with `# nixperf: ignore[PERF182]` has negligible runtime cost.
+- **Placeholder empty lists**: If `lib.makeBinPath [ ]` is a temporary placeholder soon to hold packages, keep it or write `""` until packages are added.
+- **Dynamic arguments**: Only constant string literals (for `lib.trim`) and literal `[ ]` (for path/shell-arg builders) are flagged.
 
-- **GC Allocations**: `-87.0%` to `-98.0%`
-- **Thunks**: `-99.8%` to `-100.0%`
-- **Envs / Function Calls**: `-100.0%`
+## See also
+
+[PERF173](#perf173), [PERF189](#perf189), [PERF200](#perf200), [RT011](#rt011)

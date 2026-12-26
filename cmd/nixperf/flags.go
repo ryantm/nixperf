@@ -17,6 +17,74 @@ func (m *multiFlag) Set(v string) error {
 	return nil
 }
 
+// expandExtraArgs expands repeatable extra-argument flags (such as -nix-args
+// and -iets-args) into individual CLI tokens, supporting both repeatable flags
+// and space-separated strings (with basic single/double quote preservation).
+func expandExtraArgs(vals []string) []string {
+	var out []string
+	for _, raw := range vals {
+		out = append(out, splitShellArgs(raw)...)
+	}
+	return out
+}
+
+func splitShellArgs(s string) []string {
+	var args []string
+	var cur strings.Builder
+	inToken := false
+	var quote byte
+	escaped := false
+
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			cur.WriteByte(c)
+			inToken = true
+			escaped = false
+			continue
+		}
+		if quote != 0 {
+			if c == '\\' && quote == '"' && i+1 < len(s) {
+				escaped = true
+				continue
+			}
+			if c == quote {
+				quote = 0
+				continue
+			}
+			cur.WriteByte(c)
+			inToken = true
+			continue
+		}
+		switch c {
+		case '\\':
+			if i+1 < len(s) {
+				escaped = true
+				inToken = true
+			} else {
+				cur.WriteByte(c)
+				inToken = true
+			}
+		case '\'', '"':
+			quote = c
+			inToken = true
+		case ' ', '\t', '\n', '\r':
+			if inToken {
+				args = append(args, cur.String())
+				cur.Reset()
+				inToken = false
+			}
+		default:
+			cur.WriteByte(c)
+			inToken = true
+		}
+	}
+	if inToken {
+		args = append(args, cur.String())
+	}
+	return args
+}
+
 // splitPassthroughArgs splits CLI arguments at the first "--" separator into
 // flag arguments and extra Nix passthrough arguments.
 func splitPassthroughArgs(args []string) (flagArgs []string, extraNixArgs []string) {
@@ -144,7 +212,7 @@ func isKnownValueFlag(tok string) bool {
 		"eval-file", "eval-attr", "target", "config", "preset", "profile",
 		"new-from-rev", "fail-on", "min-severity", "enable", "disable", "exclude",
 		"color", "prelude", "cache-dir", "watch-interval", "drv", "dump-dir",
-		"blast-radius", "bloat-kb", "top", "max-nodes":
+		"blast-radius", "bloat-kb", "top", "max-nodes", "nix-args", "iets-args":
 		return true
 	default:
 		return false

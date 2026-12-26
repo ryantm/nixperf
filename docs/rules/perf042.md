@@ -1,44 +1,41 @@
-# PERF042: `concatStrings (intersperse sep xs)` allocates an interleaved list instead of `builtins.concatStringsSep` {#perf042}
+# PERF042 — `concatStrings (intersperse sep xs)` allocates an interleaved list instead of `builtins.concatStringsSep` {#perf042}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF042` |
-| **Slug** | `concat-strings-intersperse` |
+| **Rule ID** | `PERF042` (`concat-strings-intersperse`) |
 | **Severity** | `warning` |
 | **Category** | `memory` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `iets-amplified` (C++ Nix & `iets`) |
 | **Suppress** | `# nixperf: ignore[PERF042]` |
 
-## Overview
+## Why it hurts
 
-`lib.intersperse sep xs` allocates a 2N-1 element list in pure Nix before `concatStrings` joins it.
+`lib.intersperse sep xs` is implemented in pure Nix using `builtins.genList` with modulo arithmetic to construct an intermediate list of length `2N - 1`, wrapping each element and separator in a thunk before `lib.concatStrings` (`builtins.concatStringsSep ""`) flattens it.
 
-## Why this is slow
+- **C++ Nix:** Allocates `2N - 1` list slots, `2N - 1` `genList` index/callback thunks, and closure `Env` frames on the Boehm GC heap before performing a second pass to measure and concatenate the string buffer. Native `builtins.concatStringsSep sep xs` iterates `xs` once in C++, summing byte lengths and writing directly into a single output buffer.
+- **`iets`:** Because `iets` uses bump-allocated per-worker arenas with no mid-eval GC, the entire `2N - 1` interleaved list and its thunks remain permanently resident in arena RSS for the lifetime of the evaluation.
 
-`lib.intersperse` uses pure-Nix `builtins.genList` with modulo arithmetic to build an intermediate list twice as long as `xs`. Native C++ `builtins.concatStringsSep sep xs` inserts the separator directly into a single output buffer.
+Measured across `n = 5..500`: **65%–84% fewer GC allocations**, **69%–92% fewer thunks**, and **~28% less CPU**. Occurs in `nixpkgs` (e.g., GCC build flag formatting).
 
-**Evaluation impact:** Measured across n=5..500: **65%–84% less GC allocation**, **69%–92% fewer thunks**, and **~28% less CPU**.
-
-## Bad
-
-```nix
-lib.concatStrings (lib.intersperse ", " items)
-```
-
-## Good
+## Before (slow)
 
 ```nix
-builtins.concatStringsSep ", " items
+lib.concatStrings (lib.intersperse ", " flags)
 ```
 
-## How to fix
+## After (fast)
 
-Replace with `builtins.concatStringsSep sep xs`. Safe deterministic rewrite via `nixperf lint -fix`.
+```nix
+builtins.concatStringsSep ", " flags
+```
 
-## Caveats
+## When to ignore / Edge cases
 
-Exact same output including empty and single-element lists.
+- **Semantic equivalence:** `builtins.concatStringsSep sep xs` produces identical output for empty (`[]`), singleton (`[ "a" ]`), and multi-element lists, and preserves string context identically.
+- **Non-string elements:** Neither `concatStrings` nor `concatStringsSep` coerces arbitrary integers or booleans; elements must be strings or path/derivation values coercible to strings.
+- If `lib.intersperse` is intentionally used on a non-string list (not wrapped in `concatStrings`), this rule does not fire. Suppress rare exceptions with `# nixperf: ignore[PERF042]`.
 
-## Related
+## See also
 
-[PERF003](#perf003)
+[PERF003](#perf003), [PERF049](#perf049), [RT023](#rt023), [RT031](#rt031)

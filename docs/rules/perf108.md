@@ -1,41 +1,42 @@
-# PERF108: `builtins.scopedImport` bypasses `fileEvalCache` and leaks parsed AST nodes {#perf108}
+# PERF108 — `builtins.scopedImport` bypasses `fileEvalCache` and leaks parsed AST nodes {#perf108}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF108` |
-| **Slug** | `scoped-import-uncached` |
+| **Rule ID** | `PERF108` (`scoped-import-uncached`) |
 | **Severity** | `warning` |
 | **Category** | `memory` |
-| **Auto-Fixable** | No |
+| **Auto-fixable** | No |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF108]` |
 
-## Overview
+## Why it hurts
 
-Unlike regular `import`, `builtins.scopedImport` (`src/libexpr/primops.cc:prim_scopedImport`) bypasses both `EvalState::fileEvalCache` and `importResolutionCache`, and calls `parse()` directly on every invocation.
+Regular `builtins.import ./file.nix` memoizes both path resolution (`importResolutionCache`) and the parsed/evaluated file (`fileEvalCache`), so importing the same `.nix` file 1,000 times parses it only once. `builtins.scopedImport scope ./file.nix` injects arbitrary bindings into the file's lexical scope, so C++ Nix **cannot** reuse `fileEvalCache`—every call re-reads the file from disk, re-runs the lexer/parser, and allocates a fresh AST tree into C++ Nix's non-garbage-collected `mem.exprs` arena, leaking memory permanently for the lifetime of the process.
 
-## Why this is slow
+In `iets`, repeated `scopedImport` similarly bypasses parsed-file sharing, forcing repeated parsing, IR compilation (`RT030`), and permanent bump-arena growth.
 
-Because Nix bump-allocates parsed AST nodes into `mem.exprs` (which is never garbage-collected), calling `builtins.scopedImport` repeatedly re-reads the file from disk, re-parses it from scratch, and permanently leaks a full copy of its AST in evaluator memory on every call.
-
-## Bad
+## Before (slow)
 
 ```nix
-builtins.map (scope: builtins.scopedImport scope ./template.nix) scopes
+builtins.map (cfg: builtins.scopedImport cfg ./template.nix) configs
 ```
 
-## Good
+## After (fast)
 
 ```nix
+# template.nix takes its scope explicitly as a function parameter: `{ name, port, ... }: ...`
 let
-  template = import ./template.nix; # parsed and cached once; returns `scope: ...`
+  renderTemplate = import ./template.nix;
 in
-builtins.map template scopes
+builtins.map renderTemplate configs
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Refactor the imported file to take its arguments explicitly as a Nix function (`{ a, b, ... }: ...`) and call `import ./file.nix` so Nix parses and caches it once in `fileEvalCache`.
+- **Evaluating unmodified third-party Nix expressions**: If you must evaluate an external `.nix` file that expects custom builtins or ambient globals (e.g. a Nix sandbox/REPL or legacy expression you cannot change into a function), `scopedImport` may be unavoidable. Call it as rarely as possible and avoid calling it inside loops.
+- **Even a single top-level call**: A one-shot top-level `scopedImport` leaks only one copy of that file's AST, though converting the target to a function `import ./file.nix scope` is cleaner, more explicit, and avoids non-standard scoping.
+- Suppress unavoidable uses with `# nixperf: ignore[PERF108]`.
 
-## Related
+## See also
 
-[PERF014](#perf014), [PERF021](#perf021), [PERF079](#perf079)
+[PERF014](#perf014), [PERF021](#perf021), [PERF079](#perf079), [RT005](#rt005), [RT025](#rt025), [RT030](#rt030)

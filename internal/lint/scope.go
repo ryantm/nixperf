@@ -1,8 +1,315 @@
 package lint
 
 import (
+	"strings"
+
 	"github.com/ryantm/nixperf/internal/nixparse"
 )
+
+type scopeKind uint8
+
+const (
+	scopeGlobal scopeKind = iota
+	scopeFormal           // pattern formals `{ lib, pkgs, ... }:`
+	scopeLambda           // single-parameter lambda `x: ...`
+	scopeLet              // `let ... in ...`
+	scopeRec              // `rec { ... }` or legacy `let { ... }`
+	scopeWith             // `with ns; ...`
+)
+
+type scopeFrame struct {
+	id          int
+	kind        scopeKind
+	bindings    map[string]bool
+	stdBindings map[string]bool // let/rec bindings aliasing standard nixpkgs `lib` or `builtins`
+	isTopLambda bool            // true for file-root single-param lambda (e.g. `lib: ...`)
+	withNS      string          // StaticCallPath of WithExpr.Namespace if static
+	withLit     bool            // true when WithExpr.Namespace is an AttrSetExpr literal
+}
+
+func isStandardLibOrBuiltinsNS(ns string) bool {
+	if ns == "" {
+		return false
+	}
+	switch ns {
+	case "builtins", "lib", "pkgs.lib",
+		"lists", "strings", "attrsets", "trivial", "types",
+		"filesystem", "fileset", "versions", "generators", "modules", "fixedPoints", "debug":
+		return true
+	}
+	return strings.HasPrefix(ns, "lib.") || strings.HasPrefix(ns, "pkgs.lib.") || strings.HasSuffix(ns, ".lib")
+}
+
+func isLibSubmoduleRoot(name string) bool {
+	switch name {
+	case "lists", "strings", "attrsets", "trivial", "types",
+		"filesystem", "fileset", "versions", "generators", "modules", "fixedPoints", "debug":
+		return true
+	}
+	return false
+}
+
+func isNixGlobalBuiltin(name string) bool {
+	switch name {
+	case "abort", "baseNameOf", "builtins", "derivation", "derivationStrict",
+		"dirOf", "false", "fetchGit", "fetchMercurial", "fetchTarball", "fetchTree",
+		"fromTOML", "import", "isNull", "map", "null", "placeholder", "removeAttrs",
+		"scopedImport", "throw", "toString", "true":
+		return true
+	}
+	return false
+}
+
+func isCallPackageFormalBuilder(name string) bool {
+	switch name {
+	case "mkDerivation", "buildGoModule", "buildRustPackage", "buildPythonPackage", "buildPythonApplication",
+		"runCommand", "runCommandLocal", "fetchFromGitHub", "fetchFromGitLab", "fetchgit", "fetchGit",
+		"buildImage", "cleanSourceWith", "writeText", "writeTextFile", "writeShellScript", "writeShellScriptBin",
+		"stdenv", "stdenvNoCC", "pkgs", "dockerTools":
+		return true
+	}
+	return false
+}
+
+func isStdLibSourcePath(p string) bool {
+	switch p {
+	case "pkgs", "nixpkgs", "self", "super", "final", "prev", "inputs.nixpkgs":
+		return true
+	}
+	return strings.HasSuffix(p, ".pkgs") || strings.HasSuffix(p, ".nixpkgs")
+}
+
+// classifyStandardBindings identifies let/rec bindings that merely alias standard
+// Nixpkgs `lib` or `builtins` members (e.g., `lib = pkgs.lib;`, `inherit (pkgs) lib;`,
+// `inherit (lib) forEach;`, `forEach = lib.forEach;`) so they are not treated as shadowing.
+func (a *analyzer) classifyStandardBindings(bindings []nixparse.Binding) map[string]bool {
+	var std map[string]bool
+	mark := func(k string) {
+		if std == nil {
+			std = make(map[string]bool)
+		}
+		std[k] = true
+	}
+	for _, b := range bindings {
+		switch nb := b.(type) {
+		case *nixparse.InheritBinding:
+			if nb.From != nil {
+				if fromPath, ok := nixparse.StaticCallPath(nb.From); ok {
+					if isStandardLibOrBuiltinsNS(fromPath) {
+						// Only treat as standard if the root (`lib` or `builtins`) isn't itself shadowed.
+						if !a.isCallShadowed(fromPath + ".__probe") {
+							for _, seg := range nb.Attrs {
+								if !seg.IsDynamic && seg.Static != "" {
+									mark(seg.Static)
+								}
+							}
+						}
+					} else if isStdLibSourcePath(fromPath) {
+						for _, seg := range nb.Attrs {
+							if !seg.IsDynamic && seg.Static == "lib" {
+								mark("lib")
+							}
+						}
+					}
+				}
+			} else {
+				// Bare `inherit x;` inherits `x` from outer scope without changing its meaning.
+				for _, seg := range nb.Attrs {
+					if !seg.IsDynamic && seg.Static != "" {
+						if seg.Static == "lib" {
+							if !a.isCallShadowed("lib.__probe") {
+								mark("lib")
+							}
+						} else if !a.isCallShadowed(seg.Static) {
+							mark(seg.Static)
+						}
+					}
+				}
+			}
+		case *nixparse.AttrBinding:
+			if len(nb.Path) != 1 || nb.Path[0].IsDynamic || nb.Path[0].Static == "" {
+				continue
+			}
+			name := nb.Path[0].Static
+			if rhsPath, ok := nixparse.StaticCallPath(nb.Value); ok {
+				if name == "lib" {
+					if rhsPath == "pkgs.lib" || rhsPath == "nixpkgs.lib" || rhsPath == "inputs.nixpkgs.lib" ||
+						strings.HasSuffix(rhsPath, ".lib") {
+						mark("lib")
+					}
+				} else if rhsPath == "builtins."+name && !a.isCallShadowed("builtins."+name) {
+					mark(name)
+				} else if (rhsPath == "lib."+name || rhsPath == "pkgs.lib."+name ||
+					(strings.HasPrefix(rhsPath, "lib.") && shortFnName(rhsPath) == name)) &&
+					!a.isCallShadowed(rhsPath) {
+					mark(name)
+				}
+			} else if name == "lib" {
+				// `let lib = import <nixpkgs/lib>;` or `let lib = import ./lib;`
+				if app, ok := nixparse.UnwrapParen(nb.Value).(*nixparse.AppExpr); ok {
+					fn, args := nixparse.FlattenApp(app)
+					if fnPath, ok := nixparse.StaticCallPath(fn); ok && (fnPath == "import" || fnPath == "builtins.import") && len(args) == 1 {
+						if sp, ok := nixparse.UnwrapParen(args[0]).(*nixparse.SearchPath); ok && sp.Raw == "<nixpkgs/lib>" {
+							mark("lib")
+						}
+					}
+				}
+			}
+		}
+	}
+	return std
+}
+
+func (a *analyzer) pushScopeFrame(kind scopeKind, bindings, stdBindings map[string]bool, isTopLambda bool, withNS string, withLit bool) {
+	a.nextScopeID++
+	a.scopeFrames = append(a.scopeFrames, scopeFrame{
+		id:          a.nextScopeID,
+		kind:        kind,
+		bindings:    bindings,
+		stdBindings: stdBindings,
+		isTopLambda: isTopLambda,
+		withNS:      withNS,
+		withLit:     withLit,
+	})
+}
+
+func (a *analyzer) popScopeFrame() {
+	if len(a.scopeFrames) > 0 {
+		a.scopeFrames = a.scopeFrames[:len(a.scopeFrames)-1]
+	}
+}
+
+// bindingScopeID returns the unique scopeFrame ID of the innermost lexical binding for name,
+// or 0 if name is free/global.
+func (a *analyzer) bindingScopeID(name string) int {
+	for i := len(a.scopeFrames) - 1; i >= 0; i-- {
+		f := a.scopeFrames[i]
+		if f.kind == scopeWith {
+			continue
+		}
+		if f.bindings[name] {
+			return f.id
+		}
+	}
+	return 0
+}
+
+// isCallShadowed reports whether a static call path (e.g. `map`, `filter`, `elem`, `forEach`,
+// `replicate`, `lib.singleton`, `builtins.map`) is shadowed by an enclosing `let`, `rec`,
+// lambda parameter, non-standard formal, or `with` scope.
+// Standard `{ lib, ... }:` formal parameters and standard aliases (`let lib = pkgs.lib;`,
+// `inherit (lib) forEach;`, `with lib;`) are NOT treated as shadowing.
+func (a *analyzer) isCallShadowed(fnName string) bool {
+	if fnName == "" {
+		return false
+	}
+	if dot := strings.IndexByte(fnName, '.'); dot >= 0 {
+		root := fnName[:dot]
+		switch {
+		case root == "builtins":
+			for i := len(a.scopeFrames) - 1; i >= 0; i-- {
+				f := a.scopeFrames[i]
+				switch f.kind {
+				case scopeLet, scopeRec:
+					if f.bindings["builtins"] {
+						return !f.stdBindings["builtins"]
+					}
+				case scopeLambda, scopeFormal:
+					if f.bindings["builtins"] {
+						return true
+					}
+				}
+			}
+			return false
+
+		case root == "lib":
+			for i := len(a.scopeFrames) - 1; i >= 0; i-- {
+				f := a.scopeFrames[i]
+				switch f.kind {
+				case scopeLet, scopeRec:
+					if f.bindings["lib"] {
+						return !f.stdBindings["lib"]
+					}
+				case scopeFormal:
+					if f.bindings["lib"] {
+						return false
+					}
+				case scopeLambda:
+					if f.bindings["lib"] {
+						return !f.isTopLambda
+					}
+				case scopeWith:
+					if f.withLit && f.bindings["lib"] {
+						return true
+					}
+				}
+			}
+			return false
+
+		case isLibSubmoduleRoot(root):
+			for i := len(a.scopeFrames) - 1; i >= 0; i-- {
+				f := a.scopeFrames[i]
+				switch f.kind {
+				case scopeLet, scopeRec:
+					if f.bindings[root] {
+						return !f.stdBindings[root]
+					}
+				case scopeFormal, scopeLambda:
+					if f.bindings[root] {
+						return true
+					}
+				case scopeWith:
+					if f.withLit && f.bindings[root] {
+						return true
+					}
+				}
+			}
+			return false
+
+		default:
+			return false
+		}
+	}
+
+	// Bare / unqualified call name.
+	name := fnName
+	if isCallPackageFormalBuilder(name) {
+		return false
+	}
+	isGlobal := isNixGlobalBuiltin(name)
+	for i := len(a.scopeFrames) - 1; i >= 0; i-- {
+		f := a.scopeFrames[i]
+		switch f.kind {
+		case scopeLet, scopeRec:
+			if f.bindings[name] {
+				return !f.stdBindings[name]
+			}
+		case scopeFormal, scopeLambda:
+			if f.bindings[name] {
+				return true
+			}
+		case scopeWith:
+			if !isGlobal {
+				if f.withLit && f.bindings[name] {
+					return true
+				}
+				if isStandardLibOrBuiltinsNS(f.withNS) {
+					return false
+				}
+			}
+		}
+	}
+	return false
+}
+
+// matchCall matches a call expression to shortName and rejects calls whose callee is shadowed.
+func (a *analyzer) matchCall(e nixparse.Expr, shortName string) (string, []nixparse.Expr, bool) {
+	full, args, ok := matchCall(e, shortName)
+	if !ok || a.isCallShadowed(full) {
+		return "", nil, false
+	}
+	return full, args, true
+}
 
 // freeVars returns the set of free identifier names referenced by expr.
 func freeVars(e nixparse.Expr) map[string]bool {
@@ -216,11 +523,7 @@ func isEmptyAttrSet(e nixparse.Expr) bool {
 }
 
 func isEmptyString(e nixparse.Expr) bool {
-	s, ok := nixparse.UnwrapParen(e).(*nixparse.StringExpr)
-	if !ok {
-		return false
-	}
-	lit, static := s.StaticString()
+	lit, static := nixparse.StaticString(e)
 	return static && lit == ""
 }
 

@@ -31,17 +31,31 @@ func TestEGraphMultiStepDeforestationAndFusion(t *testing.T) {
 			wantImproved: true,
 		},
 		{
-			name:         "map-filter-catAttrs discovery via exact hasAttr + select",
-			expr:         `builtins.map (x: x.foo) (builtins.filter (x: x ? foo) xs)`,
-			wantSubstr:   `builtins.catAttrs "foo" xs`,
+			name:         "map-filter-catAttrs discovery on statically-proven attrset list",
+			expr:         `builtins.map (x: x.foo) (builtins.filter (x: x ? foo) [ { foo = 1; } { bar = 2; } ])`,
+			wantSubstr:   `builtins.catAttrs "foo" [ { foo = 1; } { bar = 2; } ]`,
 			forbidSubstr: `filter`,
 			wantImproved: true,
 		},
 		{
-			name:         "concatMap + lib.optional -> catAttrs via 2-step e-graph saturation",
-			expr:         `builtins.concatMap (x: lib.optional (x ? bar) x.bar) xs`,
-			wantSubstr:   `builtins.catAttrs "bar" xs`,
+			name:         "map-filter on unknown list fuses safely to concatMap (not unsafe catAttrs)",
+			expr:         `builtins.map (x: x.foo) (builtins.filter (x: x ? foo) xs)`,
+			wantSubstr:   `builtins.concatMap`,
+			forbidSubstr: `catAttrs`,
+			wantImproved: true,
+		},
+		{
+			name:         "concatMap + lib.optional -> catAttrs on statically-proven attrset list",
+			expr:         `builtins.concatMap (x: lib.optional (x ? bar) x.bar) [ { bar = 1; } { foo = 2; } ]`,
+			wantSubstr:   `builtins.catAttrs "bar" [ { bar = 1; } { foo = 2; } ]`,
 			forbidSubstr: `optional`,
+			wantImproved: true,
+		},
+		{
+			name:         "concatMap + lib.optional on unknown list unfolds safely (not unsafe catAttrs)",
+			expr:         `builtins.concatMap (x: lib.optional (x ? bar) x.bar) xs`,
+			wantSubstr:   `builtins.concatMap`,
+			forbidSubstr: `catAttrs`,
 			wantImproved: true,
 		},
 		{
@@ -77,16 +91,23 @@ func TestEGraphMultiStepDeforestationAndFusion(t *testing.T) {
 			wantImproved: true,
 		},
 		{
-			name:         "filterAttrs hasAttr -> intersectAttrs",
-			expr:         `lib.filterAttrs (k: _: builtins.hasAttr k mask) attrs`,
-			wantSubstr:   `builtins.intersectAttrs mask attrs`,
+			name:         "filterAttrs hasAttr pure attrset -> intersectAttrs",
+			expr:         `lib.filterAttrs (k: _: builtins.hasAttr k { b = true; d = true; }) attrs`,
+			wantSubstr:   `builtins.intersectAttrs { b = true; d = true; } attrs`,
 			forbidSubstr: `filterAttrs`,
 			wantImproved: true,
 		},
 		{
-			name:         "filterAttrs not elem -> removeAttrs",
-			expr:         `lib.filterAttrs (k: _: !(builtins.elem k dropKeys)) attrs`,
-			wantSubstr:   `builtins.removeAttrs attrs dropKeys`,
+			name:         "filterAttrs hasAttr non-empty target -> intersectAttrs",
+			expr:         `lib.filterAttrs (k: _: builtins.hasAttr k mask) { a = 1; b = 2; }`,
+			wantSubstr:   `builtins.intersectAttrs mask { a = 1; b = 2; }`,
+			forbidSubstr: `filterAttrs`,
+			wantImproved: true,
+		},
+		{
+			name:         "filterAttrs not elem pure string list -> removeAttrs",
+			expr:         `lib.filterAttrs (k: _: !(builtins.elem k [ "a" "c" ])) attrs`,
+			wantSubstr:   `builtins.removeAttrs attrs [ "a" "c" ]`,
 			forbidSubstr: `filterAttrs`,
 			wantImproved: true,
 		},
@@ -169,8 +190,9 @@ in
 		`builtins.map (x: x + 1) (builtins.map (y: y * 2) xs)`,
 		`builtins.foldl' (acc: x: acc ++ [ (x * 3) ]) [ ] xs`,
 		`builtins.foldl' (acc: x: acc ++ [ x (x + 1) ]) [ ] xs`,
-		`lib.filterAttrs (k: _: builtins.hasAttr k mask) attrs`,
-		`lib.filterAttrs (k: _: !(builtins.elem k dropKeys)) attrs`,
+		`lib.filterAttrs (k: _: builtins.hasAttr k { b = true; d = true; z = true; }) attrs`,
+		`lib.filterAttrs (k: _: builtins.hasAttr k mask) { a = 1; b = 2; }`,
+		`lib.filterAttrs (k: _: !(builtins.elem k [ "a" "c" ])) attrs`,
 		`((a ++ b) ++ c) ++ d`,
 		`builtins.map (k: attrs.${k}) (builtins.attrNames attrs)`,
 		`builtins.elem 4 (lib.unique (lib.reverseList (builtins.filter (x: x > 0) xs)))`,
@@ -603,4 +625,131 @@ func lowerTestExpr(t *testing.T, g *EGraph, expr string) EClassID {
 		t.Fatalf("failed to lower %q", expr)
 	}
 	return id
+}
+
+func TestEGraphSoundnessHardening(t *testing.T) {
+	cfg := DefaultSaturateConfig()
+
+	t.Run("BUG-2: catAttrs must not fire on heterogeneous or unknown lists", func(t *testing.T) {
+		hetero := `builtins.map (x: x.k) (builtins.filter (x: x ? k) [ { k = 1; } 42 ])`
+		res, err := OptimizeExpr(hetero, cfg)
+		if err != nil {
+			t.Fatalf("OptimizeExpr error: %v", err)
+		}
+		if strings.Contains(res.Optimized, "catAttrs") {
+			t.Fatalf("BUG-2 regression: heterogeneous list rewritten to catAttrs: %s", res.Optimized)
+		}
+
+		heteroCM := `builtins.concatMap (x: if x ? k then [ x.k ] else [ ]) [ { k = 1; } 42 ]`
+		resCM, err := OptimizeExpr(heteroCM, cfg)
+		if err != nil {
+			t.Fatalf("OptimizeExpr error: %v", err)
+		}
+		if strings.Contains(resCM.Optimized, "catAttrs") {
+			t.Fatalf("BUG-2 regression: heterogeneous concatMap rewritten to catAttrs: %s", resCM.Optimized)
+		}
+	})
+
+	t.Run("BUG-3: bare filter is not a Nix global and with-scope taints lib", func(t *testing.T) {
+		bareFilter := `builtins.length (filter (x: x > 0) [ 1 2 ]) > 0`
+		res, err := OptimizeExpr(bareFilter, cfg)
+		if err != nil {
+			t.Fatalf("OptimizeExpr error: %v", err)
+		}
+		if res.Improved {
+			t.Fatalf("BUG-3 regression: bare non-global `filter` should not be rewritten, got %q", res.Optimized)
+		}
+
+		src := `lib.reverseList (lib.reverseList [ 1 2 ])`
+		parsed := nixparse.ParseBytes("<with>", []byte(src))
+		if len(parsed.Errors) > 0 || parsed.Root == nil {
+			t.Fatalf("parse failed")
+		}
+		resWith, err := OptimizeNixExpr(parsed.Root, []byte(src), map[string]bool{WithScopeShadowKey: true}, cfg, 1)
+		if err != nil {
+			t.Fatalf("OptimizeNixExpr error: %v", err)
+		}
+		if resWith.Improved {
+			t.Fatalf("BUG-3 regression: lib.* rewritten under WithScopeShadowKey: %q", resWith.Optimized)
+		}
+	})
+
+	t.Run("BUG-4: filterAttrs must not eagerly force impure rhs on empty/unknown attrsets", func(t *testing.T) {
+		mustNotRewrite := []string{
+			`lib.filterAttrs (k: _: builtins.hasAttr k (throw "boom")) { }`,
+			`lib.filterAttrs (k: _: !(builtins.hasAttr k (throw "boom"))) { }`,
+			`lib.filterAttrs (k: _: builtins.hasAttr k (throw "boom")) emptyAttrs`,
+			`lib.filterAttrs (k: _: !(builtins.hasAttr k (throw "boom"))) emptyAttrs`,
+			`lib.filterAttrs (k: _: !(builtins.elem k (throw "boom"))) { }`,
+			`lib.filterAttrs (k: _: !(builtins.elem k [ 1 2 ])) attrs`,
+			`lib.filterAttrs (k: _: builtins.hasAttr k mask) attrs`,
+		}
+		for _, expr := range mustNotRewrite {
+			res, err := OptimizeExpr(expr, cfg)
+			if err != nil {
+				t.Fatalf("OptimizeExpr(%q): %v", expr, err)
+			}
+			if res.Improved {
+				t.Errorf("BUG-4 regression: %q should not rewrite, got %q", expr, res.Optimized)
+			}
+		}
+	})
+
+	t.Run("BUG-5: strictness, error-swallowing, and type-erasing identities guarded", func(t *testing.T) {
+		mustNotRewrite := []string{
+			`if (throw "boom") then 1 else 1`,
+			`if 42 then 1 else 1`,
+			`if 42 then true else false`,
+			`builtins.elem 1 (builtins.filter (x: if x == 2 then throw "boom" else true) [ 1 2 ])`,
+			`builtins.any (x: x == 1) (builtins.filter (x: if x == 2 then throw "boom" else true) [ 1 2 ])`,
+			`builtins.length (builtins.filter (x: if x == 2 then throw "boom" else true) [ 1 2 ]) > 0`,
+			`builtins.map (x: x) 42`,
+			`builtins.mapAttrs (_: v: v) 42`,
+			`lib.reverseList (lib.reverseList 42)`,
+			`42 ++ [ ]`,
+			`[ ] ++ 42`,
+			`42 // { }`,
+			`{ } // 42`,
+			`42 && true`,
+			`true && 42`,
+			`42 || false`,
+			`false || 42`,
+			`true -> 42`,
+			`!!42`,
+			`builtins.length (if (throw "boom") then [ 1 ] else [ 2 ])`,
+		}
+		for _, expr := range mustNotRewrite {
+			res, err := OptimizeExpr(expr, cfg)
+			if err != nil {
+				t.Fatalf("OptimizeExpr(%q): %v", expr, err)
+			}
+			if res.Improved {
+				t.Errorf("BUG-5 regression: %q must NOT rewrite, got %q (rules=%v)", expr, res.Optimized, res.Stats.RulesFired)
+			}
+		}
+
+		// Positive checks: sound typed & pure cases MUST still optimize!
+		mustRewrite := []struct {
+			expr string
+			want string
+		}{
+			{`if (1 < 2) then 42 else 42`, `42`},
+			{`if (a == b) then true else false`, `a == b`},
+			{`builtins.map (x: x) [ 1 2 3 ]`, `[ 1 2 3 ]`},
+			{`[ 1 2 ] ++ [ ]`, `[ 1 2 ]`},
+			{`{ a = 1; } // { }`, `{ a = 1; }`},
+			{`(a == b) && true`, `a == b`},
+			{`(a == b) || false`, `a == b`},
+			{`!!(a == b)`, `a == b`},
+		}
+		for _, tc := range mustRewrite {
+			res, err := OptimizeExpr(tc.expr, cfg)
+			if err != nil {
+				t.Fatalf("OptimizeExpr(%q): %v", tc.expr, err)
+			}
+			if !res.Improved || res.Optimized != tc.want {
+				t.Errorf("expected %q -> %q, got Improved=%v out=%q", tc.expr, tc.want, res.Improved, res.Optimized)
+			}
+		}
+	})
 }

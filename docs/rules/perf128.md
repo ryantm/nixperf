@@ -6,33 +6,37 @@
 | **Slug** | `length-split-string-infix-check` |
 | **Severity** | `warning` |
 | **Category** | `memory` |
-| **Auto-Fixable** | Yes |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | C++ Nix & iets |
 | **Suppress** | `# nixperf: ignore[PERF128]` |
 
-## Overview
+## Why it hurts
 
-Testing whether a non-empty delimiter `sep` appears inside `s` via `builtins.length (lib.splitString sep s) > 1` (or `!= 1`, `>= 2`, `== 1`, `<= 1`, `< 2`) splits the entire string only to discard every token.
+`lib.splitString sep s` escapes `sep` into a POSIX extended regular expression, calls C++ `builtins.split` (which runs two regex scans over `s` and allocates an alternating list of unmatched substrings and match-capture lists), filters out the match lists in pure Nix, and copies string context via `addContextFrom` onto every fragment. Testing `builtins.length (lib.splitString sep s) > 1` (or `!= 1`, `>= 2`, `== 1`, `<= 1`, `< 2`) throws away the entire allocated list of substrings just to answer a boolean substring-presence question.
 
-## Why this is slow
+In **C++ Nix**, replacing this with `lib.hasInfix sep s` eliminates **86%–97% of GC allocations**, **85%–87% of thunks**, and **75%–80% of `Env` frames** (and avoids regex split storms surfaced by [RT011](#rt011)). In **`iets`**, avoiding the discarded split list prevents permanent worker-arena bloat, since bump arenas do not reclaim temporary lists mid-evaluation.
 
-`lib.splitString` invokes C++ `builtins.split`, which runs `std::regex_search` twice over the entire string, filters out match lists, and copies every segment with `addContextFrom`. Replacing with `lib.hasInfix sep s` (which checks a single `builtins.replaceStrings` / substring match) saves **86%–97% of GC allocations**, **85%–87% of thunks**, and **75%–80% of `Env` frames**.
-
-## Bad
+## Before (slow)
 
 ```nix
-lib.length (lib.splitString "/" conf.privateKey) > 1
+hasSlash = lib.length (lib.splitString "/" conf.privateKey) > 1;
+noColon = builtins.length (lib.splitString ":" hostPort) == 1;
 ```
 
-## Good
+## After (fast)
 
 ```nix
-lib.hasInfix "/" conf.privateKey
+hasSlash = lib.hasInfix "/" conf.privateKey;
+noColon = !(lib.hasInfix ":" hostPort);
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Run `nixperf lint -fix` or replace `length (lib.splitString sep s) > 1` with `lib.hasInfix sep s` (and `== 1` with `!(lib.hasInfix sep s)`) for non-empty static separators.
+- **Empty separator**: `nixperf` intentionally requires a static **non-empty** separator because `builtins.length (lib.splitString "" "") == 1` (`> 1` is `false`), whereas `lib.hasInfix "" ""` is `true`.
+- **Hot loops with static literals**: Inside a tight traversal loop with a constant ASCII delimiter, `builtins.match ".*<escaped>.*" "${s}" != null` is even faster than `lib.hasInfix` (see [PERF165](#perf165)).
+- **Coercion / string context**: Both `lib.splitString` and `lib.hasInfix` coerce path-like inputs via string interpolation (`"${s}"`), preserving semantics for strings and derivations.
+- Suppress specific cases with `# nixperf: ignore[PERF128]`.
 
-## Related
+## See also
 
-[PERF121](#perf121), [RT011](#rt011)
+[PERF121](#perf121), [PERF143](#perf143), [PERF165](#perf165), [RT011](#rt011)

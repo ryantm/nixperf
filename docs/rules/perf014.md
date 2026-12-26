@@ -6,42 +6,43 @@
 | **Slug** | `repeated-import-nixpkgs` |
 | **Severity** | `error` |
 | **Category** | `nixpkgs` |
-| **Auto-Fixable** | No (manual refactor) |
+| **Auto-fixable** | No (manual refactor) |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF014]` |
 
-## Overview
+## Why it hurts
 
-Importing `nixpkgs` inside a lambda/map or multiple times in a file evaluates separate full Nixpkgs fixpoints.
+While Nix's `fileEvalCache` memoizes parsing `nixpkgs/default.nix` into a lambda, calling that lambda (`import nixpkgs { inherit system; }`) creates a brand-new 25,000+ attribute Nixpkgs fixed point every time. Placing `import nixpkgs { ... }` inside a `map`/lambda or repeating it across files prevents thunk sharing between instances:
 
-## Why this is slow
+- **C++ Nix**: Each redundant Nixpkgs instantiation adds roughly **50–250 MiB Peak RSS** and **200–1,000 ms CPU** as stdenv stages, `lib`, and package thunks are allocated from scratch ([RT004](#rt004), [RT005](#rt005)).
+- **`iets`**: Every duplicate instantiation recompiles/re-instantiates a massive thunk graph into non-reclaimed bump arenas and multiplies IR/eval work ([RT030](#rt030)).
 
-Every `import nixpkgs { ... }` instantiates a fresh 25,000+ attribute Nixpkgs fixpoint, allocating closure environments, package thunks, and stdenv graphs that cannot be shared across instances.
+Observed across 5 sites in `nixpkgs`.
 
-**Evaluation impact:** 50–250 MiB Peak RSS and 200–1000 ms CPU per redundant Nixpkgs instantiation; triggers [RT004](#rt004) and [RT005](#rt005).
-
-## Bad
+## Before (slow)
 
 ```nix
+# Instantiates an entire fresh Nixpkgs fixpoint for every package name!
 builtins.map (pkg: (import nixpkgs { inherit system; }).${pkg}) names
 ```
 
-## Good
+## After (fast)
 
 ```nix
+# Instantiate Nixpkgs once per system/config and share the resulting attrset
 let
   pkgs = import nixpkgs { inherit system; };
 in
 builtins.map (pkg: pkgs.${pkg}) names
 ```
 
-## How to fix
+In NixOS or flake architectures, instantiate `pkgs` once at the top level (e.g., via `nixpkgs.legacyPackages.${system}` when no custom `config`/`overlays` are needed) and pass it down via function arguments or `specialArgs`.
 
-Instantiate `pkgs` once per system at the flake/top-level entry point and pass `pkgs` down via function arguments or `specialArgs`.
+## When to ignore / Edge cases
 
-## Caveats
+- **Subpath imports**: Importing a single module file from nixpkgs (e.g., `import <nixpkgs/nixos/modules/testing/test-instrumentation.nix>`) does *not* instantiate a Nixpkgs fixpoint; only full `import nixpkgs { ... }` calls carry this cost.
+- **Distinct `system`, `config`, or `overlays`**: Cross-compilation or distinct `allowUnfree`/overlay configurations genuinely require separate `pkgs` instances — hoist one shared binding per distinct configuration and suppress with `# nixperf: ignore[PERF014]`.
 
-Cross-compilation or distinct `config`/`overlays` genuinely require separate instances; hoist those once per distinct configuration.
+## See also
 
-## Related
-
-[PERF015](#perf015), [RT004](#rt004), [RT005](#rt005)
+[RT004](#rt004), [RT005](#rt005), [RT030](#rt030), [PERF015](#perf015), [PERF021](#perf021)

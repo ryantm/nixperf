@@ -102,6 +102,9 @@ func (a *analyzer) checkImpureEvalCacheBusterSelect(sel *nixparse.SelectExpr) {
 	if !ok {
 		return
 	}
+	if p == "builtins.currentSystem" && a.inFormalDefault > 0 {
+		return
+	}
 	switch p {
 	case "builtins.currentTime", "builtins.currentSystem", "builtins.getEnv":
 		a.emit("PERF081", sel.Span,
@@ -444,7 +447,7 @@ func (a *analyzer) checkLoopDirectLargeStaticElem(app *nixparse.AppExpr, fnName 
 			continue
 		}
 		seen[s] = true
-		entries = append(entries, fmt.Sprintf("%s = true;", formatNixAttrKey(s)))
+		entries = append(entries, fmt.Sprintf("%s = true;", escapeNixString(s)))
 	}
 	checkExpr := fmt.Sprintf("builtins.isString %s && (%s ? ${%s})", lam.Param, setVar, lam.Param)
 	if negated {
@@ -549,36 +552,6 @@ func extractLargeStaticStringList(e nixparse.Expr, minLen int) ([]string, bool) 
 		out = append(out, s)
 	}
 	return out, true
-}
-
-func formatNixAttrKey(s string) string {
-	// Quote safely as a Nix string literal attr key.
-	var b strings.Builder
-	b.WriteByte('"')
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '\\':
-			b.WriteString(`\\`)
-		case '"':
-			b.WriteString(`\"`)
-		case '$':
-			if i+1 < len(s) && s[i+1] == '{' {
-				b.WriteString(`\$`)
-			} else {
-				b.WriteByte('$')
-			}
-		case '\n':
-			b.WriteString(`\n`)
-		case '\r':
-			b.WriteString(`\r`)
-		case '\t':
-			b.WriteString(`\t`)
-		default:
-			b.WriteByte(s[i])
-		}
-	}
-	b.WriteByte('"')
-	return b.String()
 }
 
 // PERF087: Unbounded recursive attrset walk (`mapAttrsRecursive` / `filterAttrsRecursive` / `collect`) on `pkgs`/`nixpkgs`/`final`/`prev`.

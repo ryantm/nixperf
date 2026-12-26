@@ -6,39 +6,41 @@
 | **Slug** | `attr-names-elem-lookup` |
 | **Severity** | `warning` |
 | **Category** | `complexity` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `iets-amplified` |
 | **Suppress** | `# nixperf: ignore[PERF009]` |
 
-## Overview
+## Why it hurts
 
-Checking whether an attribute exists via `builtins.elem k (builtins.attrNames s)` allocates an O(n) list of all keys and scans it linearly.
+Nix attribute sets store their bindings sorted by interned symbol pointer, so `builtins.hasAttr k s` (or `s ? ${k}`) checks membership via a zero-allocation `O(log n)` binary search directly on `s`. By contrast, `builtins.elem k (builtins.attrNames s)` materializes a brand-new `n`-element list of string values and scans it linearly in `O(n)`:
 
-## Why this is slow
+- **C++ Nix**: Allocates an `O(n)` list and `n` string `Value` wrappers on the Boehm GC heap and compares keys sequentially ([RT014](#rt014)).
+- **`iets`**: The throwaway `attrNames` key list permanently occupies bump-arena memory until evaluation finishes ([RT031](#rt031)), compounding the `O(n)` vs `O(log n)` time penalty.
 
-Nix attrsets store bindings sorted by symbol pointer, so `builtins.hasAttr k s` (or `s ? ${k}`) performs a zero-allocation O(log n) binary search directly on the attrset. `attrNames` allocates a fresh list of every key string and `elem` scans it linearly.
+Observed across 6 sites in `nixpkgs` (100% sampled precision; all 6 auto-fixes parse cleanly).
 
-**Evaluation impact:** O(n) time and O(n) allocations vs O(log n) zero-allocation lookup.
-
-## Bad
-
-```nix
-builtins.elem key (builtins.attrNames set)
-```
-
-## Good
+## Before (slow)
 
 ```nix
-builtins.hasAttr key set
+# Allocates every key string into a list and scans linearly: O(n) time & space
+builtins.elem key (builtins.attrNames config.services)
 ```
 
-## How to fix
+## After (fast)
 
-Replace with `builtins.hasAttr key set` (or `set ? ${key}`). Safe deterministic rewrite via `nixperf lint -fix`.
+```nix
+# Zero-allocation O(log n) binary search on the sorted attrset bindings
+builtins.hasAttr key config.services
 
-## Caveats
+# Equivalent operator syntax when `key` is known to be a string:
+config.services ? ${key}
+```
 
-`builtins.hasAttr` requires `key` to be a string; if `key` may be a non-string where `elem` would simply return `false`, guard with `builtins.isString key && builtins.hasAttr key set`.
+## When to ignore / Edge cases
 
-## Related
+- **Non-string `key` values**: `builtins.elem` is polymorphic — if `key` is an integer, `null`, or attrset, `builtins.elem key (builtins.attrNames s)` returns `false`, whereas `builtins.hasAttr key s` throws a type error. When `key` is not guaranteed to be a string, guard with `builtins.isString key && builtins.hasAttr key s`.
+- **Intentional key-list reuse**: If `attrNames s` is already computed for another purpose and searched once, `hasAttr` on `s` is still faster and clearer; suppress rare edge cases with `# nixperf: ignore[PERF009]`.
 
-[PERF005](#perf005), [PERF011](#perf011)
+## See also
+
+[RT014](#rt014), [RT031](#rt031), [PERF005](#perf005), [PERF011](#perf011), [PERF039](#perf039)

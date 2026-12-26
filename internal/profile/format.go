@@ -224,60 +224,7 @@ func FormatLLM(r *ProfileResult) string {
 
 	// 4b. Auto-Detected NixOS / evalModules Module & Phase Attribution
 	if r.NixOSModules != nil && r.NixOSModules.Detected {
-		nm := r.NixOSModules
-		b.WriteString("## 4b. NixOS / `evalModules` Module & Phase Attribution\n\n")
-		fmt.Fprintf(&b, "- **Detected via**: %s\n", nm.DetectionReason)
-		if nm.TotalModuleSamples > 0 {
-			fmt.Fprintf(&b, "- **Module-system share**: **%.1f%%** (%s samples)\n", nm.ModuleSharePct, fmtInt(nm.TotalModuleSamples))
-		}
-		b.WriteString("\n")
-
-		if len(nm.PhaseBreakdown) > 0 {
-			b.WriteString("### `evalModules` Phase Breakdown\n\n")
-			b.WriteString("| Phase | Description | Samples | Eval % | Module % |\n")
-			b.WriteString("| --- | --- | ---: | ---: | ---: |\n")
-			for _, ph := range nm.PhaseBreakdown {
-				fmt.Fprintf(&b, "| `%s` | %s | %s | %.1f%% | %.1f%% |\n",
-					ph.Phase, ph.Label, fmtInt(ph.Samples), ph.Pct, ph.ModulePct)
-			}
-			b.WriteString("\n")
-		}
-
-		if len(nm.TopModules) > 0 {
-			b.WriteString("### Most Expensive Modules\n\n")
-			b.WriteString("| Module | Scope | Samples | Eval % | Dominant Phase |\n")
-			b.WriteString("| --- | --- | ---: | ---: | --- |\n")
-			for _, m := range nm.TopModules[:min(12, len(nm.TopModules))] {
-				fmt.Fprintf(&b, "| `%s` | %s | %s | %.1f%% | `%s` |\n",
-					m.Module, m.Scope, fmtInt(m.Samples), m.Pct, m.TopPhase)
-			}
-			b.WriteString("\n")
-		}
-
-		if len(nm.TopOptions) > 0 {
-			b.WriteString("### Most Expensive NixOS Option Paths\n\n")
-			b.WriteString("| Option Path | Module | Samples | Eval % | Source |\n")
-			b.WriteString("| --- | --- | ---: | ---: | --- |\n")
-			for _, opt := range nm.TopOptions[:min(12, len(nm.TopOptions))] {
-				snip := strings.ReplaceAll(opt.Snippet, "|", "\\|")
-				if len(snip) > 60 {
-					snip = snip[:57] + "..."
-				}
-				fmt.Fprintf(&b, "| `%s` | `%s` | %s | %.1f%% | `%s` |\n",
-					opt.OptionPath, opt.Module, fmtInt(opt.Samples), opt.Pct, snip)
-			}
-			b.WriteString("\n")
-		}
-
-		if len(nm.MergeHotspots) > 0 {
-			b.WriteString("### Top Module-System & Merge Hotspots\n\n")
-			b.WriteString("| Frame | Incl % | Self % |\n")
-			b.WriteString("| --- | ---: | ---: |\n")
-			for _, h := range nm.MergeHotspots[:min(8, len(nm.MergeHotspots))] {
-				fmt.Fprintf(&b, "| `%s` | %.1f%% | %.1f%% |\n", h.Display, h.InclPct, h.SelfPct)
-			}
-			b.WriteString("\n")
-		}
+		writeNixOSModulesMarkdown(&b, "## 4b. NixOS / `evalModules` Module & Phase Attribution", r.NixOSModules)
 	}
 
 	// 5. Top PrimOps & Function Call Counts
@@ -325,6 +272,65 @@ func FormatLLM(r *ProfileResult) string {
 	}
 
 	return b.String()
+}
+
+func writeNixOSModulesMarkdown(b *strings.Builder, heading string, nm *NixOSModuleSummary) {
+	if nm == nil || !nm.Detected {
+		return
+	}
+	b.WriteString(heading + "\n\n")
+	fmt.Fprintf(b, "- **Detected via**: %s\n", nm.DetectionReason)
+	if nm.TotalModuleSamples > 0 {
+		fmt.Fprintf(b, "- **Module-system share**: **%.1f%%** (%s samples)\n", nm.ModuleSharePct, fmtInt(nm.TotalModuleSamples))
+	}
+	b.WriteString("\n")
+
+	if len(nm.PhaseBreakdown) > 0 {
+		b.WriteString("### `evalModules` Phase Breakdown\n\n")
+		b.WriteString("| Phase | Description | Samples | Eval % | Module % |\n")
+		b.WriteString("| --- | --- | ---: | ---: | ---: |\n")
+		for _, ph := range nm.PhaseBreakdown {
+			fmt.Fprintf(b, "| `%s` | %s | %s | %.1f%% | %.1f%% |\n",
+				ph.Phase, ph.Label, fmtInt(ph.Samples), ph.Pct, ph.ModulePct)
+		}
+		b.WriteString("\n")
+	}
+
+	if len(nm.TopModules) > 0 {
+		b.WriteString("### Most Expensive Modules\n\n")
+		b.WriteString("| Module | Scope | Samples | Eval % | Dominant Phase |\n")
+		b.WriteString("| --- | --- | ---: | ---: | --- |\n")
+		for _, m := range nm.TopModules[:min(12, len(nm.TopModules))] {
+			fmt.Fprintf(b, "| `%s` | %s | %s | %.1f%% | `%s` |\n",
+				m.Module, m.Scope, fmtInt(m.Samples), m.Pct, m.TopPhase)
+		}
+		b.WriteString("\n")
+	}
+
+	if len(nm.TopOptions) > 0 {
+		b.WriteString("### Most Expensive NixOS Option Paths\n\n")
+		b.WriteString("| Option Path | Module | Samples | Eval % | Source |\n")
+		b.WriteString("| --- | --- | ---: | ---: | --- |\n")
+		for _, opt := range nm.TopOptions[:min(12, len(nm.TopOptions))] {
+			snip := strings.ReplaceAll(opt.Snippet, "|", "\\|")
+			if len(snip) > 60 {
+				snip = snip[:57] + "..."
+			}
+			fmt.Fprintf(b, "| `%s` | `%s` | %s | %.1f%% | `%s` |\n",
+				opt.OptionPath, opt.Module, fmtInt(opt.Samples), opt.Pct, snip)
+		}
+		b.WriteString("\n")
+	}
+
+	if len(nm.MergeHotspots) > 0 {
+		b.WriteString("### Top Module-System & Merge Hotspots\n\n")
+		b.WriteString("| Frame | Incl % | Self % |\n")
+		b.WriteString("| --- | ---: | ---: |\n")
+		for _, h := range nm.MergeHotspots[:min(8, len(nm.MergeHotspots))] {
+			fmt.Fprintf(b, "| `%s` | %.1f%% | %.1f%% |\n", h.Display, h.InclPct, h.SelfPct)
+		}
+		b.WriteString("\n")
+	}
 }
 
 func fmtInt(v int64) string {

@@ -1,40 +1,45 @@
-# PERF224: `lib.strings.normalizePath` on a constant string or pure-Nix `foldr`/`foldl` on `[ ]` {#perf224}
+# PERF224 — `lib.strings.normalizePath` on a constant string or pure-Nix `foldr`/`foldl` on `[ ]` {#perf224}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF224` |
-| **Slug** | `static-normalize-path-and-empty-foldr` |
+| **Rule ID** | `PERF224` (`static-normalize-path-and-empty-foldr`) |
 | **Severity** | `info` |
 | **Category** | `memory` |
-| **Auto-Fixable** | Yes |
-| **Suppress** | `# nixperf: ignore[PERF224]` |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
 
-## Overview
+## Why it hurts
 
-Calling `lib.strings.normalizePath` on a constant string literal runs `stringToCharacters` and a pure-Nix character fold at evaluation time, and calling pure-Nix `lib.foldr`/`lib.foldl`/`lib.fold` on `[ ]` allocates closures only to return the initial accumulator.
+This rule eliminates two pure-Nix allocation traps on constant inputs:
 
-## Why this is slow
+1. **`lib.strings.normalizePath` on a constant string**: Implemented in pure Nix via `lib.stringToCharacters` and a character-by-character fold, allocating a 1-character string and closure `Env` per byte of input (**94.8% extra GC allocations**, **100% more thunks**, **97.5% more function calls**).
+2. **Pure-Nix `lib.foldr` / `lib.foldl` / `lib.fold` on `[ ]`**: Unlike `builtins.foldl'`, these are pure-Nix recursive wrappers that allocate closures and helper thunks before discovering the list is empty (**58.5% extra GC allocations**, **99.9% more thunks**).
 
-`lib.strings.normalizePath` allocates a per-character string list and invokes a Nix closure on every character (**94.8% extra GC allocations**, **100% more thunks**, **97.5% more calls**). Pure-Nix `lib.foldr`/`lib.foldl` on `[ ]` adds **58.5% extra GC allocations** and **99.9% more thunks**.
+Both C++ Nix (Boehm GC churn) and `iets` (non-reclaimed bump-arena bytes) pay for every temporary character string and closure allocated.
 
-## Bad
-
-```nix
-lib.strings.normalizePath "/a//b///c/"
-lib.foldr (a: b: a + b) 0 [ ]
-```
-
-## Good
+## Before (slow)
 
 ```nix
-"/a/b/c/"
-0
+{
+  cleanPath = lib.strings.normalizePath "/a//b///c/";
+  emptySum = lib.foldr (a: b: a + b) 0 [ ];
+}
 ```
 
-## How to fix
+## After (fast)
 
-Run `nixperf lint -fix` or replace with the normalized string literal / initial fold value.
+```nix
+{
+  cleanPath = "/a/b/c/";
+  emptySum = 0;
+}
+```
 
-## Related
+## When to ignore / Edge cases
 
-[PERF026](#perf026), [PERF200](#perf200), [PERF208](#perf208)
+- **Laziness preserved**: On `[ ]`, `lib.foldr f init [ ]` and `lib.foldl f init [ ]` immediately return `init` without forcing `init` or `f`, so replacing with `init` preserves exact semantics.
+- **Unit tests**: In `nixpkgs`, the sole hit (`lib/tests/misc.nix`) unit-tests `lib.strings.normalizePath`. Suppress in test suites with `# nixperf: ignore[PERF224]`.
+
+## See also
+
+[PERF026](#perf026), [PERF200](#perf200), [PERF208](#perf208), [RT016](#rt016)

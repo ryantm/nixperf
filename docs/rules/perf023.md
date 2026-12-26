@@ -6,39 +6,42 @@
 | **Slug** | `lib-flatten-over-concat` |
 | **Severity** | `warning` |
 | **Category** | `evaluation` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `iets-amplified` |
 | **Suppress** | `# nixperf: ignore[PERF023]` |
 
-## Overview
+## Why it hurts
 
-`lib.flatten` recursively walks every element in pure Nix checking `isList`, whereas `builtins.concatMap` and `builtins.concatLists` are native C++ primops.
+`lib.flatten` is implemented recursively in pure Nix (`if isList x then concatMap flatten x else [ x ]`). For every leaf element it allocates a singleton list `[ x ]`, invokes `builtins.isList`, and dispatches recursive Nix closures — roughly **10x–50x slower** than single-level native C++ `builtins.concatMap` or `builtins.concatLists`:
 
-## Why this is slow
+- **C++ Nix**: Explodes thunk counts ([RT009](#rt009)) and allocates `O(n)` temporary singleton lists on the Boehm GC heap, even when the input is provably at most one level deep.
+- **`iets`**: Every pure-Nix recursive thunk and throwaway singleton list `[ x ]` stays permanently resident in worker bump arenas ([RT031](#rt031)), multiplying RSS bloat.
 
-`lib.flatten` is implemented in pure Nix and recurses through every element, allocating thunks and testing `builtins.isList` at every leaf. When you only need to flatten one level (such as `lib.flatten (map (x: [ ... ]) xs)`), `builtins.concatMap` or `builtins.concatLists` runs natively in C++.
+Observed across 161 sites in `nixpkgs`.
 
-**Evaluation impact:** 10x–50x slower evaluation and far more thunks than `builtins.concatMap`/`builtins.concatLists`; contributes to [RT009](#rt009).
-
-## Bad
+## Before (slow)
 
 ```nix
+# Pure-Nix recursive flatten over a provably 1-level list of lists
 lib.flatten (builtins.map (x: [ x (x + 1) ]) xs)
+
+lib.flatten [ listA listB listC ]
 ```
 
-## Good
+## After (fast)
 
 ```nix
+# Single-pass native C++ / iets primop
 builtins.concatMap (x: [ x (x + 1) ]) xs
+
+builtins.concatLists [ listA listB listC ]
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Replace `lib.flatten (map (x: [ ... ]) xs)` with `builtins.concatMap`, or single-level `lib.flatten listOfLists` with `builtins.concatLists`. Safe deterministic rewrite via `nixperf lint -fix` for provably single-level cases.
+- **Arbitrarily nested lists (CRITICAL)**: `builtins.concatLists` flattens *exactly one level* and throws if any top-level element is not a list. Do **not** replace `lib.flatten` when elements may themselves contain nested lists or bare scalars — for example, Python packages' `lib.flatten (builtins.attrValues finalAttrs.passthru.optional-dependencies)` where an `all` extra contains nested lists (accounting for ~61% of `nixpkgs` hits).
+- **Auto-fix safety**: `nixperf lint -fix` only emits fixes for provably single-level patterns (such as `lib.flatten (map (x: [ ... ]) xs)`). Suppress genuinely multi-level inputs with `# nixperf: ignore[PERF023]`.
 
-## Caveats
+## See also
 
-Only replace `lib.flatten` when the input is known to be at most 1 level nested (i.e. elements are not themselves arbitrary deeply-nested lists).
-
-## Related
-
-[PERF008](#perf008), [RT009](#rt009)
+[RT009](#rt009), [RT031](#rt031), [PERF008](#perf008), [PERF048](#perf048)

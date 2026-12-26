@@ -1,35 +1,48 @@
-# PERF196: `lib-trivial-inline-helpers` {#perf196}
+# PERF196 — Pure-Nix `lib.boolToYesNo`, `lib.mapNullable`, or `lib.concat` wrapper overhead {#perf196}
 
-- **Severity**: `warning`
-- **Category**: `evaluation`
-- **Auto-fix**: Yes (`nixperf lint -fix`)
+| Field | Value |
+| --- | --- |
+| **Rule ID** | `PERF196` |
+| **Slug** | `lib-trivial-inline-helpers` |
+| **Severity** | `info` |
+| **Category** | `evaluation` |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
+| **Suppress** | `# nixperf: ignore[PERF196]` |
 
-## Problem
+## Why it hurts
 
-Calling curried pure-Nix trivial wrappers (`lib.boolToYesNo b`, `lib.mapNullable f x`, or `lib.concat a b`) allocates extra `Env` frames, closures, and thunks where native Nix operators (`if ... then "yes" else "no"`, `if x == null then null else f x`, and `a ++ b`) execute directly in C++.
+`lib.boolToYesNo b`, `lib.mapNullable f x`, and `lib.concat a b` are trivial 1-line pure-Nix functions (`b: if b then "yes" else "no"`, `f: a: if a == null then a else f a`, `a: b: a ++ b`). Every call performs an attribute lookup on `lib`, dispatches one or two curried Nix closures, and allocates `Env` frames and thunks — whereas native Nix syntax (`if ... then ... else ...` and `++`) evaluates directly in C++ without allocating any closures.
+
+- **C++ Nix**: Inlining these wrappers removes the pure-Nix curried function calls and `Env` allocations, cutting **61%–99% of GC allocations**, **99.8%–100% of thunks**, **50%–76% of `Env` frames and Nix calls**, and **98%–100% of lookups** (102 sites across Nixpkgs: 94 `boolToYesNo`, 8 `mapNullable`).
+- **`iets`**: Eliminates dead curried `Env` frames and thunk wrappers from bump-allocated worker arenas and lets the IR compiler emit direct conditional / concat instructions.
+
+## Before (slow)
 
 ```nix
-# Curried pure-Nix wrapper calls
-opt = lib.boolToYesNo cfg.enable;
-val = lib.mapNullable (x: x + 1) maybePort;
-all = lib.concat listA listB;
+{
+  opt = lib.boolToYesNo cfg.enable;
+  nextPort = lib.mapNullable (p: p + 1) cfg.port;
+  combined = lib.concat baseArgs extraArgs;
+}
 ```
 
-## Fix
-
-Inline with native Nix syntax:
+## After (fast)
 
 ```nix
-opt = if cfg.enable then "yes" else "no";
-val = if maybePort == null then null else (x: x + 1) maybePort;
-all = listA ++ listB;
+{
+  opt = if cfg.enable then "yes" else "no";
+  nextPort = if cfg.port == null then null else cfg.port + 1;
+  combined = baseArgs ++ extraArgs;
+}
 ```
 
-## Benchmark Evidence
+## When to ignore / Edge cases
 
-Measured with `NIX_SHOW_STATS=1 NIX_COUNT_CALLS=1` subtracting pre-forced input baselines across $n \in \{50, 500, 2000\}$:
+- **Complex `mapNullable` expressions**: `PERF196` only matches `lib.mapNullable f x` when `x` is `null` or a pure identifier / simple attribute selection (e.g., `cfg.port`) so repeating `x` in `if x == null then null else f x` never evaluates an expensive function call twice. For a complex expression, keep `let x = ...; in if x == null then null else f x`.
+- **Higher-order usage**: Passing `lib.boolToYesNo` or `lib.concat` as a first-class function argument (e.g., `builtins.map lib.boolToYesNo flags` or `builtins.foldl' ...`) is not flagged.
+- **Cold one-shot config files**: Outside loops, `lib.boolToYesNo` in a single NixOS module has small absolute cost; suppress with `# nixperf: ignore[PERF196]` if you prefer the helper style.
 
-- **GC Allocations**: `-60.6%` to `-99.1%`
-- **Thunks**: `-99.8%` to `-100.0%`
-- **Envs / Function Calls**: `-50.0%` to `-76.2%`
-- **Lookups**: `-98.1%` to `-100.0%`
+## See also
+
+[PERF126](#perf126), [PERF175](#perf175), [PERF191](#perf191), [PERF203](#perf203), [RT016](#rt016)

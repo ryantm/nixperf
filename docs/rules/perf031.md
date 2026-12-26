@@ -6,35 +6,36 @@
 | **Slug** | `filter-attrs-remove-attrs` |
 | **Severity** | `warning` |
 | **Category** | `evaluation` |
-| **Auto-Fixable** | Yes (`nixperf lint -fix`) |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `iets-amplified` |
 | **Suppress** | `# nixperf: ignore[PERF031]` |
 
-## Overview
+## Why it hurts
 
-Using pure-Nix `lib.filterAttrs` to exclude keys (`k != key`, `!(elem k keys)`, or `!(other ? ${k})`) allocates `attrNames`, per-key lists, `{ name; value; }` records, and re-sorts via `listToAttrs`.
+`lib.filterAttrs` runs entirely in pure Nix as `listToAttrs (concatMap ... (attrNames set))`. When the predicate only excludes keys by name (`n != "foo"`, `!(elem n keys)`, or `!(excluded ? ${n})`), it allocates an `attrNames` list, per-key singleton/empty lists, `n` `{ name; value; }` attrsets, and re-sorts everything in `listToAttrs`:
 
-## Why this is slow
+- **C++ Nix**: Measured across `n = 5..500`, switching to single-pass native C++ `builtins.removeAttrs` cuts **56%–71% GC allocations**, **68%–95% thunks** ([RT009](#rt009)), and **10%–52% CPU** with zero Nix lambdas and zero re-sorting.
+- **`iets`**: Every intermediate `attrNames` list, singleton list, and `{ name; value; }` record stays permanently pinned in worker bump arenas ([RT031](#rt031)), amplifying the memory savings of `builtins.removeAttrs`.
 
-`lib.filterAttrs` runs in pure Nix (`listToAttrs (concatMap ... (attrNames set))`). When the predicate only excludes keys by name, native C++ `builtins.removeAttrs` removes them in a single pass with zero intermediate thunks, zero Nix lambdas, and zero re-sorting.
+Observed across 9 sites in `nixpkgs` (100% sampled precision; all emitted auto-fixes parse cleanly).
 
-**Evaluation impact:** Measured across n=5..500: **56%–71% less GC allocation**, **68%–95% fewer thunks**, and **10%–52% less CPU** with `builtins.removeAttrs`.
-
-## Bad
+## Before (slow)
 
 ```nix
-# Excluding a single key
+# Excluding a single key in pure Nix
 lib.filterAttrs (n: _: n != "default.nix") entries
 
 # Excluding a list of keys
 lib.filterAttrs (n: _: !(builtins.elem n [ "a" "b" ])) entries
 
-# Excluding keys from another attrset
+# Excluding keys present in another attrset
 lib.filterAttrs (n: _: !(excluded ? ${n})) entries
 ```
 
-## Good
+## After (fast)
 
 ```nix
+# Single-pass native primop with zero intermediate records or re-sorting
 builtins.removeAttrs entries [ "default.nix" ]
 
 builtins.removeAttrs entries [ "a" "b" ]
@@ -42,14 +43,11 @@ builtins.removeAttrs entries [ "a" "b" ]
 builtins.removeAttrs entries (builtins.attrNames excluded)
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Replace with `builtins.removeAttrs`. Deterministic safe auto-fixes apply automatically via `nixperf lint -fix` when the excluded key(s) are provably strings (static string literals, string-literal lists, or `builtins.attrNames other`).
+- **Non-string keys (CRITICAL)**: `builtins.removeAttrs` requires every element of the key list to be a string (no `null` or non-string values). If a variable `optKey` can be `null` at runtime (`n != optKey`), guard with `lib.optional (optKey != null) optKey` instead of `[ optKey ]`. `nixperf lint -fix` auto-fixes only when keys are provably strings.
+- **Value-dependent predicates**: Keep `lib.filterAttrs` when the predicate inspects the attribute value `v`; suppress special cases with `# nixperf: ignore[PERF031]`.
 
-## Caveats
+## See also
 
-`builtins.removeAttrs` requires every element in the key list to be a string; if a variable `k` could be `null` at runtime (e.g. `n != optKey` when `optKey = null`), guard with `lib.optional (optKey != null) optKey`.
-
-## Related
-
-[PERF032](#perf032), [PERF033](#perf033), [RT009](#rt009)
+[RT009](#rt009), [RT028](#rt028), [RT031](#rt031), [PERF032](#perf032), [PERF033](#perf033)

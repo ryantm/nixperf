@@ -1,4 +1,4 @@
-# PERF172: `head`, `last`, or `elemAt` on a literal list allocates the full list to extract one element {#perf172}
+# PERF172 — `head`, `last`, or `elemAt` on a literal list {#perf172}
 
 | Field | Value |
 | --- | --- |
@@ -6,33 +6,41 @@
 | **Slug** | `static-literal-list-index` |
 | **Severity** | `info` |
 | **Category** | `memory` |
-| **Auto-Fixable** | Yes |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF172]` |
 
-## Overview
+## Why it hurts
 
-Indexing directly into a literal list (`builtins.head [ a b ]`, `lib.last [ a b ]`, or `builtins.elemAt [ a b c ] 1`) allocates the list and thunks for discarded elements.
+Indexing directly into a literal list (`builtins.head [ a b ]`, `lib.last [ a b ]`, or `builtins.elemAt [ a b c ] 1`) allocates a contiguous `Value*` array for all elements, creates lazy thunks for every discarded sibling element, and performs a primop (or pure-Nix `lib.last`) call just to extract one statically known expression.
 
-## Why this is slow
+- **C++ Nix**: Referencing the indexed element directly eliminates the list allocation, discarded-element thunks, and primop/wrapper dispatch, cutting **68%–95% of GC allocations** and **98%–100% of thunks and lookups**.
+- **`iets`**: Avoids allocating throwaway list storage and unforced sibling thunks in worker bump arenas, reducing IR node count and arena footprint.
 
-Using the indexed element directly eliminates **68%–95% of GC allocations** and **98%–100% of thunks and lookups**.
-
-## Bad
-
-```nix
-builtins.elemAt [ a b c ] 1
-```
-
-## Good
+## Before (slow)
 
 ```nix
-b
+{
+  first = builtins.head [ "alpha" "beta" ];
+  second = builtins.elemAt [ a b c ] 1;
+}
 ```
 
-## How to fix
+## After (fast)
 
-Run `nixperf lint -fix` or reference the indexed element directly.
+```nix
+{
+  first = "alpha";
+  second = b;
+}
+```
 
-## Related
+## When to ignore / Edge cases
 
-[PERF059](#perf059), [PERF076](#perf076)
+- **Laziness**: In Nix, `builtins.head [ a (throw "boom") ]` does not force the discarded elements, so replacing it with `a` is strictly semantics-preserving!
+- **Out-of-bounds indices**: `PERF172` only fires when the index is a constant integer strictly within `[0, len - 1]`; invalid/out-of-bounds indices (such as negative tests) are untouched.
+- **Unit tests**: If you are explicitly unit-testing `builtins.head`, `lib.last`, or `builtins.elemAt` on literal inputs, suppress with `# nixperf: ignore[PERF172]`.
+
+## See also
+
+[PERF059](#perf059), [PERF076](#perf076), [PERF188](#perf188), [RT027](#rt027)

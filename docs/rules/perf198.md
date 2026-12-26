@@ -1,32 +1,48 @@
-# PERF198: `trivial-unique-and-unique-strings` {#perf198}
+# PERF198 — Redundant `lib.unique` or `lib.uniqueStrings` on already-unique lists {#perf198}
 
-- **Severity**: `info`
-- **Category**: `memory`
-- **Auto-fix**: Yes (`nixperf lint -fix`)
+| Field | Value |
+| --- | --- |
+| **Rule ID** | `PERF198` |
+| **Slug** | `trivial-unique-and-unique-strings` |
+| **Severity** | `info` |
+| **Category** | `memory` |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
+| **Suppress** | `# nixperf: ignore[PERF198]` |
 
-## Problem
+## Why it hurts
 
-Calling `lib.unique` or `lib.uniqueStrings` on a 0- or 1-element literal list (`[ ]`, `[ x ]`), or calling `lib.uniqueStrings` on `builtins.attrNames s` (which C++ Nix already guarantees sorted and duplicate-free) or another `lib.uniqueStrings`, runs unnecessary deduplication scaffolding.
+`lib.unique` runs an $O(n^2)$ pure-Nix `foldl'` + `elem` deduplication loop, and `lib.uniqueStrings` builds an intermediate attrset via `builtins.groupBy` / `builtins.attrNames`. Calling either helper on a 0- or 1-element literal list (`[ ]` or `[ x ]`) can never drop duplicates, and calling `lib.uniqueStrings` on `builtins.attrNames s` (which C++ Nix already guarantees sorted and duplicate-free) or on another `lib.uniqueStrings` repeats the entire attrset-backed deduplication pass for zero effect.
+
+- **C++ Nix**: Removing the redundant `unique` / `uniqueStrings` wrapper eliminates the intermediate `groupBy` attrset, closures, and `attrNames` rebuild, cutting **98%–99.9% of GC allocations** and **99.8%–100% of thunks and Nix calls**.
+- **`iets`**: Prevents dead `groupBy` attrsets and duplicate-checking thunks from permanently consuming worker bump-arena RAM.
+
+## Before (slow)
 
 ```nix
-# Redundant deduplication on already-unique lists
-keys = lib.uniqueStrings (builtins.attrNames attrs);
-single = lib.unique [ pkg ];
+{
+  keys = lib.uniqueStrings (builtins.attrNames attrs);
+  deduped = lib.uniqueStrings (lib.uniqueStrings tags);
+  single = lib.unique [ pkg ];
+}
 ```
 
-## Fix
-
-Remove the redundant `unique` / `uniqueStrings` wrapper:
+## After (fast)
 
 ```nix
-keys = builtins.attrNames attrs;
-single = [ pkg ];
+{
+  keys = builtins.attrNames attrs;
+  deduped = lib.uniqueStrings tags;
+  single = [ pkg ];
+}
 ```
 
-## Benchmark Evidence
+## When to ignore / Edge cases
 
-Measured with `NIX_SHOW_STATS=1 NIX_COUNT_CALLS=1` subtracting pre-forced input baselines across $n \in \{50, 500, 2000\}$:
+- **String coercion / sorting of `lib.uniqueStrings [ x ]`**: `lib.uniqueStrings [ x ]` checks that `x` is a string (via `groupBy`/`attrNames`), whereas `[ x ]` does not force `x` until demanded. For valid string elements, behavior is identical.
+- **`lib.unique` on `builtins.attrNames s`**: Even though `attrNames s` is already unique, `lib.uniqueStrings` is matched explicitly because it also guarantees identical sorted output; `lib.unique` on large string lists with potential duplicates should be upgraded to `lib.uniqueStrings` (when sorting is acceptable) rather than removed.
+- **Unit tests**: Suppress with `# nixperf: ignore[PERF198]` when testing `lib.unique` / `lib.uniqueStrings` edge cases.
 
-- **GC Allocations**: `-98.2%` to `-99.9%`
-- **Thunks**: `-99.8%`
-- **Envs / Function Calls**: `-100.0%`
+## See also
+
+[PERF076](#perf076), [PERF172](#perf172), [PERF200](#perf200), [RT014](#rt014)

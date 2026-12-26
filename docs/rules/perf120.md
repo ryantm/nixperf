@@ -1,38 +1,38 @@
-# PERF120: `lib.singleton x` invokes a pure-Nix function call instead of `[ x ]` {#perf120}
+# PERF120 — `lib.singleton x` invokes a pure-Nix function call instead of `[ x ]` {#perf120}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF120` |
-| **Slug** | `lib-singleton-over-list-literal` |
+| **Rule ID** | `PERF120` (`lib-singleton-over-list-literal`) |
 | **Severity** | `info` |
 | **Category** | `evaluation` |
-| **Auto-Fixable** | Yes |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF120]` |
 
-## Overview
+## Why it hurts
 
-`lib.singleton x` is defined in `lib/lists.nix` as `x: [ x ]`. When applied directly to an argument (as opposed to being passed as a first-class function value), it adds a pure-Nix function call and closure `Env` allocation over a native `[ x ]` list literal.
+In Nixpkgs `lib/lists.nix`, `lib.singleton` is defined in pure Nix as `x: [ x ]`. Calling `lib.singleton x` performs an attribute lookup on `lib` (if unqualified via `lib.`), allocates a closure `Env` frame for `x`, and dispatches a Nix lambda call solely to evaluate the literal `[ x ]`.
 
-## Why this is slow
+Inside loops (`map`, `concatMap`, `foldl'`), replacing `lib.singleton x` with `[ x ]` eliminates ~22% of GC allocations and 50% of `Env` frames and function calls in C++ Nix, and avoids allocating useless closure frames in `iets`'s bump arenas.
 
-Inside hot loops or module lists, replacing `lib.singleton x` with `[ x ]` cuts closure `Env` frames and function calls by **50%** and GC allocations by **~22%**.
-
-## Bad
+## Before (slow)
 
 ```nix
-lib.singleton pkg
+builtins.concatMap (p: if p.enable then lib.singleton p.pkg else [ ]) plugins
 ```
 
-## Good
+## After (fast)
 
 ```nix
-[ pkg ]
+builtins.concatMap (p: if p.enable then [ p.pkg ] else [ ]) plugins
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Replace `lib.singleton x` with `[ x ]`. Run `nixperf lint -fix` to rewrite automatically.
+- **Higher-order function argument**: Passing `lib.singleton` unapplied as a callback (e.g. `builtins.map lib.singleton xs` or inside `lib.pipe`) is valid functional style and is **not** flagged—only saturated calls `lib.singleton x` are flagged.
+- **Notice downstream fusion**: In the example above, `concatMap (p: if cond then [ p.pkg ] else [ ])` can often be simplified further to `builtins.map`/`builtins.filter` (see [PERF048](#perf048)).
+- Suppress with `# nixperf: ignore[PERF120]`.
 
-## Related
+## See also
 
-[PERF098](#perf098), [PERF068](#perf068)
+[PERF048](#perf048), [PERF068](#perf068), [PERF098](#perf098), [RT016](#rt016)

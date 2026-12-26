@@ -6,35 +6,36 @@
 | **Slug** | `optional-const-bool` |
 | **Severity** | `info` |
 | **Category** | `evaluation` |
-| **Auto-Fixable** | Yes |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | C++ Nix & iets |
 | **Suppress** | `# nixperf: ignore[PERF145]` |
 
-## Overview
+## Why it hurts
 
-Calling `lib.optional`, `lib.optionals`, `lib.optionalAttrs`, or `lib.optionalString` with a literal `true` or `false` condition allocates curried pure-Nix closures and thunks for a constant result.
+`lib.optional`, `lib.optionals`, `lib.optionalAttrs`, and `lib.optionalString` are curried two-argument pure-Nix helpers (`cond: value: if cond then ... else ...`). Passing a literal `true` or `false` allocates two closure `Env` frames, thunks for both arguments, and a `lib` attribute lookup on every evaluation just to select a statically known branch — often leaving dead code blocks or no-op wrappers behind in lists and attrset merges.
 
-## Why this is slow
+Folding constant `false` calls directly to `[ ]`, `{ }`, or `""` (and constant `true` calls to `[ x ]` or `x`) eliminates **up to 55% of GC allocations**, **96%–99.9% of thunks**, and **67% of `Env` frames and Nix function calls** in **C++ Nix**. In **`iets`**, eliminating the curried closures avoids permanently retaining dead `Env` frames and discarded branch thunks in bump-allocated worker arenas.
 
-Folding constant `false` calls to `[ ]` / `{ }` / `""` and constant `true` calls to `[ x ]` / `x` eliminates **up to 55% of GC allocations**, **96%–99.9% of thunks**, and **67% of `Env` frames and Nix function calls**.
-
-## Bad
+## Before (slow)
 
 ```nix
-lib.optionalAttrs false { default = mkTester; }
-lib.optionalString true "enabled"
+extras = lib.optionalAttrs false { default = mkTester; };
+flags = lib.optional true "--enable-lto";
 ```
 
-## Good
+## After (fast)
 
 ```nix
-{ }
-"enabled"
+extras = { };
+flags = [ "--enable-lto" ];
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Run `nixperf lint -fix` or simplify the constant conditional expression directly.
+- **Intentional dead-code / temporary feature toggles**: In the `nixpkgs` audit, all 3 hits were temporarily disabled code blocks written as `lib.optionalAttrs false { ... }` or `lib.optionalString false "..."`. Note that running `nixperf lint -fix` on a `false` branch **deletes the disabled payload**! If you are intentionally keeping a block disabled as documentation or a quick manual toggle, either comment it out or suppress with `# nixperf: ignore[PERF145]`.
+- **Unit tests**: Tests verifying `lib.optional*` behavior itself should be excluded or suppressed.
+- **Follow-on simplifications**: Folding to `[ ]` / `{ }` / `""` often exposes trivial `x ++ [ ]` or `a // { }` identities that [PERF076](#perf076) can clean up on the next pass.
 
-## Related
+## See also
 
-[PERF068](#perf068), [PERF114](#perf114)
+[PERF068](#perf068), [PERF076](#perf076), [PERF114](#perf114), [PERF163](#perf163)

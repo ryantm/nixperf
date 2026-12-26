@@ -1,47 +1,53 @@
-# PERF123: `wrapProgram`/`makeWrapper` repeats `--prefix`/`--suffix` on the same env var {#perf123}
+# PERF123 — `wrapProgram`/`makeWrapper` repeats `--prefix`/`--suffix` on the same env var {#perf123}
 
 | Field | Value |
 | --- | --- |
-| **Rule ID** | `PERF123` |
-| **Slug** | `wrap-program-repeated-prefix` |
+| **Rule ID** | `PERF123` (`wrap-program-repeated-prefix`) |
 | **Severity** | `warning` |
 | **Category** | `build` |
-| **Auto-Fixable** | No |
+| **Auto-fixable** | No |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF123]` |
 
-## Overview
+## Why it hurts
 
-Calling `wrapProgram` or `makeWrapper` with many separate `--prefix VAR` or `--suffix VAR` flags targeting the same environment variable (e.g. `PATH`, `QT_PLUGIN_PATH`, `PERL5LIB`, `XDG_DATA_DIRS`) emits a separate shell assignment per flag in the generated wrapper script.
+Every `--prefix VAR : val` or `--suffix VAR : val` flag passed to `wrapProgram` or `makeWrapper` emits a separate shell assignment line (`export VAR="val${VAR:+:$VAR}"`) in the generated wrapper script (or repeated `setenv`/concat operations in `makeBinaryWrapper`). As documented in [NixOS/nixpkgs#225871](https://github.com/NixOS/nixpkgs/issues/225871), repeating `--prefix` or `--suffix` for the same environment variable (`PATH`, `QT_PLUGIN_PATH`, `XDG_DATA_DIRS`, `PERL5LIB`, `GI_TYPELIB_PATH`) causes quadratic shell-string expansion on every binary launch—adding **100 ms+ startup latency** to wrapped CLI and GUI programs while bloating wrapper scripts.
 
-## Why this is slow
+Pre-joining the paths once at Nix evaluation time with `lib.makeBinPath`, `lib.makeLibraryPath`, or `lib.makeSearchPath` (which runs single-pass `builtins.concatStringsSep` in C++ Nix and `iets`) emits a single `--prefix` / `--suffix` statement per variable with O(1) runtime wrapper cost.
 
-As documented in [NixOS/nixpkgs#225871](https://github.com/NixOS/nixpkgs/issues/225871), repeated `--prefix`/`--suffix` statements on the same variable cause quadratic string manipulation inside the wrapper shell script on every binary invocation — adding **100 ms+ startup latency** to wrapped programs.
-
-## Bad
+## Before (slow)
 
 ```nix
 postFixup = ''
   wrapProgram $out/bin/app \
-    --prefix PATH : ${a}/bin \
-    --prefix PATH : ${b}/bin \
-    --prefix PATH : ${c}/bin \
-    --prefix PATH : ${d}/bin
+    --prefix PATH : ${pkgs.coreutils}/bin \
+    --prefix PATH : ${pkgs.gnugrep}/bin \
+    --prefix PATH : ${pkgs.gnused}/bin \
+    --prefix PATH : ${pkgs.jq}/bin
 '';
 ```
 
-## Good
+## After (fast)
 
 ```nix
 postFixup = ''
   wrapProgram $out/bin/app \
-    --prefix PATH : ${lib.makeBinPath [ a b c d ]}
+    --prefix PATH : ${
+      lib.makeBinPath [
+        pkgs.coreutils
+        pkgs.gnugrep
+        pkgs.gnused
+        pkgs.jq
+      ]
+    }
 '';
 ```
 
-## How to fix
+## When to ignore / Edge cases
 
-Pre-concatenate paths once with `lib.makeBinPath`, `lib.makeLibraryPath`, or `lib.makeSearchPath`, and pass a single `--prefix` / `--suffix` flag per environment variable.
+- **Multiple distinct `wrapProgram` invocations in one phase**: If a single `postFixup` string wraps 4+ *different* binaries each with a single `--prefix PATH` flag, each generated wrapper only has one `--prefix` and does not suffer quadratic expansion. Check whether the repeated flags target the **same** `wrapProgram`/`makeWrapper` invocation, and suppress false positives on multi-binary phases with `# nixperf: ignore[PERF123]`.
+- **Binary wrappers**: For performance-critical CLI tools, also consider `makeBinaryWrapper` in `nativeBuildInputs` instead of shell-based `makeWrapper` to eliminate `/bin/sh` startup overhead completely.
 
-## Related
+## See also
 
-[PERF089](#perf089), [PERF090](#perf090)
+[PERF089](#perf089), [PERF090](#perf090), [PERF091](#perf091)

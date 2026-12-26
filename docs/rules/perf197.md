@@ -1,34 +1,50 @@
-# PERF197: `static-hex-and-end-slice-trivial` {#perf197}
+# PERF197 — Static `lib.toHexString`/`fromHexString` or zero-count `takeEnd`/`dropEnd` {#perf197}
 
-- **Severity**: `info`
-- **Category**: `memory`
-- **Auto-fix**: Yes (`nixperf lint -fix`)
+| Field | Value |
+| --- | --- |
+| **Rule ID** | `PERF197` |
+| **Slug** | `static-hex-and-end-slice-trivial` |
+| **Severity** | `info` |
+| **Category** | `memory` |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
+| **Suppress** | `# nixperf: ignore[PERF197]` |
 
-## Problem
+## Why it hurts
 
-Calling `lib.toHexString N` or `lib.fromHexString "hex"` on constant literals runs pure-Nix base-16 digit conversion at evaluation time. Similarly, `lib.takeEnd 0 xs` and `lib.dropEnd 0 xs` invoke pure-Nix list slicing only to return `[ ]` or `xs`.
+In Nixpkgs, `lib.toHexString` and `lib.fromHexString` are implemented entirely in pure Nix using recursive division/modulo or `stringToCharacters` + `foldl'` digit tables. Calling them on constant literals runs dozens of Nix closures on every evaluation to compute a fixed integer or string. Similarly, `lib.takeEnd 0 xs` and `lib.dropEnd 0 xs` invoke pure-Nix `length`, arithmetic, and `sublist` machinery only to return `[ ]` or `xs`.
+
+- **C++ Nix**: Folding constant hex conversions and simplifying zero-count `takeEnd`/`dropEnd` eliminates **95%–100% of GC allocations**, **99.9%–100% of thunks**, and **90%–100% of `Env` frames and Nix calls**.
+- **`iets`**: Removes dead character lists, digit-lookup thunks, and slice scaffolding from worker bump arenas.
+
+## Before (slow)
 
 ```nix
-# Unnecessary eval-time pure-Nix conversion and slicing
-hex = lib.toHexString 255;
-num = lib.fromHexString "0xff";
-same = lib.dropEnd 0 items;
+{
+  hex = lib.toHexString 255;
+  num = lib.fromHexString "0xff";
+  empty = lib.takeEnd 0 items;
+  same = lib.dropEnd 0 items;
+}
 ```
 
-## Fix
-
-Fold constant hex conversions and eliminate zero-count `takeEnd`/`dropEnd`:
+## After (fast)
 
 ```nix
-hex = "FF";
-num = 255;
-same = items;
+{
+  hex = "FF";
+  num = 255;
+  empty = [ ];
+  same = items;
+}
 ```
 
-## Benchmark Evidence
+## When to ignore / Edge cases
 
-Measured with `NIX_SHOW_STATS=1 NIX_COUNT_CALLS=1` subtracting pre-forced input baselines across $n \in \{50, 500, 2000\}$:
+- **Hex readability in bitmasks / color palettes**: Nix does not have native `0xff` hex integer literals, so writing `lib.fromHexString "0xff"` once at the top level can occasionally improve readability for hardware registers or color constants; in cold one-shot definitions, suppressing with `# nixperf: ignore[PERF197]` (or writing `255 /* 0xff */`) is fine.
+- **Strictness on `takeEnd 0 xs`**: `lib.takeEnd 0 xs` forces `xs` to be a list (to compute `length xs`), whereas `[ ]` does not force `xs`.
+- **Dynamic arguments**: Only constant integer/hex literals and literal count `0` are matched.
 
-- **GC Allocations**: `-94.7%` to `-100.0%`
-- **Thunks**: `-99.9%` to `-100.0%`
-- **Envs / Function Calls**: `-90.0%` to `-100.0%`
+## See also
+
+[PERF173](#perf173), [PERF190](#perf190), [PERF193](#perf193), [PERF200](#perf200)

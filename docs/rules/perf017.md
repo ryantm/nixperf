@@ -6,41 +6,42 @@
 | **Slug** | `import-from-derivation` |
 | **Severity** | `warning` |
 | **Category** | `io` |
-| **Auto-Fixable** | No (manual refactor) |
+| **Auto-fixable** | No (manual refactor) |
+| **Evaluator impact** | `C++ Nix & iets` |
 | **Suppress** | `# nixperf: ignore[PERF017]` |
 
-## Overview
+## Why it hurts
 
-Reading or importing from a derivation (`readFile`, `readDir`, `import`, `pathExists` on `runCommand`/`writeText`/`mkDerivation`/`fetchurl`) pauses evaluation to run a build.
+Reading or importing a derivation output during evaluation (`builtins.readFile`, `builtins.readDir`, `builtins.pathExists`, or `import` applied to `runCommand`, `writeText`, `mkDerivation`, or `fetchurl`) triggers **Import From Derivation (IFD)**:
 
-## Why this is slow
+- **C++ Nix**: Pauses the entire evaluator to realize the derivation via the Nix daemon before evaluation can resume — turning millisecond evaluations into multi-second or multi-minute stalls, blocking `nix flake check` in restricted mode (`allow-import-from-derivation = false`), and preventing evaluation-time parallelism ([RT007](#rt007)).
+- **`iets`**: Breaks parallel thunk scheduling by blocking worker threads on synchronous external build realization, negating multi-core evaluation speedups.
 
-Import From Derivation forces Nix to realize a derivation before evaluation can continue. This serializes evaluation, blocks `nix flake check` in restricted environments, and turns millisecond evaluations into multi-second or multi-minute waits.
+Observed across 6 sites in `nixpkgs` (100% sampled precision).
 
-**Evaluation impact:** 10x–1000x evaluation latency spikes; confirmed dynamically by [RT007](#rt007).
-
-## Bad
+## Before (slow)
 
 ```nix
+# Forces Nix to build `gen` synchronously during evaluation before continuing
 builtins.fromJSON (
-  builtins.readFile (pkgs.runCommand "gen" { } "echo '{}' > $out")
+  builtins.readFile (pkgs.runCommand "gen" { } "echo '{\"ok\":true}' > $out")
 )
 ```
 
-## Good
+## After (fast)
 
 ```nix
+# Read static committed metadata purely at evaluation time
 builtins.fromJSON (builtins.readFile ./generated.json)
 ```
 
-## How to fix
+When generation depends on build tools, either commit the generated lock/metadata file to version control (checked in CI), compute the structure purely in Nix, or move file inspection into the downstream derivation's build script.
 
-Compute metadata purely in Nix, commit generated lock/metadata files to the repo, or move file inspection to build time inside the derivation's builder script.
+## When to ignore / Edge cases
 
-## Caveats
+- **Deliberate IFD workflows**: Some language ecosystems (e.g., `cabal2nix` or custom codegen in private repos with `allow-import-from-derivation = true`) accept IFD as an explicit trade-off; suppress intentional sites with `# nixperf: ignore[PERF017]`.
+- **Non-IFD store paths**: Reading a static source file copied via `./foo.json` or flake input paths is *not* IFD — only reading outputs of derivations that require building triggers IFD.
 
-If IFD is unavoidable and explicitly allowed in your project, suppress with `# nixperf: ignore[PERF017]`.
+## See also
 
-## Related
-
-[RT007](#rt007), [PERF021](#perf021)
+[RT007](#rt007), [PERF021](#perf021), [PERF236](#perf236)

@@ -1,30 +1,44 @@
-# PERF214: `static-char-to-int` {#perf214}
+# PERF214 — `lib.strings.charToInt` on a constant ASCII character literal {#perf214}
 
-- **Severity**: `info`
-- **Category**: `memory`
-- **Auto-fix**: Yes (`nixperf lint -fix`)
+| Field | Value |
+| --- | --- |
+| **Rule ID** | `PERF214` (`static-char-to-int`) |
+| **Severity** | `info` |
+| **Category** | `memory` |
+| **Auto-fixable** | Yes (`nixperf lint -fix`) |
+| **Evaluator impact** | `C++ Nix & iets` |
 
-## Problem
+## Why it hurts
 
-Calling `lib.strings.charToInt` on a constant single ASCII character looks up the pure-Nix `asciiTable` attrset on every evaluation to return a compile-time constant integer.
+Nix has no native byte/ord primop, so `lib.strings.charToInt` is implemented in pure Nix as a dynamic attribute lookup into a 128-entry `asciiTable` attrset. Calling `lib.strings.charToInt "A"` forces the pure-Nix wrapper, hashes/interns the character into the `SymbolTable`, binary-searches `asciiTable`, and returns the integer `65`. Repeating this on constant character literals inside parsers or encoders allocates unnecessary thunks and lookups in C++ Nix and wastes bump-arena space in `iets`.
+
+Measured with `NIX_SHOW_STATS=1 NIX_COUNT_CALLS=1` across `n ∈ {50, 500, 2000}`: **-61.8% to -97.1% GC allocations**, **-99.8% thunks**, and **-99.3% to -100.0% lookups**.
+
+## Before (slow)
 
 ```nix
-# Unnecessary eval-time ASCII table lookup
-code = lib.strings.charToInt "A";
+let
+  asciiZero = lib.strings.charToInt "0";
+  asciiA = lib.strings.charToInt "A";
+in
+code >= asciiZero && code <= asciiA
 ```
 
-## Fix
-
-Use the integer literal directly:
+## After (fast)
 
 ```nix
-code = 65;
+let
+  asciiZero = 48; # '0'
+  asciiA = 65;    # 'A'
+in
+code >= asciiZero && code <= asciiA
 ```
 
-## Benchmark Evidence
+## When to ignore / Edge cases
 
-Measured with `NIX_SHOW_STATS=1 NIX_COUNT_CALLS=1` subtracting pre-forced input baselines across $n \in \{50, 500, 2000\}$:
+- **Readability on cold constants**: If `let asciiA = lib.strings.charToInt "A"; in ...` is evaluated once at module top level (never inside a loop) and you prefer self-documenting character constants over numeric ASCII codes, hoisting it outside loops is already `O(1)`; suppress with `# nixperf: ignore[PERF214]`.
+- **Unit tests**: In `nixpkgs`, the sole occurrence is `lib/tests/misc.nix` unit-testing `strings.charToInt`; suppress in test files.
 
-- **GC Allocations**: `-61.8%` to `-97.1%`
-- **Thunks**: `-99.8%`
-- **Lookups**: `-99.3%` to `-100.0%`
+## See also
+
+[PERF207](#perf207), [PERF220](#perf220), [RT008](#rt008)

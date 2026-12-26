@@ -8,7 +8,8 @@ import (
 )
 
 // Usage cardinality lattice from Demand Analysis (Sergey, Peyton Jones, Vytiniotis, POPL 2014):
-//   cardZero (0) < cardOne (1) < cardMany (ω)
+//
+//	cardZero (0) < cardOne (1) < cardMany (ω)
 type usageCard uint8
 
 const (
