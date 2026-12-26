@@ -9,23 +9,37 @@ import (
 
 // OptimizeExpr parses and optimizes a Nix expression string using Equality Saturation.
 func OptimizeExpr(expr string, cfg SaturateConfig) (*OptimizeResult, error) {
-	return OptimizeExprWithTopK(expr, cfg, 3)
+	return OptimizeExprForTarget(expr, cfg, cfg.Target, 3)
 }
 
 // OptimizeExprWithTopK optimizes a Nix expression string and returns up to topK Pareto candidates.
 func OptimizeExprWithTopK(expr string, cfg SaturateConfig, topK int) (*OptimizeResult, error) {
+	return OptimizeExprForTarget(expr, cfg, cfg.Target, topK)
+}
+
+// OptimizeExprForTarget optimizes a Nix expression string using the cost model calibrated
+// for the given evaluator target ("nix", "iets", or "both").
+func OptimizeExprForTarget(expr string, cfg SaturateConfig, target string, topK int) (*OptimizeResult, error) {
 	src := []byte(expr)
 	parsed := nixparse.ParseBytes("<egraph>", src)
 	if len(parsed.Errors) > 0 || parsed.Root == nil {
 		return nil, fmt.Errorf("parse error: %d errors", len(parsed.Errors))
 	}
-	return OptimizeNixExpr(parsed.Root, src, nil, cfg, topK)
+	if target == "" {
+		target = cfg.Target
+	}
+	return OptimizeNixExprWithCostModel(parsed.Root, src, nil, cfg, CostModelForTarget(target), topK)
 }
 
-// OptimizeNixExpr runs Equality Saturation over a nixparse.Expr subtree.
-// It computes the calibrated cost before and after saturation and verifies that
-// the extracted candidate parses cleanly as valid Nix syntax.
+// OptimizeNixExpr runs Equality Saturation over a nixparse.Expr subtree using the default Nix cost model.
 func OptimizeNixExpr(expr nixparse.Expr, src []byte, shadowed map[string]bool, cfg SaturateConfig, topK int) (*OptimizeResult, error) {
+	return OptimizeNixExprWithCostModel(expr, src, shadowed, cfg, CostModelForTarget(cfg.Target), topK)
+}
+
+// OptimizeNixExprWithCostModel runs Equality Saturation over a nixparse.Expr subtree with a specific cost model.
+// It computes the calibrated cost before and after saturation (plus CSE / let-floating),
+// and verifies that the extracted candidate parses cleanly as valid Nix syntax.
+func OptimizeNixExprWithCostModel(expr nixparse.Expr, src []byte, shadowed map[string]bool, cfg SaturateConfig, cm NixCostModel, topK int) (*OptimizeResult, error) {
 	if expr == nil {
 		return nil, fmt.Errorf("nil expression")
 	}
@@ -44,10 +58,15 @@ func OptimizeNixExpr(expr nixparse.Expr, src []byte, shadowed map[string]bool, c
 		return nil, fmt.Errorf("failed to lower expression")
 	}
 
-	cm := DefaultCostModel()
 	_, origCost := g.ExtractBest(root, cm)
 
 	stats := g.Saturate(cfg)
+	// Run CSE deduplication & loop-invariant let-floating over the saturated E-Graph.
+	if g.DeduplicateCSE(root, cm) {
+		stats.Classes = len(g.classes)
+		stats.Nodes = g.NodeCount
+		stats.RulesFired = g.FiredRules
+	}
 
 	bestTree, bestCost := g.ExtractBest(root, cm)
 	if bestTree == nil {
@@ -75,9 +94,12 @@ func OptimizeNixExpr(expr nixparse.Expr, src []byte, shadowed map[string]bool, c
 		}, nil
 	}
 
-	// Only claim improvement if calibrated cost strictly drops by a meaningful margin (>= 15.0,
-	// avoiding purely cosmetic reformatting like `map` -> `builtins.map`).
-	improved := (origCost - bestCost) >= 15.0 && normalizeWS(bestCode) != normalizeWS(origText)
+	// Claim improvement if calibrated cost drops by >= 15.0, OR if an explicit rewrite rule
+	// fired and cut cost by >= 25% (so small constant folds like `1 + 2` -> `3` are accepted
+	// while purely cosmetic reformatting like `map` -> `builtins.map` has 0 cost drop).
+	costDrop := origCost - bestCost
+	improved := (costDrop >= 15.0 || (len(stats.RulesFired) > 0 && costDrop > 1e-6 && origCost > 0 && costDrop/origCost >= 0.25)) &&
+		normalizeWS(bestCode) != normalizeWS(origText)
 
 	cands := g.ExtractTopK(root, cm, topK)
 	var validCands []Candidate

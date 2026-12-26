@@ -3,6 +3,14 @@ package egraph
 import (
 	"math"
 	"sort"
+	"strings"
+)
+
+// Evaluator cost model targets.
+const (
+	TargetNix  = "nix"
+	TargetIets = "iets"
+	TargetBoth = "both"
 )
 
 // Cost represents the empirically calibrated Nix C++ evaluator cost of an expression.
@@ -23,20 +31,99 @@ type Cost struct {
 
 const infCost = 1e15
 
-// NixCostModel computes empirically calibrated Nix evaluator costs for E-Nodes.
+// NixCostModel computes empirically calibrated Nix/iets evaluator costs for E-Nodes.
+//
+// Calibrated against Determinate Nix 2.35 (Boehm GC + C++ Env frames) and iets 0.4.1
+// (bump-arena with no GC + flatter closure environments):
+//   - TargetNix:  AllocScale=1.0, LambdaEnvCost=85, LetEnvCost=35, AppCallCost=12
+//   - TargetIets: AllocScale=1.8, LambdaEnvCost=45, LetEnvCost=22, AppCallCost=8
+//   - TargetBoth: AllocScale=1.4, LambdaEnvCost=65, LetEnvCost=28, AppCallCost=10
 type NixCostModel struct {
-	// PreferBuiltins encourages replacing lib.* wrappers with C++ builtins.* primops.
+	// Target identifies the calibrated evaluator ("nix", "iets", or "both").
+	Target string
+	// PreferBuiltins encourages replacing lib.* wrappers with C++ / native builtins.* primops.
 	PreferBuiltins bool
+	// AllocScale scales intermediate list/attrset allocation penalties.
+	AllocScale float64
+	// LambdaEnvCost is the cost of a lambda / Env frame allocation.
+	LambdaEnvCost float64
+	// LetEnvCost is the cost of a let Env frame allocation.
+	LetEnvCost float64
+	// AppCallCost is the per-application call overhead.
+	AppCallCost float64
 }
 
 // DefaultCostModel returns the calibrated Nix 2.35 evaluator cost model.
 func DefaultCostModel() NixCostModel {
-	return NixCostModel{PreferBuiltins: true}
+	return CostModelForTarget(TargetNix)
+}
+
+// CostModelForTarget returns a NixCostModel calibrated for "nix", "iets", or "both".
+// Unknown or empty target names default to TargetNix.
+func CostModelForTarget(target string) NixCostModel {
+	switch strings.ToLower(strings.TrimSpace(target)) {
+	case TargetIets:
+		return NixCostModel{
+			Target:         TargetIets,
+			PreferBuiltins: true,
+			AllocScale:     1.8,
+			LambdaEnvCost:  45.0,
+			LetEnvCost:     22.0,
+			AppCallCost:    8.0,
+		}
+	case TargetBoth:
+		return NixCostModel{
+			Target:         TargetBoth,
+			PreferBuiltins: true,
+			AllocScale:     1.4,
+			LambdaEnvCost:  65.0,
+			LetEnvCost:     28.0,
+			AppCallCost:    10.0,
+		}
+	default:
+		return NixCostModel{
+			Target:         TargetNix,
+			PreferBuiltins: true,
+			AllocScale:     1.0,
+			LambdaEnvCost:  85.0,
+			LetEnvCost:     35.0,
+			AppCallCost:    12.0,
+		}
+	}
+}
+
+func (cm NixCostModel) allocScale() float64 {
+	if cm.AllocScale > 0 {
+		return cm.AllocScale
+	}
+	return 1.0
+}
+
+func (cm NixCostModel) lambdaEnvCost() float64 {
+	if cm.LambdaEnvCost > 0 {
+		return cm.LambdaEnvCost
+	}
+	return 85.0
+}
+
+func (cm NixCostModel) letEnvCost() float64 {
+	if cm.LetEnvCost > 0 {
+		return cm.LetEnvCost
+	}
+	return 35.0
+}
+
+func (cm NixCostModel) appCallCost() float64 {
+	if cm.AppCallCost > 0 {
+		return cm.AppCallCost
+	}
+	return 12.0
 }
 
 // NodeLocalCost computes the local evaluation cost of node n (excluding children's costs,
 // except inspecting immediate child shape/class metadata for higher-order combinator patterns).
 func (cm NixCostModel) NodeLocalCost(g *EGraph, n ENode) float64 {
+	alloc := cm.allocScale()
 	switch n.Op {
 	case OpInt, OpFloat, OpBool, OpNull, OpString, OpPath:
 		return 1
@@ -45,7 +132,7 @@ func (cm NixCostModel) NodeLocalCost(g *EGraph, n ENode) float64 {
 	case OpOpaque:
 		return 10
 	case OpBuiltin:
-		return builtinBaseCost(n.Label)
+		return cm.builtinBaseCost(n.Label)
 	case OpUnary:
 		return 4
 	case OpBin:
@@ -53,14 +140,14 @@ func (cm NixCostModel) NodeLocalCost(g *EGraph, n ENode) float64 {
 		case "++":
 			// Penalize nested left-associative ++ chains (O(k*N) copying).
 			if g.isConcatClass(n.Children[0]) {
-				return 350
+				return 350 * alloc
 			}
-			return 45
+			return 45 * alloc
 		case "//":
-			return 60
+			return 60 * alloc
 		case "+", "-", "*", "/":
 			return 5
-		case "&&", "||":
+		case "&&", "||", "->":
 			return 4
 		case "==", "!=", "<", "<=", ">", ">=":
 			return 5
@@ -76,20 +163,29 @@ func (cm NixCostModel) NodeLocalCost(g *EGraph, n ENode) float64 {
 	case OpSelectDynOr:
 		return 10
 	case OpList:
-		return 4 + float64(len(n.Children))*2
+		return (4 + float64(len(n.Children))*2) * alloc
 	case OpAttr:
-		return 8 + float64(len(n.Children))*3
+		return (8 + float64(len(n.Children))*3) * alloc
 	case OpLam:
-		// Nix allocates an Env frame + Closure Value for each lambda call.
-		return 85
+		// Lambda allocates an Env frame + Closure Value; penalize loop-invariant lets/collection
+		// calls trapped inside a lambda body so let-floating / LICM wins cleanly.
+		cost := cm.lambdaEnvCost()
+		if len(n.Children) == 1 && g.hasInvariantWorkInsideLam(n.Children[0], n.Label) {
+			cost += 120 * alloc
+		}
+		return cost
 	case OpLet:
 		// Let allocates an Env frame; single-use linear let-inlining eliminates this frame + enables fusion.
-		return 35
+		return cm.letEnvCost()
 	case OpApp:
-		cost := 12.0
-		// Unreduced beta-redex `(x: body) arg`: strongly prefer beta-reduction!
+		cost := cm.appCallCost()
+		// Unreduced beta-redex `(x: body) arg`: strongly prefer beta-reduction (or beta-to-let)!
 		if g.hasOp(n.Children[0], OpLam) {
 			cost += 300
+		}
+		// Small tie-breaker preferring outer `let v = e; in f a` over nested `f (let v = e; in a)`.
+		if g.hasOp(n.Children[0], OpLet) || g.hasOp(n.Children[1], OpLet) {
+			cost += 2
 		}
 		// Inspect full curried builtin application for asymptotic & intermediate-allocation costs.
 		if fnName, args := g.decomposeAppSimple(n); fnName != "" {
@@ -101,45 +197,52 @@ func (cm NixCostModel) NodeLocalCost(g *EGraph, n ENode) float64 {
 	}
 }
 
-func builtinBaseCost(name string) float64 {
+func (cm NixCostModel) builtinBaseCost(name string) float64 {
+	alloc := cm.allocScale()
 	switch name {
-	// O(1) / short-circuiting C++ primops
+	// O(1) / short-circuiting C++ primops (no intermediate collection allocation)
 	case "hasAttr", "length", "head", "tail", "elemAt", "isList", "isAttrs", "isString", "isInt", "isBool", "isNull", "toString":
 		return 12
-	// Short-circuiting C++ quantifiers / fused primops
-	case "any", "all", "elem", "catAttrs", "intersectAttrs", "removeAttrs":
+	// Short-circuiting C++ quantifiers (no intermediate list allocation)
+	case "any", "all", "elem":
 		return 30
+	// Single-pass C++ projection/filtering primops
+	case "catAttrs", "intersectAttrs", "removeAttrs":
+		return 30 * alloc
 	// Single-pass C++ collection constructors
 	case "concatStringsSep", "concatMap", "attrValues", "genList", "listToAttrs", "mapAttrs":
-		return 110
+		return 110 * alloc
 	// Intermediate list/set allocating combinators
 	case "map", "filter", "concatLists", "attrNames", "groupBy", "partition":
-		return 170
-	// Nix-level lib wrappers (allocate extra Nix closure Envs per step!)
-	case "reverseList", "optional", "optionals", "mapAttrsToList", "concatMapStrings", "concatMapStringsSep", "count", "mergeAttrsList", "pipe", "id", "const", "flip", "compose":
+		return 170 * alloc
+	// Nix-level lib wrappers (allocate extra Nix closure Envs + intermediate collections)
+	case "reverseList", "optional", "optionals", "mapAttrsToList", "concatMapStrings", "concatMapStringsSep", "mergeAttrsList":
+		return 260 * alloc
+	case "count", "pipe", "id", "const", "flip", "compose":
 		return 260
 	case "filterAttrs", "flatten":
-		return 340
+		return 340 * alloc
 	case "sort", "unique":
-		return 550
+		return 550 * alloc
 	case "foldl'":
 		return 180
 	case "foldl", "foldr":
 		// Non-strict foldl / recursive foldr in Nix allocate O(N) thunk chains / stack frames!
-		return 650
+		return 650 * alloc
 	default:
 		return 120
 	}
 }
 
 func (cm NixCostModel) combinatorCost(g *EGraph, fnName string, args []EClassID) float64 {
+	alloc := cm.allocScale()
 	// Only add surcharge at the full application arity so we don't double-count partial apps.
 	switch fnName {
 	case "foldl'", "foldl", "foldr":
 		if len(args) == 3 {
 			// Check if fold body accumulates with ++, //, or + (quadratic O(N^2)!)
 			if g.isQuadraticFoldFn(args[0]) {
-				return 50000
+				return 50000 * alloc
 			}
 			// Foldl' with || or && doesn't short-circuit (unlike builtins.any / builtins.all).
 			if g.isBoolAccumFoldFn(args[0]) {
@@ -150,38 +253,59 @@ func (cm NixCostModel) combinatorCost(g *EGraph, fnName string, args []EClassID)
 		if len(args) == 2 {
 			// elem x (attrNames s) is O(N) vs O(log N) hasAttr!
 			if g.isBuiltinAppClass(args[1], "attrNames", 1) {
-				return 5000
+				return 5000 * alloc
 			}
 			// elem over unique/sort/reverseList/filter/concatLists/concatMap wastes O(N) allocation.
 			if g.isBuiltinAppClass(args[1], "unique", 1) || g.isBuiltinAppClass(args[1], "sort", 2) {
-				return 4000
+				return 4000 * alloc
 			}
 			if g.isBuiltinAppClass(args[1], "reverseList", 1) || g.isBuiltinAppClass(args[1], "concatLists", 1) ||
 				g.isBuiltinAppClass(args[1], "concatMap", 2) || g.isBuiltinAppClass(args[1], "filter", 2) {
-				return 600
+				return 600 * alloc
 			}
 		}
 	case "any", "all":
 		if len(args) == 2 {
 			if g.isBuiltinAppClass(args[1], "unique", 1) || g.isBuiltinAppClass(args[1], "sort", 2) {
-				return 4000
+				return 4000 * alloc
 			}
 			if g.isBuiltinAppClass(args[1], "reverseList", 1) || g.isBuiltinAppClass(args[1], "concatLists", 1) ||
 				g.isBuiltinAppClass(args[1], "concatMap", 2) || g.isBuiltinAppClass(args[1], "filter", 2) ||
 				g.isBuiltinAppClass(args[1], "map", 2) {
-				return 500
+				return 500 * alloc
 			}
 		}
 	case "length":
 		if len(args) == 1 {
 			if g.isBuiltinAppClass(args[0], "map", 2) || g.isBuiltinAppClass(args[0], "reverseList", 1) {
-				return 450
+				return 450 * alloc
+			}
+		}
+	case "head":
+		if len(args) == 1 {
+			if g.isBuiltinAppClass(args[0], "map", 2) {
+				return 400 * alloc
+			}
+		}
+	case "elemAt":
+		if len(args) == 2 {
+			if g.isBuiltinAppClass(args[0], "map", 2) {
+				return 400 * alloc
 			}
 		}
 	case "concatLists":
 		if len(args) == 1 {
 			if g.isBuiltinAppClass(args[0], "map", 2) {
-				return 320
+				return 320 * alloc
+			}
+		}
+	case "map":
+		if len(args) == 2 {
+			// Un-beta-reduced wrapper composition `map (x: f (g x)) xs` allocates an extra
+			// Nix Env frame per element; on Nix (LambdaEnvCost=85) this outweighs one intermediate
+			// list, whereas on iets (AllocScale=1.8, LambdaEnvCost=45) fusion still wins!
+			if g.isWrapperCompositionLam(args[0]) {
+				return 2.5 * cm.lambdaEnvCost()
 			}
 		}
 	case "pipe":
@@ -192,6 +316,122 @@ func (cm NixCostModel) combinatorCost(g *EGraph, fnName string, args []EClassID)
 		}
 	}
 	return 0
+}
+
+// isWrapperCompositionLam returns true if lamClass is ONLY an un-beta-reduced composition
+// wrapper `x: f (g x)` calling non-builtin functions (no simpler beta-reduced body in class).
+func (g *EGraph) isWrapperCompositionLam(lamClass EClassID) bool {
+	ec := g.Class(lamClass)
+	if ec == nil {
+		return false
+	}
+	foundWrapper := false
+	for _, n := range ec.Nodes {
+		if n.Op != OpLam || len(n.Children) != 1 {
+			continue
+		}
+		param := n.Label
+		bodyEC := g.Class(n.Children[0])
+		if bodyEC == nil {
+			continue
+		}
+		bodyIsWrapper := false
+		bodyHasNonWrapper := false
+		for _, bn := range bodyEC.Nodes {
+			if g.isOpaqueAppChainOnParam(bn, param) {
+				bodyIsWrapper = true
+			} else {
+				bodyHasNonWrapper = true
+			}
+		}
+		if bodyIsWrapper && !bodyHasNonWrapper {
+			foundWrapper = true
+		} else {
+			return false
+		}
+	}
+	return foundWrapper
+}
+
+func (g *EGraph) isOpaqueAppChainOnParam(n ENode, param string) bool {
+	if n.Op != OpApp || len(n.Children) != 2 {
+		return false
+	}
+	// Outer fn must be an opaque ident/expr (not a builtin or lambda)
+	if g.hasOp(n.Children[0], OpBuiltin) || g.hasOp(n.Children[0], OpLam) {
+		return false
+	}
+	innerEC := g.Class(n.Children[1])
+	if innerEC == nil {
+		return false
+	}
+	for _, in := range innerEC.Nodes {
+		if in.Op == OpApp && len(in.Children) == 2 {
+			if !g.hasOp(in.Children[0], OpBuiltin) && !g.hasOp(in.Children[0], OpLam) && g.isIdentClass(in.Children[1], param) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hasInvariantWorkInsideLam returns true if bodyClass directly contains a loop-invariant `OpLet`
+// or an expensive loop-invariant collection-allocating expression that does not depend on `param`.
+func (g *EGraph) hasInvariantWorkInsideLam(bodyClass EClassID, param string) bool {
+	visited := make(map[EClassID]bool)
+	return g.hasInvariantWorkRec(g.Find(bodyClass), param, visited, 0)
+}
+
+func (g *EGraph) hasInvariantWorkRec(id EClassID, param string, visited map[EClassID]bool, depth int) bool {
+	if depth > 10 || id == InvalidClass || visited[id] {
+		return false
+	}
+	visited[id] = true
+	ec := g.classes[id]
+	if ec == nil {
+		return false
+	}
+	// Check only the original/cheapest representative (Nodes[0]) to keep cost computation deterministic.
+	for _, n := range ec.Nodes {
+		switch n.Op {
+		case OpLet:
+			if len(n.Children) == 2 && n.Label != param && !g.ClassFreeVars(n.Children[0])[param] {
+				return true
+			}
+		case OpApp:
+			if fnName, args := g.decomposeAppSimple(n); fnName != "" && isExpensiveAllocBuiltin(fnName, len(args)) {
+				if !g.ClassFreeVars(id)[param] {
+					return true
+				}
+			}
+			for _, ch := range n.Children {
+				if g.hasInvariantWorkRec(g.Find(ch), param, visited, depth+1) {
+					return true
+				}
+			}
+		case OpBin, OpUnary, OpIf, OpList, OpAttr, OpSelect, OpSelectOr, OpSelectDyn, OpSelectDynOr, OpHasAttr, OpHasAttrDyn:
+			for _, ch := range n.Children {
+				if g.hasInvariantWorkRec(g.Find(ch), param, visited, depth+1) {
+					return true
+				}
+			}
+		}
+		break
+	}
+	return false
+}
+
+func isExpensiveAllocBuiltin(fnName string, arity int) bool {
+	switch fnName {
+	case "filter", "map", "concatMap", "genList", "catAttrs", "sort", "mapAttrs", "filterAttrs",
+		"intersectAttrs", "removeAttrs", "concatStringsSep", "concatMapStrings", "mapAttrsToList":
+		return arity == 2
+	case "concatLists", "attrNames", "attrValues", "reverseList", "unique", "flatten", "listToAttrs", "mergeAttrsList":
+		return arity == 1
+	case "foldl'", "foldl", "foldr", "concatMapStringsSep":
+		return arity == 3
+	}
+	return false
 }
 
 func (g *EGraph) hasOp(id EClassID, op OpKind) bool {

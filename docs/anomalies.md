@@ -1,6 +1,6 @@
 # Runtime Anomalies {#anomalies}
 
-`nixperf profile` and `nixperf optimize` automatically analyze OS `getrusage` metrics, Nix evaluator counters (`NIX_SHOW_STATS`, `NIX_COUNT_CALLS`), flamegraph samples, and IFD events to surface **28 runtime performance anomalies** (`RT001`–`RT028`).
+`nixperf profile` and `nixperf optimize` automatically analyze OS `getrusage` metrics, Nix evaluator counters (`NIX_SHOW_STATS`, `NIX_COUNT_CALLS`), flamegraph samples, and IFD events to surface **31 runtime performance anomalies** (`RT001`–`RT031`).
 
 | Code | Anomaly | Related Static Rules |
 | --- | --- | --- |
@@ -32,3 +32,6 @@
 | [RT026](#rt026) | Heavy NixOS module-system option merging / `mkIf` push-down amplification | [PERF070](#perf070), [PERF084](#perf084), [PERF116](#perf116) |
 | [RT027](#rt027) | High indexed or head/tail list-traversal primop volume (`elemAt`/`head`/`tail`) | [PERF013](#perf013), [PERF040](#perf040), [PERF062](#perf062) |
 | [RT028](#rt028) | High `removeAttrs`/`functionArgs`/`intersectAttrs` introspection & pruning volume | [PERF137](#perf137), [PERF166](#perf166) |
+| [RT029](#rt029) | Excessive `iets` `store-add` NAR volume | [PERF016](#perf016), [PERF122](#perf122) |
+| [RT030](#rt030) | High `iets` IR compilation overhead | [RT005](#rt005), [RT010](#rt010) |
+| [RT031](#rt031) | `iets` bump-arena memory bloat | [PERF001](#perf001), [PERF002](#perf002), [PERF004](#perf004), [PERF008](#perf008) |

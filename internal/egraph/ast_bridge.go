@@ -269,7 +269,7 @@ func (g *EGraph) lowerRec(expr nixparse.Expr, src []byte, shadowed map[string]bo
 		okLet := len(n.Bindings) > 0 && len(n.Bindings) <= 8
 		for _, b := range n.Bindings {
 			ab, ok := b.(*nixparse.AttrBinding)
-			if !ok || len(ab.Path) != 1 || ab.Path[0].IsDynamic {
+			if !ok || len(ab.Path) != 1 || ab.Path[0].IsDynamic || isQuotedAttrSegment(ab.Path[0], src) {
 				okLet = false
 				break
 			}
@@ -367,7 +367,7 @@ func (g *EGraph) lowerRec(expr nixparse.Expr, src []byte, shadowed map[string]bo
 					}
 					cur = g.Add(ENode{Op: OpSelectDyn, Children: []EClassID{cur, dyn}})
 				} else {
-					cur = g.Add(ENode{Op: OpSelect, Label: seg.Static, Children: []EClassID{cur}})
+					cur = g.Add(ENode{Op: OpSelect, Label: attrSegmentKey(seg, src), Children: []EClassID{cur}})
 				}
 			}
 			return cur
@@ -391,14 +391,15 @@ func (g *EGraph) lowerRec(expr nixparse.Expr, src []byte, shadowed map[string]bo
 			}
 			return g.Add(ENode{Op: OpSelectDyn, Children: []EClassID{tgt, dyn}})
 		}
+		segKey := attrSegmentKey(seg, src)
 		if n.Default != nil {
 			def := g.lowerRec(n.Default, src, shadowed)
 			if def == InvalidClass {
 				return g.addOpaque(expr, src)
 			}
-			return g.Add(ENode{Op: OpSelectOr, Label: seg.Static, Children: []EClassID{tgt, def}})
+			return g.Add(ENode{Op: OpSelectOr, Label: segKey, Children: []EClassID{tgt, def}})
 		}
-		return g.Add(ENode{Op: OpSelect, Label: seg.Static, Children: []EClassID{tgt}})
+		return g.Add(ENode{Op: OpSelect, Label: segKey, Children: []EClassID{tgt}})
 
 	case *nixparse.HasAttrExpr:
 		if len(n.Path) != 1 {
@@ -416,7 +417,7 @@ func (g *EGraph) lowerRec(expr nixparse.Expr, src []byte, shadowed map[string]bo
 			}
 			return g.Add(ENode{Op: OpHasAttrDyn, Children: []EClassID{tgt, dyn}})
 		}
-		return g.Add(ENode{Op: OpHasAttr, Label: seg.Static, Children: []EClassID{tgt}})
+		return g.Add(ENode{Op: OpHasAttr, Label: attrSegmentKey(seg, src), Children: []EClassID{tgt}})
 
 	case *nixparse.AttrSetExpr:
 		if n.Rec || n.Legacy || len(n.Bindings) > 16 {
@@ -433,7 +434,7 @@ func (g *EGraph) lowerRec(expr nixparse.Expr, src []byte, shadowed map[string]bo
 			if !ok || len(ab.Path) != 1 || ab.Path[0].IsDynamic {
 				return g.addOpaque(expr, src)
 			}
-			k := ab.Path[0].Static
+			k := attrSegmentKey(ab.Path[0], src)
 			if seenKeys[k] {
 				return g.addOpaque(expr, src)
 			}
@@ -474,11 +475,38 @@ func (g *EGraph) addOpaque(expr nixparse.Expr, src []byte) EClassID {
 	return g.Add(ENode{Op: OpOpaque, Label: raw})
 }
 
+func isQuotedAttrSegment(seg nixparse.AttrSegment, src []byte) bool {
+	return seg.Span.Start >= 0 && seg.Span.Start < len(src) && src[seg.Span.Start] == '"'
+}
+
+func attrSegmentKey(seg nixparse.AttrSegment, src []byte) string {
+	if isQuotedAttrSegment(seg, src) {
+		return unescapeNixString(seg.Static)
+	}
+	return seg.Static
+}
+
 func collectASTFreeVars(expr nixparse.Expr) map[string]bool {
 	out := make(map[string]bool)
+	addInheritFreeVars := func(bindings []nixparse.Binding) {
+		for _, b := range bindings {
+			if ib, ok := b.(*nixparse.InheritBinding); ok && ib.From == nil {
+				for _, seg := range ib.Attrs {
+					if !seg.IsDynamic && seg.Static != "" {
+						out[seg.Static] = true
+					}
+				}
+			}
+		}
+	}
 	nixparse.Walk(expr, func(e nixparse.Expr) bool {
-		if id, ok := e.(*nixparse.Ident); ok {
-			out[id.Name] = true
+		switch n := e.(type) {
+		case *nixparse.Ident:
+			out[n.Name] = true
+		case *nixparse.AttrSetExpr:
+			addInheritFreeVars(n.Bindings)
+		case *nixparse.LetExpr:
+			addInheritFreeVars(n.Bindings)
 		}
 		return true
 	})
@@ -616,7 +644,12 @@ func (t *ExprTree) renderPrec(parentPrec int) string {
 			return r
 		}
 		return t.Label
-	case OpInt, OpFloat, OpBool, OpPath:
+	case OpInt, OpFloat:
+		if strings.HasPrefix(t.Label, "-") {
+			return wrapIf(t.Label, parentPrec > 12)
+		}
+		return t.Label
+	case OpBool, OpPath:
 		return t.Label
 	case OpNull:
 		return "null"
@@ -632,11 +665,28 @@ func (t *ExprTree) renderPrec(parentPrec int) string {
 		s := fmt.Sprintf("%s: %s", t.Label, t.Children[0].renderPrec(0))
 		return wrapIf(s, parentPrec > 0)
 	case OpLet:
-		// Coalesce nested OpLet into a single `let a = ...; b = ...; in body`!
+		// Coalesce nested OpLet into a single `let a = ...; b = ...; in body` ONLY when safe:
+		// Nix `let` blocks are mutually recursive and forbid duplicate binding names, so we
+		// must stop coalescing if `cur.Label` is already bound in this block or appears free
+		// in any earlier binding's RHS.
 		var bindings []string
+		boundNames := make(map[string]bool)
+		earlierRHSFree := make(map[string]bool)
+		earlierRHSUnknown := false
 		cur := t
 		for cur != nil && cur.Op == OpLet && len(cur.Children) == 2 {
+			if len(bindings) > 0 && (boundNames[cur.Label] || earlierRHSUnknown || earlierRHSFree[cur.Label]) {
+				break
+			}
 			bindings = append(bindings, fmt.Sprintf("%s = %s;", cur.Label, cur.Children[0].renderPrec(0)))
+			boundNames[cur.Label] = true
+			rhsFV, unknown := exprTreeFreeVars(cur.Children[0])
+			if unknown {
+				earlierRHSUnknown = true
+			}
+			for v := range rhsFV {
+				earlierRHSFree[v] = true
+			}
 			cur = cur.Children[1]
 		}
 		s := fmt.Sprintf("let %s in %s", strings.Join(bindings, " "), cur.renderPrec(0))
@@ -715,6 +765,68 @@ func (t *ExprTree) renderPrec(parentPrec int) string {
 	default:
 		return t.Label
 	}
+}
+
+func exprTreeFreeVars(t *ExprTree) (map[string]bool, bool) {
+	out := make(map[string]bool)
+	if t == nil {
+		return out, false
+	}
+	unknown := false
+	var walk func(n *ExprTree, bound map[string]bool)
+	walk = func(n *ExprTree, bound map[string]bool) {
+		if n == nil {
+			return
+		}
+		switch n.Op {
+		case OpIdent:
+			if !bound[n.Label] {
+				out[n.Label] = true
+			}
+		case OpBuiltin:
+			rendered := n.Label
+			if r, ok := builtinRenderName[n.Label]; ok {
+				rendered = r
+			}
+			rootVar := rendered
+			if idx := strings.IndexByte(rendered, '.'); idx >= 0 {
+				rootVar = rendered[:idx]
+			}
+			if rootVar != "" && !bound[rootVar] {
+				out[rootVar] = true
+			}
+		case OpOpaque:
+			pf := nixparse.ParseBytes("<opaque>", []byte(n.Label))
+			if pf == nil || pf.Root == nil || len(pf.Errors) > 0 {
+				unknown = true
+				return
+			}
+			for v := range collectASTFreeVars(pf.Root) {
+				if !bound[v] {
+					out[v] = true
+				}
+			}
+		case OpLam:
+			if len(n.Children) == 1 {
+				nextBound := copyBoolMap(bound)
+				nextBound[n.Label] = true
+				walk(n.Children[0], nextBound)
+			}
+		case OpLet:
+			if len(n.Children) == 2 {
+				nextBound := copyBoolMap(bound)
+				nextBound[n.Label] = true
+				walk(n.Children[0], nextBound)
+				walk(n.Children[1], nextBound)
+			}
+		default:
+			for _, c := range n.Children {
+				walk(c, bound)
+			}
+		}
+	}
+	walk(t, map[string]bool{})
+	return out, unknown
 }
 
 func unescapeNixString(raw string) string {

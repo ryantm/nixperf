@@ -21,39 +21,43 @@ import (
 // Options configures E-Graph superoptimization over expressions or files.
 type Options struct {
 	Expr          string // single Nix expression to superoptimize
-	Prelude       string // optional `let ... in` or prelude bindings for live -verify/-bench
+	Prelude       string // optional `let ... in` or prelude bindings for live -verify/-bench (auto-synthesized if empty)
+	Target        string // evaluator cost model target: "nix" (default), "iets", or "both"
 	Paths         []string
 	Excludes      []string
 	MaxIterations int
 	MaxNodes      int
 	MinCostDrop   float64 // minimum calibrated cost reduction to report (default 50.0)
 	TopK          int     // number of Pareto candidates per site (default 3)
-	Verify        bool    // run live nix-instantiate semantic equivalence check & NIX_SHOW_STATS benchmark
+	Verify        bool    // run live nix-instantiate / iets semantic equivalence check & NIX_SHOW_STATS benchmark
 	Fix           bool    // apply safe non-overlapping superoptimizations in place
 	FixDryRun     bool    // preview unified diffs without modifying files
 	ShowDiff      bool
 	Explain       bool // include algebraic derivation trace
 }
 
-// BenchComparison holds live Nix evaluator verification and allocation metrics.
+// BenchComparison holds live Nix / iets evaluator verification and allocation metrics.
 type BenchComparison struct {
-	Verified       bool    `json:"verified"`
-	EquivalenceErr string  `json:"equivalence_err,omitempty"`
-	OrigValues     int64   `json:"orig_values"`
-	OptValues      int64   `json:"opt_values"`
-	ValuesDeltaPct float64 `json:"values_delta_pct"`
-	OrigEnvs       int64   `json:"orig_envs"`
-	OptEnvs        int64   `json:"opt_envs"`
-	EnvsDeltaPct   float64 `json:"envs_delta_pct"`
-	OrigCalls      int64   `json:"orig_calls"`
-	OptCalls       int64   `json:"opt_calls"`
-	CallsDeltaPct  float64 `json:"calls_delta_pct"`
-	OrigListElems  int64   `json:"orig_list_elems"`
-	OptListElems   int64   `json:"opt_list_elems"`
-	ListDeltaPct   float64 `json:"list_delta_pct"`
-	OrigGCBytes    int64   `json:"orig_gc_bytes"`
-	OptGCBytes     int64   `json:"opt_gc_bytes"`
-	GCDeltaPct     float64 `json:"gc_delta_pct"`
+	Verified           bool    `json:"verified"`
+	EquivalenceErr     string  `json:"equivalence_err,omitempty"`
+	IetsVerified       bool    `json:"iets_verified,omitempty"`
+	IetsEquivalenceErr string  `json:"iets_equivalence_err,omitempty"`
+	SynthesizedPrelude bool    `json:"synthesized_prelude,omitempty"`
+	OrigValues         int64   `json:"orig_values"`
+	OptValues          int64   `json:"opt_values"`
+	ValuesDeltaPct     float64 `json:"values_delta_pct"`
+	OrigEnvs           int64   `json:"orig_envs"`
+	OptEnvs            int64   `json:"opt_envs"`
+	EnvsDeltaPct       float64 `json:"envs_delta_pct"`
+	OrigCalls          int64   `json:"orig_calls"`
+	OptCalls           int64   `json:"opt_calls"`
+	CallsDeltaPct      float64 `json:"calls_delta_pct"`
+	OrigListElems      int64   `json:"orig_list_elems"`
+	OptListElems       int64   `json:"opt_list_elems"`
+	ListDeltaPct       float64 `json:"list_delta_pct"`
+	OrigGCBytes        int64   `json:"orig_gc_bytes"`
+	OptGCBytes         int64   `json:"opt_gc_bytes"`
+	GCDeltaPct         float64 `json:"gc_delta_pct"`
 }
 
 // Optimization represents one discovered E-Graph superoptimization site.
@@ -76,6 +80,7 @@ type Optimization struct {
 
 // Report summarizes a superoptimization run.
 type Report struct {
+	Target        string         `json:"target,omitempty"`
 	FilesScanned  int            `json:"files_scanned"`
 	SitesExplored int            `json:"sites_explored"`
 	Optimizations []Optimization `json:"optimizations"`
@@ -87,7 +92,9 @@ type Report struct {
 // Run executes E-Graph superoptimization over either an inline expression or file paths.
 func Run(ctx context.Context, opts Options) (*Report, error) {
 	start := time.Now()
+	cm := egraph.CostModelForTarget(opts.Target)
 	cfg := egraph.DefaultSaturateConfig()
+	cfg.Target = cm.Target
 	if opts.MaxIterations > 0 {
 		cfg.MaxIterations = opts.MaxIterations
 	}
@@ -101,12 +108,12 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		opts.TopK = 3
 	}
 
-	rep := &Report{}
+	rep := &Report{Target: cm.Target}
 
 	if opts.Expr != "" {
 		rep.FilesScanned = 1
 		rep.SitesExplored = 1
-		res, err := egraph.OptimizeExprWithTopK(opts.Expr, cfg, opts.TopK)
+		res, err := egraph.OptimizeExprForTarget(opts.Expr, cfg, cm.Target, opts.TopK)
 		if err != nil {
 			return nil, err
 		}
@@ -131,7 +138,16 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 				Stats:        res.Stats,
 			}
 			if opts.Verify {
-				opt.Benchmark = verifyAndBenchmark(ctx, opts.Prelude, opt.Original, opt.Optimized)
+				prelude := opts.Prelude
+				synthesized := false
+				if strings.TrimSpace(prelude) == "" {
+					prelude = SynthesizePrelude(opt.Original)
+					synthesized = prelude != ""
+				}
+				opt.Benchmark = verifyAndBenchmark(ctx, prelude, opt.Original, opt.Optimized, cm.Target)
+				if opt.Benchmark != nil {
+					opt.Benchmark.SynthesizedPrelude = synthesized
+				}
 			}
 			rep.Optimizations = append(rep.Optimizations, opt)
 		}
@@ -353,6 +369,9 @@ func isSuperoptCandidate(e nixparse.Expr) bool {
 			"builtins.any", "lib.any", "lib.lists.any",
 			"builtins.all", "lib.all", "lib.lists.all",
 			"builtins.length", "lib.length",
+			"builtins.head", "lib.head",
+			"builtins.tail", "lib.tail",
+			"builtins.elemAt", "lib.elemAt",
 			"builtins.attrNames", "lib.attrNames",
 			"builtins.attrValues", "lib.attrValues",
 			"builtins.hasAttr", "lib.hasAttr",
@@ -419,21 +438,45 @@ func applySuperoptEdits(src []byte, opts []Optimization) ([]byte, int) {
 	return []byte(b.String()), applied
 }
 
-func verifyAndBenchmark(ctx context.Context, prelude, orig, opt string) *BenchComparison {
+func verifyAndBenchmark(ctx context.Context, prelude, orig, opt, target string) *BenchComparison {
 	bc := &BenchComparison{}
-	if _, err := exec.LookPath("nix-instantiate"); err != nil {
-		bc.EquivalenceErr = "nix-instantiate not found on PATH"
-		return bc
-	}
 	wrap := func(body string) string {
 		if strings.TrimSpace(prelude) != "" {
 			return prelude + "\n(" + body + ")"
 		}
 		return "(" + body + ")"
 	}
-
-	// 1. Differential semantic equality check
 	eqExpr := wrap("let __orig = (" + orig + "); __opt = (" + opt + "); in __orig == __opt")
+
+	_, nixErr := exec.LookPath("nix-instantiate")
+	_, ietsErr := exec.LookPath("iets")
+
+	wantIets := target == egraph.TargetIets || target == egraph.TargetBoth
+	if wantIets {
+		if ietsErr != nil {
+			bc.IetsEquivalenceErr = "iets not found on PATH"
+		} else {
+			out, err := exec.CommandContext(ctx, "iets", "eval", "--strict", "-E", eqExpr).Output()
+			if err != nil {
+				bc.IetsEquivalenceErr = fmt.Sprintf("iets eval failed: %v", err)
+			} else if strings.TrimSpace(string(out)) != "true" {
+				bc.IetsEquivalenceErr = fmt.Sprintf("iets semantic mismatch: orig == opt evaluated to %q", strings.TrimSpace(string(out)))
+			} else {
+				bc.IetsVerified = true
+			}
+		}
+	}
+
+	if nixErr != nil {
+		if target == egraph.TargetIets && bc.IetsVerified {
+			bc.Verified = true
+			return bc
+		}
+		bc.EquivalenceErr = "nix-instantiate not found on PATH"
+		return bc
+	}
+
+	// 1. Differential semantic equality check on Nix
 	out, err := exec.CommandContext(ctx, "nix-instantiate", "--eval", "--strict", "-E", eqExpr).Output()
 	if err != nil {
 		bc.EquivalenceErr = fmt.Sprintf("eval failed: %v", err)
@@ -441,6 +484,14 @@ func verifyAndBenchmark(ctx context.Context, prelude, orig, opt string) *BenchCo
 	}
 	if strings.TrimSpace(string(out)) != "true" {
 		bc.EquivalenceErr = fmt.Sprintf("semantic mismatch: orig == opt evaluated to %q", strings.TrimSpace(string(out)))
+		return bc
+	}
+	if target == egraph.TargetIets && ietsErr == nil && !bc.IetsVerified {
+		bc.EquivalenceErr = bc.IetsEquivalenceErr
+		return bc
+	}
+	if target == egraph.TargetBoth && ietsErr == nil && !bc.IetsVerified {
+		bc.EquivalenceErr = bc.IetsEquivalenceErr
 		return bc
 	}
 	bc.Verified = true
@@ -497,8 +548,13 @@ func pctDelta(before, after int64) float64 {
 func FormatLLM(rep *Report, explain bool) string {
 	var b strings.Builder
 	b.WriteString("# nixperf E-Graph Superoptimization Report\n\n")
-	fmt.Fprintf(&b, "- **Files scanned**: %d | **Candidate sites explored**: %d | **Optimizations found**: %d | **Duration**: %.1f ms\n",
-		rep.FilesScanned, rep.SitesExplored, len(rep.Optimizations), rep.DurationMs)
+	if rep.Target != "" {
+		fmt.Fprintf(&b, "- **Target evaluator**: `%s` | **Files scanned**: %d | **Candidate sites explored**: %d | **Optimizations found**: %d | **Duration**: %.1f ms\n",
+			rep.Target, rep.FilesScanned, rep.SitesExplored, len(rep.Optimizations), rep.DurationMs)
+	} else {
+		fmt.Fprintf(&b, "- **Files scanned**: %d | **Candidate sites explored**: %d | **Optimizations found**: %d | **Duration**: %.1f ms\n",
+			rep.FilesScanned, rep.SitesExplored, len(rep.Optimizations), rep.DurationMs)
+	}
 	if rep.AppliedFixes > 0 {
 		fmt.Fprintf(&b, "- **Applied fixes**: %d\n", rep.AppliedFixes)
 	}
@@ -525,13 +581,22 @@ func FormatLLM(rep *Report, explain bool) string {
 		if o.Benchmark != nil {
 			bc := o.Benchmark
 			if bc.Verified {
-				fmt.Fprintf(&b, "- **Live Nix Verification**: PASS (`orig == opt` is `true`)\n")
-				fmt.Fprintf(&b, "  - Values: `%d` -> `%d` (%+.1f%%) | Envs: `%d` -> `%d` (%+.1f%%) | Calls: `%d` -> `%d` (%+.1f%%) | List elems: `%d` -> `%d` (%+.1f%%) | GC bytes: `%d` -> `%d` (%+.1f%%)\n",
-					bc.OrigValues, bc.OptValues, bc.ValuesDeltaPct,
-					bc.OrigEnvs, bc.OptEnvs, bc.EnvsDeltaPct,
-					bc.OrigCalls, bc.OptCalls, bc.CallsDeltaPct,
-					bc.OrigListElems, bc.OptListElems, bc.ListDeltaPct,
-					bc.OrigGCBytes, bc.OptGCBytes, bc.GCDeltaPct)
+				extra := ""
+				if bc.IetsVerified {
+					extra += " + iets PASS"
+				}
+				if bc.SynthesizedPrelude {
+					extra += " (auto-synthesized prelude)"
+				}
+				fmt.Fprintf(&b, "- **Live Nix Verification**: PASS (`orig == opt` is `true`)%s\n", extra)
+				if bc.OrigValues > 0 || bc.OrigCalls > 0 {
+					fmt.Fprintf(&b, "  - Values: `%d` -> `%d` (%+.1f%%) | Envs: `%d` -> `%d` (%+.1f%%) | Calls: `%d` -> `%d` (%+.1f%%) | List elems: `%d` -> `%d` (%+.1f%%) | GC bytes: `%d` -> `%d` (%+.1f%%)\n",
+						bc.OrigValues, bc.OptValues, bc.ValuesDeltaPct,
+						bc.OrigEnvs, bc.OptEnvs, bc.EnvsDeltaPct,
+						bc.OrigCalls, bc.OptCalls, bc.CallsDeltaPct,
+						bc.OrigListElems, bc.OptListElems, bc.ListDeltaPct,
+						bc.OrigGCBytes, bc.OptGCBytes, bc.GCDeltaPct)
+				}
 			} else {
 				fmt.Fprintf(&b, "- **Live Nix Verification**: FAILED (%s)\n", bc.EquivalenceErr)
 			}

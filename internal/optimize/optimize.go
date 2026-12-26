@@ -16,9 +16,11 @@ import (
 
 // Options configures a combined dynamic profile + static lint optimization pass.
 type Options struct {
-	Profile      profile.Options
-	LintPaths    []string // optional additional files/directories to lint
-	SaveBaseline string   // optional path to save raw ProfileResult JSON
+	Profile        profile.Options
+	LintPaths      []string // optional additional files/directories to lint
+	SaveBaseline   string   // optional path to save raw ProfileResult JSON
+	Superopt       bool     // run E-Graph superoptimization on hot user files/lines
+	SuperoptTarget string   // E-Graph cost model target: "nix" (default), "iets", or "both"
 }
 
 // CorrelatedFinding links a static lint finding with measured runtime heat.
@@ -31,12 +33,13 @@ type CorrelatedFinding struct {
 
 // Report combines dynamic profiling with static pathological pattern detection.
 type Report struct {
-	Profile         *profile.ProfileResult `json:"profile"`
-	ConfirmedHot    []CorrelatedFinding    `json:"confirmed_hot"`
-	ProfileGuided   []ProfileGuidedFinding `json:"profile_guided,omitempty"`
-	StaticFindings  []lint.Diagnostic      `json:"static_findings"`
-	FilesAnalyzed   []string               `json:"files_analyzed"`
-	BaselineSavedTo string                 `json:"baseline_saved_to,omitempty"`
+	Profile            *profile.ProfileResult `json:"profile"`
+	ConfirmedHot       []CorrelatedFinding    `json:"confirmed_hot"`
+	ProfileGuided      []ProfileGuidedFinding `json:"profile_guided,omitempty"`
+	SuperoptCandidates []HotSuperopt          `json:"superopt_candidates,omitempty"`
+	StaticFindings     []lint.Diagnostic      `json:"static_findings"`
+	FilesAnalyzed      []string               `json:"files_analyzed"`
+	BaselineSavedTo    string                 `json:"baseline_saved_to,omitempty"`
 }
 
 // Run executes profiling, discovers all user-code Nix files touched by the evaluation,
@@ -123,12 +126,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 
 	// Build runtime heat map per file and per (file, line)
 	fileHeat := make(map[string]float64)
-	type lineHot struct {
-		line int
-		pct  float64
-		disp string
-	}
-	lineHeats := make(map[string][]lineHot)
+	lineHeats := make(map[string][]lineHeatEntry)
 
 	if profRes.Flamegraph != nil {
 		addHotEntry := func(h profile.HotspotEntry) {
@@ -143,7 +141,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			if pct > fileHeat[key] {
 				fileHeat[key] = pct
 			}
-			lineHeats[key] = append(lineHeats[key], lineHot{line: h.Line, pct: pct, disp: h.Display})
+			lineHeats[key] = append(lineHeats[key], lineHeatEntry{line: h.Line, pct: pct, disp: h.Display})
 		}
 		for _, h := range profRes.Flamegraph.UserHotspots {
 			addHotEntry(h)
@@ -205,6 +203,12 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	// Profile-guided dynamic-only diagnostics for remaining hot lines (>= 2% runtime share).
 	rep.ProfileGuided = analyzeProfileGuidedHotspots(profRes, opts.Profile.Expr, rep.ConfirmedHot)
 
+	// Profile-guided E-Graph superoptimization over hot user files/lines when enabled.
+	if opts.Superopt {
+		costTarget := resolveSuperoptTarget(opts.SuperoptTarget, opts.Profile.Evaluator)
+		rep.SuperoptCandidates = analyzeProfileGuidedSuperopt(ctx, lintTargets, opts.Profile.Expr, costTarget, fileHeat, lineHeats)
+	}
+
 	return rep, nil
 }
 
@@ -259,6 +263,27 @@ func FormatLLM(rep *Report) string {
 				fmt.Fprintf(&b, "   - **Code**: `%s`\n", pg.Snippet)
 			}
 			fmt.Fprintf(&b, "   - **Suggestion**: %s\n\n", pg.Suggestion)
+		}
+	}
+
+	// Priority 1c: Profile-Guided E-Graph Superoptimizations
+	if len(rep.SuperoptCandidates) > 0 {
+		fmt.Fprintf(&b, "## Priority 1c: Profile-Guided E-Graph Superoptimizations (%d)\n\n", len(rep.SuperoptCandidates))
+		b.WriteString("*E-Graph equality-saturation rewrites discovered on hot user files/lines, ranked by `RuntimePct * (OriginalCost - BestCost)`.*\n\n")
+		for i, hs := range rep.SuperoptCandidates {
+			o := hs.Optimization
+			fmt.Fprintf(&b, "%d. **`%s:%d:%d`** — **%.1f%% runtime share** (`%s`, `%s`) | Cost `%.0f` -> `%.0f` (**-%.1f%%**, impact score `%.0f`)\n",
+				i+1, o.File, o.Line, o.Col, hs.RuntimePct, hs.HotFrame, hs.Correlation, o.OriginalCost, o.BestCost, o.CostSavedPct, hs.ImpactScore)
+			fmt.Fprintf(&b, "   - **Before**: `%s`\n", o.Original)
+			fmt.Fprintf(&b, "   - **After**:  `%s`\n", o.Optimized)
+			if len(o.RulesFired) > 0 {
+				names := make([]string, len(o.RulesFired))
+				for j, r := range o.RulesFired {
+					names[j] = r.Rule
+				}
+				fmt.Fprintf(&b, "   - **Derivation**: `%s`\n", strings.Join(names, " -> "))
+			}
+			b.WriteString("\n")
 		}
 	}
 

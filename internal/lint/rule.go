@@ -87,20 +87,29 @@ type Diagnostic struct {
 	Fix        *Fix          `json:"fix,omitempty"`
 }
 
+// EvaluatorImpact classification values for RuleMeta.EvaluatorImpact.
+const (
+	EvaluatorImpactBoth          = "both"
+	EvaluatorImpactIetsAmplified = "iets-amplified"
+	EvaluatorImpactNixBoehmGC    = "nix-boehm-gc"
+	EvaluatorImpactLegacyNixOnly = "legacy-nix-only"
+)
+
 // RuleMeta documents a lint rule for help output, SARIF, and filtering.
 type RuleMeta struct {
-	ID          string   `json:"id"`
-	Name        string   `json:"name"`
-	Title       string   `json:"title"`
-	Severity    Severity `json:"severity"`
-	Category    string   `json:"category"`
-	AutoFixable bool     `json:"auto_fixable"`
-	DocsURL     string   `json:"docs_url"`
-	Summary     string   `json:"summary"`
-	Impact      string   `json:"impact"`
-	FixGuide    string   `json:"fix_guide"`
-	BadExample  string   `json:"bad_example"`
-	GoodExample string   `json:"good_example"`
+	ID              string   `json:"id"`
+	Name            string   `json:"name"`
+	Title           string   `json:"title"`
+	Severity        Severity `json:"severity"`
+	Category        string   `json:"category"`
+	EvaluatorImpact string   `json:"evaluator_impact,omitempty"`
+	AutoFixable     bool     `json:"auto_fixable"`
+	DocsURL         string   `json:"docs_url"`
+	Summary         string   `json:"summary"`
+	Impact          string   `json:"impact"`
+	FixGuide        string   `json:"fix_guide"`
+	BadExample      string   `json:"bad_example"`
+	GoodExample     string   `json:"good_example"`
 }
 
 var catalog = []RuleMeta{
@@ -3252,6 +3261,95 @@ var catalog = []RuleMeta{
 	},
 }
 
+// evaluatorImpactOverrides tags rules whose memory/CPU impact differs meaningfully
+// between C++ Nix (Boehm GC) and bump-arena evaluators like `iets`. Rules not
+// listed here default to EvaluatorImpactBoth ("both").
+var evaluatorImpactOverrides = map[string]string{
+	// Pre-2.24 C++ Nix / legacy Lix only (neutral or regressive on modern Nix >= 2.24 & iets).
+	"PERF111": EvaluatorImpactLegacyNixOnly,
+
+	// C++ Nix Boehm-GC specific (bump-arena evaluators without mid-eval GC are unaffected).
+	"PERF235": EvaluatorImpactNixBoehmGC,
+
+	// Deforestation, intermediate-allocation & quadratic/cubic-fold rules that save even
+	// more permanent RSS on bump-arena evaluators like `iets` (which never reclaim dead
+	// intermediate allocations during evaluation).
+	"PERF001": EvaluatorImpactIetsAmplified,
+	"PERF002": EvaluatorImpactIetsAmplified,
+	"PERF003": EvaluatorImpactIetsAmplified,
+	"PERF004": EvaluatorImpactIetsAmplified,
+	"PERF006": EvaluatorImpactIetsAmplified,
+	"PERF007": EvaluatorImpactIetsAmplified,
+	"PERF008": EvaluatorImpactIetsAmplified,
+	"PERF009": EvaluatorImpactIetsAmplified,
+	"PERF010": EvaluatorImpactIetsAmplified,
+	"PERF011": EvaluatorImpactIetsAmplified,
+	"PERF023": EvaluatorImpactIetsAmplified,
+	"PERF025": EvaluatorImpactIetsAmplified,
+	"PERF029": EvaluatorImpactIetsAmplified,
+	"PERF030": EvaluatorImpactIetsAmplified,
+	"PERF031": EvaluatorImpactIetsAmplified,
+	"PERF032": EvaluatorImpactIetsAmplified,
+	"PERF033": EvaluatorImpactIetsAmplified,
+	"PERF034": EvaluatorImpactIetsAmplified,
+	"PERF035": EvaluatorImpactIetsAmplified,
+	"PERF037": EvaluatorImpactIetsAmplified,
+	"PERF038": EvaluatorImpactIetsAmplified,
+	"PERF040": EvaluatorImpactIetsAmplified,
+	"PERF041": EvaluatorImpactIetsAmplified,
+	"PERF042": EvaluatorImpactIetsAmplified,
+	"PERF043": EvaluatorImpactIetsAmplified,
+	"PERF047": EvaluatorImpactIetsAmplified,
+	"PERF048": EvaluatorImpactIetsAmplified,
+	"PERF052": EvaluatorImpactIetsAmplified,
+	"PERF053": EvaluatorImpactIetsAmplified,
+	"PERF054": EvaluatorImpactIetsAmplified,
+	"PERF055": EvaluatorImpactIetsAmplified,
+	"PERF056": EvaluatorImpactIetsAmplified,
+	"PERF058": EvaluatorImpactIetsAmplified,
+	"PERF059": EvaluatorImpactIetsAmplified,
+	"PERF060": EvaluatorImpactIetsAmplified,
+	"PERF067": EvaluatorImpactIetsAmplified,
+	"PERF069": EvaluatorImpactIetsAmplified,
+	"PERF071": EvaluatorImpactIetsAmplified,
+	"PERF075": EvaluatorImpactIetsAmplified,
+	"PERF096": EvaluatorImpactIetsAmplified,
+	"PERF102": EvaluatorImpactIetsAmplified,
+	"PERF105": EvaluatorImpactIetsAmplified,
+	"PERF107": EvaluatorImpactIetsAmplified,
+	"PERF113": EvaluatorImpactIetsAmplified,
+	"PERF125": EvaluatorImpactIetsAmplified,
+	"PERF129": EvaluatorImpactIetsAmplified,
+	"PERF130": EvaluatorImpactIetsAmplified,
+	"PERF133": EvaluatorImpactIetsAmplified,
+	"PERF135": EvaluatorImpactIetsAmplified,
+	"PERF136": EvaluatorImpactIetsAmplified,
+	"PERF137": EvaluatorImpactIetsAmplified,
+	"PERF138": EvaluatorImpactIetsAmplified,
+	"PERF140": EvaluatorImpactIetsAmplified,
+	"PERF149": EvaluatorImpactIetsAmplified,
+	"PERF155": EvaluatorImpactIetsAmplified,
+	"PERF161": EvaluatorImpactIetsAmplified,
+	"PERF166": EvaluatorImpactIetsAmplified,
+	"PERF170": EvaluatorImpactIetsAmplified,
+	"PERF171": EvaluatorImpactIetsAmplified,
+	"PERF175": EvaluatorImpactIetsAmplified,
+	"PERF181": EvaluatorImpactIetsAmplified,
+	"PERF183": EvaluatorImpactIetsAmplified,
+	"PERF184": EvaluatorImpactIetsAmplified,
+	"PERF186": EvaluatorImpactIetsAmplified,
+	"PERF222": EvaluatorImpactIetsAmplified,
+	"PERF223": EvaluatorImpactIetsAmplified,
+	"PERF225": EvaluatorImpactIetsAmplified,
+	"PERF231": EvaluatorImpactIetsAmplified,
+	"PERF233": EvaluatorImpactIetsAmplified,
+	"PERF234": EvaluatorImpactIetsAmplified,
+	"PERF237": EvaluatorImpactIetsAmplified,
+	"PERF238": EvaluatorImpactIetsAmplified,
+	"PERF239": EvaluatorImpactIetsAmplified,
+	"PERF240": EvaluatorImpactIetsAmplified,
+}
+
 var catalogByID map[string]RuleMeta
 var catalogByName map[string]RuleMeta
 
@@ -3260,6 +3358,11 @@ func init() {
 	catalogByName = make(map[string]RuleMeta, len(catalog))
 	for i := range catalog {
 		catalog[i].DocsURL = RuleDocURL(catalog[i].ID)
+		if imp, ok := evaluatorImpactOverrides[catalog[i].ID]; ok {
+			catalog[i].EvaluatorImpact = imp
+		} else if catalog[i].EvaluatorImpact == "" {
+			catalog[i].EvaluatorImpact = EvaluatorImpactBoth
+		}
 		r := catalog[i]
 		catalogByID[r.ID] = r
 		catalogByName[r.Name] = r

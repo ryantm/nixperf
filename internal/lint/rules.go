@@ -43,7 +43,7 @@ func AnalyzeFile(f *nixparse.File, opts Options) []Diagnostic {
 	a.checkFlakeLockDuplicateNixpkgs()
 	a.checkNixOSModuleEagerIO()
 	a.checkEGraphMultiStepFusion()
-	return a.diags
+	return deduplicateSameSpan(a.diags)
 }
 
 type analyzer struct {
@@ -1401,9 +1401,13 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 	}
 
 	// PERF014 & PERF072: `import nixpkgs { ... }`
+	// Check specialized auto-fixable PERF072 (flake system-only import) before generic advisory PERF014.
 	if fnName == "import" && len(args) >= 1 {
-		a.checkImportNixpkgs(app, args)
+		before := len(a.diags)
 		a.checkFlakeImportNixpkgsSystemOnly(app, args)
+		if len(a.diags) == before {
+			a.checkImportNixpkgs(app, args)
+		}
 	}
 
 	// PERF017: Import From Derivation (IFD)
@@ -1438,7 +1442,7 @@ func (a *analyzer) checkApp(app *nixparse.AppExpr) {
 	if len(args) == 1 && isMkDerivationFn(fnName) {
 		if attr, ok := nixparse.UnwrapParen(args[0]).(*nixparse.AttrSetExpr); ok && attr.Rec && !attr.Legacy {
 			if recSetHasSelfRef(attr) {
-				a.emit("PERF022", app.Span,
+				a.emit("PERF022", attr.Span,
 					fmt.Sprintf("`%s rec { ... }` allocates recursive closure environments and hinders `overrideAttrs` laziness.", fnName),
 					fmt.Sprintf("Prefer `%s (finalAttrs: { ... })` and reference `finalAttrs.<attr>`.", fnName),
 					nil)

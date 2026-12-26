@@ -613,6 +613,79 @@ func DetectAnomalies(r *ProfileResult) []Anomaly {
 		}
 	}
 
+	// RT029: Excessive `iets` store-add NAR volume (from `IETS_EVENTS=store`)
+	if is := r.IetsStats; is != nil {
+		var maxTree IetsStoreAdd
+		for _, sa := range is.StoreAdds {
+			if sa.Kind == "tree" && sa.Size > maxTree.Size {
+				maxTree = sa
+			}
+		}
+		if is.TotalStoreAddBytes >= 50*1024*1024 || maxTree.Size >= 20*1024*1024 {
+			sev := "medium"
+			if is.TotalStoreAddBytes >= 200*1024*1024 || maxTree.Size >= 100*1024*1024 {
+				sev = "high"
+			}
+			ev := fmt.Sprintf("total store-add NAR volume %.1f MiB across %d event(s)", bytesToMiB(is.TotalStoreAddBytes), len(is.StoreAdds))
+			if maxTree.Size > 0 {
+				ev += fmt.Sprintf("; largest tree add %.1f MiB from `%s` at `%s`", bytesToMiB(maxTree.Size), maxTree.From, maxTree.At)
+			}
+			out = append(out, Anomaly{
+				Code:       "RT029",
+				Severity:   sev,
+				Title:      "Excessive `iets` `store-add` NAR volume copied into the Nix store",
+				Evidence:   ev,
+				Suggestion: "Filter source trees with `lib.fileset.toSource` or `builtins.path { filter = ...; }` to exclude `.git/`, build outputs, and unused assets before copying into the store (`PERF016`, `PERF122`).",
+			})
+		}
+	}
+
+	// RT030: High `iets` IR compile overhead
+	if is := r.IetsStats; is != nil && r.WallMs >= 50.0 && is.CompileMs > 0 {
+		compileShare := is.CompileMs / r.WallMs
+		if compileShare >= 0.25 {
+			sev := "medium"
+			if compileShare >= 0.50 || is.CompileMs >= 500.0 {
+				sev = "high"
+			}
+			out = append(out, Anomaly{
+				Code:       "RT030",
+				Severity:   sev,
+				Title:      "High `iets` IR compilation overhead relative to total wall time",
+				Evidence:   fmt.Sprintf("IR compile took %.1f ms (%.1f%% of %.1f ms wall time; %d files, IR size %s)", is.CompileMs, compileShare*100.0, r.WallMs, is.Files, fmtInt(is.IRSize)),
+				Suggestion: "Enable `iets`'s compiled IR cache (omit `--no-cache` / `--no-ir-cache`, or persist `--cache-dir` across runs) and reduce the number of Nix source files imported on the hot path.",
+			})
+		}
+	}
+
+	// RT031: `iets` bump-arena memory bloat with high list/concat or attr-update share
+	if is := r.IetsStats; is != nil && is.ArenaBytes >= 512*1024*1024 {
+		var listBytes, concatBytes, updBytes int64
+		for _, k := range []string{"list_lit", "list_map", "list_gen", "list_concat", "list_other"} {
+			listBytes += is.Buckets[k].Bytes
+		}
+		concatBytes = is.Buckets["list_concat"].Bytes
+		updBytes = is.Buckets["attrs_upd"].Bytes
+		arenaF := float64(is.ArenaBytes)
+		listShare := float64(listBytes) / arenaF
+		concatShare := float64(concatBytes) / arenaF
+		updShare := float64(updBytes) / arenaF
+		combinedShare := float64(listBytes+updBytes) / arenaF
+		if listShare >= 0.25 || concatShare >= 0.15 || updShare >= 0.15 || combinedShare >= 0.30 {
+			sev := "medium"
+			if is.ArenaBytes >= 1024*1024*1024 || listShare >= 0.50 || updShare >= 0.40 {
+				sev = "high"
+			}
+			out = append(out, Anomaly{
+				Code:       "RT031",
+				Severity:   sev,
+				Title:      "`iets` bump-arena memory bloat from list/concat or attr-update allocations",
+				Evidence:   fmt.Sprintf("arena allocated %.1f MiB (mapped %.1f MiB); lists=%.1f MiB (%.1f%%, `list_concat`=%.1f MiB), `attrs_upd`=%.1f MiB (%.1f%%)", bytesToMiB(is.ArenaBytes), bytesToMiB(is.ArenaMappedBytes), bytesToMiB(listBytes), listShare*100.0, bytesToMiB(concatBytes), bytesToMiB(updBytes), updShare*100.0),
+				Suggestion: "`iets` uses a bump-allocator arena with no mid-eval GC, so every intermediate list or `//` attrset stays resident until exit. Deforest intermediate lists (`concatMap`/`genList`/fused passes instead of `foldl' ++`) and replace `//` folds with `builtins.listToAttrs` or `lib.mergeAttrsList` to cut peak RSS directly.",
+			})
+		}
+	}
+
 	for i := range out {
 		if out[i].DocsURL == "" && out[i].Code != "" {
 			out[i].DocsURL = AnomalyDocURL(out[i].Code)

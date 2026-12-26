@@ -154,15 +154,6 @@ func isPathChar(c byte) bool {
 		(c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == '+'
 }
 
-func isPathOrSlash(c byte) bool {
-	return isPathChar(c) || c == '/'
-}
-
-func isSPathChar(c byte) bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-		(c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == '+' || c == '/'
-}
-
 func isURISchemeChar(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
 		(c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
@@ -200,12 +191,23 @@ func (l *lexer) lexNormal() {
 	}
 
 	// 2. Search path <nixpkgs/lib>
-	if c == '<' && l.pos+1 < l.n && isSPathChar(l.src[l.pos+1]) && l.src[l.pos+1] != '/' {
+	// Nix SPATH regex: <[a-zA-Z0-9._+-]+(/[a-zA-Z0-9._+-]+)*>
+	if c == '<' && l.pos+1 < l.n && isPathChar(l.src[l.pos+1]) {
 		end := l.pos + 1
-		for end < l.n && isSPathChar(l.src[end]) {
-			end++
+		valid := true
+		for end < l.n && l.src[end] != '>' {
+			if isPathChar(l.src[end]) {
+				end++
+				continue
+			}
+			if l.src[end] == '/' && end+1 < l.n && isPathChar(l.src[end+1]) {
+				end++
+				continue
+			}
+			valid = false
+			break
 		}
-		if end < l.n && l.src[end] == '>' {
+		if valid && end < l.n && l.src[end] == '>' {
 			l.pos = end + 1
 			l.emit(TokSearchPath, start, l.pos)
 			return
@@ -414,18 +416,16 @@ func (l *lexer) tryLexPath(start int) bool {
 	for i < l.n {
 		c := l.src[i]
 		if c == '/' {
-			// Check for trailing slash before non-path char or `//` or `/*`
-			if i+1 < l.n && (l.src[i+1] == '/' || l.src[i+1] == '*') {
-				break
-			}
-			// A slash only continues a path if followed by path char or `${`
+			// A slash continues a path if followed by a path char or `${`.
 			if i+1 < l.n && (isPathChar(l.src[i+1]) || (l.src[i+1] == '$' && i+2 < l.n && l.src[i+2] == '{')) {
 				hasSlash = true
 				i++
 				continue
 			}
-			// Trailing slash e.g. `./foo/` is valid in Nix if we already saw a path segment
+			// A trailing slash on an already-started path (e.g. `./a/`, `./a//b`, `./a/*c*/`)
+			// is a syntax error in Nix ("path has a trailing slash").
 			if hasSlash {
+				l.addErr(i, "path has a trailing slash")
 				i++
 			}
 			break
@@ -465,20 +465,8 @@ func (l *lexer) lexPathInterp() {
 		return
 	}
 	i := l.pos
-	for i < l.n {
-		c := l.src[i]
-		if c == '/' {
-			if i+1 < l.n && (l.src[i+1] == '/' || l.src[i+1] == '*') {
-				break
-			}
-			i++
-			continue
-		}
-		if isPathChar(c) {
-			i++
-			continue
-		}
-		break
+	for i < l.n && (isPathChar(l.src[i]) || l.src[i] == '/') {
+		i++
 	}
 	if i > start {
 		l.pos = i
@@ -486,6 +474,10 @@ func (l *lexer) lexPathInterp() {
 		// Check if another `${` immediately follows
 		if l.pos < l.n && l.src[l.pos] == '$' && l.pos+1 < l.n && l.src[l.pos+1] == '{' {
 			return
+		}
+		// Path ends here: a trailing `/` is invalid in Nix ("path has a trailing slash").
+		if l.src[l.pos-1] == '/' {
+			l.addErr(l.pos-1, "path has a trailing slash")
 		}
 	}
 	l.emit(TokPathEnd, l.pos, l.pos)
@@ -514,15 +506,23 @@ func (l *lexer) lexDoubleStr() {
 			}
 			continue
 		}
-		if c == '$' && l.pos+1 < l.n && l.src[l.pos+1] == '{' {
-			if l.pos > start {
-				l.emit(TokStrText, start, l.pos)
+		if c == '$' && l.pos+1 < l.n {
+			// In Nix's lexer, `$$` consumes both `$` as literal characters,
+			// so `"$${foo}"` is literal while `"$$${foo}"` interpolates `${foo}`.
+			if l.src[l.pos+1] == '$' {
+				l.pos += 2
+				continue
 			}
-			iStart := l.pos
-			l.pos += 2
-			l.emit(TokInterpStart, iStart, l.pos)
-			l.push(modeNormal)
-			return
+			if l.src[l.pos+1] == '{' {
+				if l.pos > start {
+					l.emit(TokStrText, start, l.pos)
+				}
+				iStart := l.pos
+				l.pos += 2
+				l.emit(TokInterpStart, iStart, l.pos)
+				l.push(modeNormal)
+				return
+			}
 		}
 		l.pos++
 	}
@@ -537,17 +537,23 @@ func (l *lexer) lexIndStr() {
 	start := l.pos
 	for l.pos < l.n {
 		c := l.src[l.pos]
-		if c == '$' && l.pos+1 < l.n && l.src[l.pos+1] == '{' {
-			// Check for $$ {? No, in indented strings only ''${ escapes ${.
-			// Plain $${foo} is literal '$' followed by ${foo}.
-			if l.pos > start {
-				l.emit(TokStrText, start, l.pos)
+		if c == '$' && l.pos+1 < l.n {
+			// In Nix's lexer, `$$` consumes both `$` as literal characters,
+			// so `''$${foo}''` is literal while `''$$${foo}''` interpolates `${foo}`.
+			if l.src[l.pos+1] == '$' {
+				l.pos += 2
+				continue
 			}
-			iStart := l.pos
-			l.pos += 2
-			l.emit(TokInterpStart, iStart, l.pos)
-			l.push(modeNormal)
-			return
+			if l.src[l.pos+1] == '{' {
+				if l.pos > start {
+					l.emit(TokStrText, start, l.pos)
+				}
+				iStart := l.pos
+				l.pos += 2
+				l.emit(TokInterpStart, iStart, l.pos)
+				l.push(modeNormal)
+				return
+			}
 		}
 		if c == '\'' && l.pos+1 < l.n && l.src[l.pos+1] == '\'' {
 			// Check escapes in indented strings:
@@ -588,6 +594,10 @@ func (l *lexer) lexIndStr() {
 	l.pop()
 }
 
+// lexNumber matches Nix's exact Flex INT and FLOAT rules:
+//
+//	INT   = [0-9]+
+//	FLOAT = (([1-9][0-9]*\.[0-9]*)|(0?\.[0-9]+))([Ee][+-]?[0-9]+)?
 func (l *lexer) lexNumber(start int) {
 	isFloat := false
 	if l.src[l.pos] == '.' {
@@ -596,21 +606,26 @@ func (l *lexer) lexNumber(start int) {
 		for l.pos < l.n && l.src[l.pos] >= '0' && l.src[l.pos] <= '9' {
 			l.pos++
 		}
+	} else if l.src[l.pos] == '0' {
+		if l.pos+2 < l.n && l.src[l.pos+1] == '.' && l.src[l.pos+2] >= '0' && l.src[l.pos+2] <= '9' {
+			isFloat = true
+			l.pos += 2
+			for l.pos < l.n && l.src[l.pos] >= '0' && l.src[l.pos] <= '9' {
+				l.pos++
+			}
+		} else {
+			for l.pos < l.n && l.src[l.pos] >= '0' && l.src[l.pos] <= '9' {
+				l.pos++
+			}
+		}
 	} else {
 		for l.pos < l.n && l.src[l.pos] >= '0' && l.src[l.pos] <= '9' {
 			l.pos++
 		}
-		// In Nix, `1.2` or `1.` (unless `1..` or `1.a`!) — wait: Nix FLOAT is `([1-9][0-9]*\.[0-9]*)|(0?\.[0-9]+)` with optional exponent.
 		if l.pos < l.n && l.src[l.pos] == '.' {
-			// Make sure it's not `..` and for `0.` require digit after dot
-			if l.pos+1 < l.n && l.src[l.pos+1] >= '0' && l.src[l.pos+1] <= '9' {
-				isFloat = true
-				l.pos++
-				for l.pos < l.n && l.src[l.pos] >= '0' && l.src[l.pos] <= '9' {
-					l.pos++
-				}
-			} else if l.src[start] != '0' && (l.pos+1 >= l.n || (l.src[l.pos+1] != '.' && !isIdentStart(l.src[l.pos+1]))) {
-				isFloat = true
+			isFloat = true
+			l.pos++
+			for l.pos < l.n && l.src[l.pos] >= '0' && l.src[l.pos] <= '9' {
 				l.pos++
 			}
 		}

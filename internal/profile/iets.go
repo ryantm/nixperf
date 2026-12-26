@@ -164,6 +164,7 @@ func runSingleIets(ctx context.Context, opts Options, freq int, saveRaw bool) (*
 		NixStats:      synthNix,
 		IetsStats:     ietsStats,
 		StdoutPreview: truncatePreview(stdoutBuf.String(), 300),
+		StdoutHash:    hashNormalizedOutput(stdoutBuf.Bytes()),
 		StderrPreview: truncatePreview(filterIetsNoiseStderr(stderrBuf.String()), 600),
 	}
 	if synthNix != nil {

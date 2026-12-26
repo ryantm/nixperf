@@ -1295,8 +1295,8 @@ func TestMinedRulesDetectionAndFalsePositives(t *testing.T) {
 		t.Errorf("expected PERF025 on recursive init, got %+v", diags)
 	}
 
-	// PERF026 enhanced: legacy lib.fold
-	if diags := lintString(t, `lib.fold (x: acc: acc // x) {} sets`); !hasRule(diags, "PERF026") {
+	// PERF026 enhanced: legacy lib.fold (non-quadratic body; quadratic `//` is superseded by PERF002)
+	if diags := lintString(t, `lib.fold (x: acc: f acc x) init sets`); !hasRule(diags, "PERF026") {
 		t.Errorf("expected PERF026 on lib.fold, got %+v", diags)
 	}
 

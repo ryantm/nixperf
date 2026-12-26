@@ -41,12 +41,16 @@ func ParseFile(path string) (*File, error) {
 	return ParseBytes(path, src), nil
 }
 
+const maxParseDepth = 2048
+
 type parser struct {
-	src    []byte
-	lines  *LineIndex
-	tokens []Token
-	pos    int
-	errors []ParseError
+	src        []byte
+	lines      *LineIndex
+	tokens     []Token
+	pos        int
+	depth      int
+	depthAbort bool
+	errors     []ParseError
 }
 
 func (p *parser) cur() Token {
@@ -101,6 +105,18 @@ func (p *parser) expect(k TokenKind) Token {
 }
 
 func (p *parser) parseExpr() Expr {
+	if p.depthAbort {
+		return nil
+	}
+	p.depth++
+	if p.depth > maxParseDepth {
+		p.depth--
+		p.depthAbort = true
+		p.errorAt(p.cur(), "maximum expression nesting depth exceeded")
+		return nil
+	}
+	defer func() { p.depth-- }()
+
 	tok := p.cur()
 	switch tok.Kind {
 	case TokAssert:
@@ -205,6 +221,28 @@ func (p *parser) isFormalLambda() bool {
 	if p.cur().Kind != TokLBrace {
 		return false
 	}
+	// O(1) fast path: a valid formal parameter list can only begin with `}`, `...`,
+	// or `ident` followed by `,`, `?`, or `}`. All attrset forms (`{ inherit ...`,
+	// `{ a = ...`, `{ a.b = ...`, `{ "a" = ...`, `{ ${a} = ...`, `{ or = ...`) exit immediately.
+	k1 := p.peek(1).Kind
+	switch k1 {
+	case TokRBrace:
+		k2 := p.peek(2).Kind
+		if k2 == TokColon {
+			return true
+		}
+		return k2 == TokAt && p.peek(3).Kind == TokIdent && p.peek(4).Kind == TokColon
+	case TokEllipsis:
+		// fall through to brace-match check
+	case TokIdent:
+		k2 := p.peek(2).Kind
+		if k2 != TokComma && k2 != TokQuestion && k2 != TokRBrace {
+			return false
+		}
+	default:
+		return false
+	}
+
 	depth := 0
 	for i := p.pos; i < len(p.tokens); i++ {
 		k := p.tokens[i].Kind
@@ -239,16 +277,13 @@ func (p *parser) parseFormalLambda(atParam string) *LambdaExpr {
 	var formals []Formal
 	hasEllipsis := false
 
-	for p.cur().Kind != TokRBrace && p.cur().Kind != TokEOF {
+	for p.cur().Kind != TokRBrace && p.cur().Kind != TokEOF && !p.depthAbort {
 		if p.cur().Kind == TokEllipsis {
 			p.advance()
 			hasEllipsis = true
-			if p.cur().Kind == TokComma {
-				p.advance()
-			}
 			break
 		}
-		if p.cur().Kind != TokIdent && p.cur().Kind != TokOr {
+		if p.cur().Kind != TokIdent {
 			p.errorAt(p.cur(), fmt.Sprintf("expected formal parameter name, got %s", p.cur().Kind))
 			p.advance()
 			continue
@@ -271,7 +306,7 @@ func (p *parser) parseFormalLambda(atParam string) *LambdaExpr {
 		}
 	}
 	p.expect(TokRBrace)
-	if p.cur().Kind == TokAt {
+	if atParam == "" && p.cur().Kind == TokAt {
 		p.advance()
 		idTok := p.expect(TokIdent)
 		atParam = p.slice(idTok)
@@ -302,47 +337,63 @@ func (p *parser) parseFormalLambda(atParam string) *LambdaExpr {
 // 11: ? (hasAttr, non-assoc)
 // 12: - (unary negate)
 // 13: application
-func binaryPrec(k TokenKind) (prec int, rightAssoc bool) {
+type opAssoc uint8
+
+const (
+	assocLeft opAssoc = iota
+	assocRight
+	assocNon
+)
+
+func binaryPrec(k TokenKind) (prec int, assoc opAssoc) {
 	switch k {
 	case TokArrow:
-		return 1, true
+		return 1, assocRight
 	case TokOrOr:
-		return 2, false
+		return 2, assocLeft
 	case TokAndAnd:
-		return 3, false
+		return 3, assocLeft
 	case TokEq, TokNeq:
-		return 4, false
+		return 4, assocNon
 	case TokLt, TokLeq, TokGt, TokGeq:
-		return 5, false
+		return 5, assocNon
 	case TokUpdate:
-		return 6, true
+		return 6, assocRight
 	case TokPlus, TokMinus:
-		return 8, false
+		return 8, assocLeft
 	case TokStar, TokSlash:
-		return 9, false
+		return 9, assocLeft
 	case TokConcat:
-		return 10, true
+		return 10, assocRight
 	case TokQuestion:
-		return 11, false
+		return 11, assocLeft
 	default:
-		return 0, false
+		return 0, assocLeft
 	}
 }
 
 func (p *parser) parseOp(minPrec int) Expr {
+	if p.depthAbort {
+		return nil
+	}
+	p.depth++
+	if p.depth > maxParseDepth {
+		p.depth--
+		p.depthAbort = true
+		p.errorAt(p.cur(), "maximum expression nesting depth exceeded")
+		return nil
+	}
+	defer func() { p.depth-- }()
+
 	var left Expr
 	switch p.cur().Kind {
 	case TokNot:
-		if minPrec <= 7 {
-			opTok := p.advance()
-			operand := p.parseOp(7)
-			left = &UnaryExpr{
-				Span: Span{Start: opTok.Start, End: exprEnd(operand, opTok.End)},
-				Op:   TokNot,
-				Expr: operand,
-			}
-		} else {
-			left = p.parseApp()
+		opTok := p.advance()
+		operand := p.parseOp(7)
+		left = &UnaryExpr{
+			Span: Span{Start: opTok.Start, End: exprEnd(operand, opTok.End)},
+			Op:   TokNot,
+			Expr: operand,
 		}
 	case TokMinus:
 		opTok := p.advance()
@@ -356,11 +407,15 @@ func (p *parser) parseOp(minPrec int) Expr {
 		left = p.parseApp()
 	}
 
-	for {
+	lastNonAssocPrec := 0
+	for !p.depthAbort {
 		tok := p.cur()
-		prec, rightAssoc := binaryPrec(tok.Kind)
+		prec, assoc := binaryPrec(tok.Kind)
 		if prec == 0 || prec < minPrec {
 			break
+		}
+		if assoc == assocNon && lastNonAssocPrec == prec {
+			p.errorAt(tok, fmt.Sprintf("non-associative operator %s cannot be chained", tok.Kind))
 		}
 		p.advance()
 		if tok.Kind == TokQuestion {
@@ -374,10 +429,11 @@ func (p *parser) parseOp(minPrec int) Expr {
 				Target: left,
 				Path:   path,
 			}
+			lastNonAssocPrec = 0
 			continue
 		}
 		nextMin := prec + 1
-		if rightAssoc {
+		if assoc == assocRight {
 			nextMin = prec
 		}
 		right := p.parseOp(nextMin)
@@ -386,6 +442,11 @@ func (p *parser) parseOp(minPrec int) Expr {
 			Op:    tok.Kind,
 			Left:  left,
 			Right: right,
+		}
+		if assoc == assocNon {
+			lastNonAssocPrec = prec
+		} else {
+			lastNonAssocPrec = 0
 		}
 	}
 	return left
@@ -396,18 +457,7 @@ func (p *parser) parseApp() Expr {
 	if fn == nil {
 		return nil
 	}
-	for {
-		if p.cur().Kind == TokOr {
-			// Legacy Nix OR_KW as function argument (`f or x`).
-			orTok := p.advance()
-			arg := &Ident{Span: Span{Start: orTok.Start, End: orTok.End}, Name: "or"}
-			fn = &AppExpr{
-				Span: Span{Start: fn.GetSpan().Start, End: orTok.End},
-				Fn:   fn,
-				Arg:  arg,
-			}
-			continue
-		}
+	for !p.depthAbort {
 		if !p.canStartSimple() {
 			break
 		}
@@ -425,9 +475,30 @@ func (p *parser) parseApp() Expr {
 }
 
 func (p *parser) parseSelect() Expr {
+	if p.depthAbort {
+		return nil
+	}
+	p.depth++
+	if p.depth > maxParseDepth {
+		p.depth--
+		p.depthAbort = true
+		p.errorAt(p.cur(), "maximum expression nesting depth exceeded")
+		return nil
+	}
+	defer func() { p.depth-- }()
+
 	target := p.parseSimple()
 	if target == nil {
 		return nil
+	}
+	if p.cur().Kind == TokOr {
+		// Legacy Nix `expr_simple OR_KW` (`f or`, `f a or`, `[ f or ]`, `a.b or f or 1`).
+		orTok := p.advance()
+		return &AppExpr{
+			Span: Span{Start: target.GetSpan().Start, End: orTok.End},
+			Fn:   target,
+			Arg:  &Ident{Span: Span{Start: orTok.Start, End: orTok.End}, Name: "or"},
+		}
 	}
 	if p.cur().Kind != TokDot {
 		return target
@@ -532,7 +603,7 @@ func (p *parser) parseString(indented bool) *StringExpr {
 		endKind = TokIndStrEnd
 	}
 	var parts []StringPart
-	for p.cur().Kind != endKind && p.cur().Kind != TokEOF {
+	for p.cur().Kind != endKind && p.cur().Kind != TokEOF && !p.depthAbort {
 		switch p.cur().Kind {
 		case TokStrText:
 			t := p.advance()
@@ -569,7 +640,7 @@ func (p *parser) parseInterpPath() *PathExpr {
 		Text: p.slice(startTok),
 	}}
 	endPos := startTok.End
-	for p.cur().Kind != TokPathEnd && p.cur().Kind != TokEOF {
+	for p.cur().Kind != TokPathEnd && p.cur().Kind != TokEOF && !p.depthAbort {
 		switch p.cur().Kind {
 		case TokPathText:
 			t := p.advance()
@@ -605,7 +676,7 @@ func (p *parser) parseInterpPath() *PathExpr {
 func (p *parser) parseList() *ListExpr {
 	start := p.advance().Start // '['
 	var elems []Expr
-	for p.cur().Kind != TokRBrack && p.cur().Kind != TokEOF {
+	for p.cur().Kind != TokRBrack && p.cur().Kind != TokEOF && !p.depthAbort {
 		if !p.canStartSimple() {
 			p.errorAt(p.cur(), fmt.Sprintf("unexpected token %s in list", p.cur().Kind))
 			p.advance()
@@ -642,7 +713,7 @@ func (p *parser) parseAttrSet(isRec, isLegacy bool, prefixSpan Span) *AttrSetExp
 
 func (p *parser) parseBindings(stopKind TokenKind) []Binding {
 	var bindings []Binding
-	for p.cur().Kind != stopKind && p.cur().Kind != TokEOF {
+	for p.cur().Kind != stopKind && p.cur().Kind != TokEOF && !p.depthAbort {
 		if p.cur().Kind == TokInherit {
 			bindings = append(bindings, p.parseInherit())
 			continue
@@ -675,7 +746,7 @@ func (p *parser) parseInherit() *InheritBinding {
 		p.expect(TokRParen)
 	}
 	var attrs []AttrSegment
-	for p.cur().Kind != TokSemi && p.cur().Kind != TokEOF {
+	for p.cur().Kind != TokSemi && p.cur().Kind != TokEOF && !p.depthAbort {
 		if !p.canStartAttr() {
 			p.errorAt(p.cur(), fmt.Sprintf("expected attribute name in inherit, got %s", p.cur().Kind))
 			p.advance()

@@ -3,6 +3,7 @@ package egraph
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -64,21 +65,23 @@ func (n ENode) Key() string {
 
 // ClassData stores lattice / analysis metadata for an E-Class.
 type ClassData struct {
-	// FreeVars is the conservative set of free variable names referenced by nodes in this class.
-	// Maintained as intersection on merge (or union for safety when substituting).
-	// We use the minimal-node / union tracking carefully: FreeVarsUnion tracks all free vars of any
-	// member, while each node computes its own exact free vars when needed.
-	HasStringLit bool
-	StringLit    string
-	HasIntLit    bool
-	IntLit       int64
-	HasBoolLit   bool
-	BoolLit      bool
-	IsEmptyList  bool
-	IsEmptyAttr  bool
-	IsListExpr   bool
-	IsAttrExpr   bool
-	IsStringExpr bool
+	HasStringLit   bool
+	StringLit      string
+	HasIntLit      bool
+	IntLit         int64
+	HasBoolLit     bool
+	BoolLit        bool
+	IsEmptyList    bool
+	IsNonEmptyList bool
+	HasListLen     bool
+	ListLen        int
+	IsEmptyAttr    bool
+	IsListExpr     bool
+	IsAttrExpr     bool
+	IsStringExpr   bool
+	IsIntExpr      bool
+	IsBoolExpr     bool
+	IsStrictLam    bool
 }
 
 // EClass holds all equivalent E-Nodes in an equivalence class.
@@ -260,6 +263,33 @@ func (g *EGraph) Rebuild() {
 			g.repair(id)
 		}
 	}
+	g.propagateData()
+}
+
+// propagateData monotonically propagates ClassData lattice facts upward through parent edges
+// until a fixpoint is reached (bounded passes for cyclic e-graphs).
+func (g *EGraph) propagateData() {
+	ids := g.ClassIDs()
+	for pass := 0; pass < 8; pass++ {
+		changed := false
+		for _, id := range ids {
+			ec := g.classes[id]
+			if ec == nil {
+				continue
+			}
+			cur := ec.Data
+			for _, n := range ec.Nodes {
+				cur = mergeClassData(cur, g.computeNodeData(n))
+			}
+			if cur != ec.Data {
+				ec.Data = cur
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
 }
 
 func (g *EGraph) repair(id EClassID) {
@@ -335,6 +365,12 @@ func (g *EGraph) ClassIDs() []EClassID {
 
 // FreshVar allocates a fresh variable name not colliding with any known identifiers.
 func (g *EGraph) FreshVar(hint string) string {
+	return g.FreshVarAvoiding(hint)
+}
+
+// FreshVarAvoiding allocates a fresh variable name not colliding with OuterScope
+// or any identifier in the provided avoid sets.
+func (g *EGraph) FreshVarAvoiding(hint string, avoid ...map[string]bool) string {
 	base := hint
 	if base == "" {
 		base = "x"
@@ -347,7 +383,17 @@ func (g *EGraph) FreshVar(hint string) string {
 	for {
 		g.freshCounter++
 		cand := fmt.Sprintf("%s%d", base, g.freshCounter)
-		if !g.OuterScope[cand] {
+		if g.OuterScope[cand] {
+			continue
+		}
+		collides := false
+		for _, m := range avoid {
+			if m[cand] {
+				collides = true
+				break
+			}
+		}
+		if !collides {
 			return cand
 		}
 	}
@@ -361,50 +407,336 @@ func (g *EGraph) computeNodeData(n ENode) ClassData {
 		d.StringLit = n.Label
 		d.IsStringExpr = true
 	case OpInt:
-		var v int64
-		if _, err := fmt.Sscanf(n.Label, "%d", &v); err == nil {
+		if v, err := strconv.ParseInt(n.Label, 10, 64); err == nil {
 			d.HasIntLit = true
 			d.IntLit = v
+			d.IsIntExpr = true
 		}
 	case OpBool:
 		d.HasBoolLit = true
 		d.BoolLit = (n.Label == "true")
+		d.IsBoolExpr = true
 	case OpList:
 		d.IsListExpr = true
+		d.HasListLen = true
+		d.ListLen = len(n.Children)
 		if len(n.Children) == 0 {
 			d.IsEmptyList = true
+		} else {
+			d.IsNonEmptyList = true
 		}
 	case OpAttr:
 		d.IsAttrExpr = true
 		if len(n.Children) == 0 {
 			d.IsEmptyAttr = true
 		}
+	case OpHasAttr, OpHasAttrDyn:
+		d.IsBoolExpr = true
+	case OpUnary:
+		if n.Label == "!" {
+			d.IsBoolExpr = true
+		} else if n.Label == "-" && len(n.Children) == 1 {
+			if c := g.Class(n.Children[0]); c != nil && c.Data.IsIntExpr {
+				d.IsIntExpr = true
+			}
+		}
 	case OpBin:
-		if n.Label == "++" {
+		var ld, rd ClassData
+		if len(n.Children) == 2 {
+			if lc := g.Class(n.Children[0]); lc != nil {
+				ld = lc.Data
+			}
+			if rc := g.Class(n.Children[1]); rc != nil {
+				rd = rc.Data
+			}
+		}
+		switch n.Label {
+		case "++":
 			d.IsListExpr = true
-		} else if n.Label == "//" {
+			if ld.IsNonEmptyList || rd.IsNonEmptyList {
+				d.IsNonEmptyList = true
+			}
+			if ld.IsEmptyList && rd.IsEmptyList {
+				d.IsEmptyList = true
+			}
+			if ld.HasListLen && rd.HasListLen {
+				d.HasListLen = true
+				d.ListLen = ld.ListLen + rd.ListLen
+			}
+		case "//":
 			d.IsAttrExpr = true
+			if ld.IsEmptyAttr && rd.IsEmptyAttr {
+				d.IsEmptyAttr = true
+			}
+		case "+":
+			if ld.IsIntExpr && rd.IsIntExpr {
+				d.IsIntExpr = true
+			}
+			if ld.IsStringExpr && rd.IsStringExpr {
+				d.IsStringExpr = true
+			}
+		case "-", "*", "/":
+			if ld.IsIntExpr && rd.IsIntExpr {
+				d.IsIntExpr = true
+			}
+		case "&&", "||", "->", "==", "!=", "<", "<=", ">", ">=":
+			d.IsBoolExpr = true
+		}
+	case OpIf:
+		if len(n.Children) == 3 {
+			tc, ec := g.Class(n.Children[1]), g.Class(n.Children[2])
+			if tc != nil && ec != nil {
+				td, ed := tc.Data, ec.Data
+				d.IsListExpr = td.IsListExpr && ed.IsListExpr
+				d.IsNonEmptyList = td.IsNonEmptyList && ed.IsNonEmptyList
+				d.IsEmptyList = td.IsEmptyList && ed.IsEmptyList
+				d.IsAttrExpr = td.IsAttrExpr && ed.IsAttrExpr
+				d.IsEmptyAttr = td.IsEmptyAttr && ed.IsEmptyAttr
+				d.IsStringExpr = td.IsStringExpr && ed.IsStringExpr
+				d.IsIntExpr = td.IsIntExpr && ed.IsIntExpr
+				d.IsBoolExpr = td.IsBoolExpr && ed.IsBoolExpr
+				if td.HasListLen && ed.HasListLen && td.ListLen == ed.ListLen {
+					d.HasListLen = true
+					d.ListLen = td.ListLen
+				}
+			}
+		}
+	case OpLet:
+		if len(n.Children) == 2 {
+			if bc := g.Class(n.Children[1]); bc != nil {
+				d = bc.Data
+			}
+		}
+	case OpLam:
+		if len(n.Children) == 1 {
+			if g.isStrictIn(n.Children[0], n.Label) {
+				d.IsStrictLam = true
+			}
 		}
 	case OpApp:
-		// Check builtin return types for safe guarded rewrites (e.g. string-typed args).
+		// Check builtin return types & abstract value propagation at full arity.
 		if fnName, args := g.decomposeAppSimple(n); fnName != "" {
 			switch fnName {
-			case "map", "filter", "concatLists", "concatMap", "genList", "attrNames", "attrValues", "catAttrs", "sort", "reverseList", "unique", "flatten", "tail", "optional", "optionals":
-				if len(args) >= 1 {
+			case "map":
+				if len(args) == 2 {
+					d.IsListExpr = true
+					if xc := g.Class(args[1]); xc != nil {
+						d.IsNonEmptyList = xc.Data.IsNonEmptyList
+						d.IsEmptyList = xc.Data.IsEmptyList
+						d.HasListLen = xc.Data.HasListLen
+						d.ListLen = xc.Data.ListLen
+					}
+				}
+			case "reverseList":
+				if len(args) == 1 {
+					d.IsListExpr = true
+					if xc := g.Class(args[0]); xc != nil {
+						d.IsNonEmptyList = xc.Data.IsNonEmptyList
+						d.IsEmptyList = xc.Data.IsEmptyList
+						d.HasListLen = xc.Data.HasListLen
+						d.ListLen = xc.Data.ListLen
+					}
+				}
+			case "sort":
+				if len(args) == 2 {
+					d.IsListExpr = true
+					if xc := g.Class(args[1]); xc != nil {
+						d.IsNonEmptyList = xc.Data.IsNonEmptyList
+						d.IsEmptyList = xc.Data.IsEmptyList
+						d.HasListLen = xc.Data.HasListLen
+						d.ListLen = xc.Data.ListLen
+					}
+				}
+			case "unique":
+				if len(args) == 1 {
+					d.IsListExpr = true
+					if xc := g.Class(args[0]); xc != nil {
+						d.IsNonEmptyList = xc.Data.IsNonEmptyList
+						d.IsEmptyList = xc.Data.IsEmptyList
+					}
+				}
+			case "genList":
+				if len(args) == 2 {
+					d.IsListExpr = true
+					if nc := g.Class(args[1]); nc != nil && nc.Data.HasIntLit && nc.Data.IntLit >= 0 {
+						d.HasListLen = true
+						d.ListLen = int(nc.Data.IntLit)
+						d.IsEmptyList = nc.Data.IntLit == 0
+						d.IsNonEmptyList = nc.Data.IntLit > 0
+					}
+				}
+			case "concatLists", "attrNames", "attrValues", "flatten", "tail":
+				if len(args) == 1 {
 					d.IsListExpr = true
 				}
-			case "listToAttrs", "mapAttrs", "filterAttrs", "intersectAttrs", "removeAttrs", "mergeAttrsList", "groupBy":
-				if len(args) >= 1 {
+			case "filter", "concatMap", "catAttrs", "optional", "optionals", "mapAttrsToList":
+				if len(args) == 2 {
+					d.IsListExpr = true
+				}
+			case "listToAttrs", "mergeAttrsList":
+				if len(args) == 1 {
 					d.IsAttrExpr = true
 				}
-			case "concatStringsSep", "concatMapStrings", "concatMapStringsSep", "toString":
-				if len(args) >= 1 {
+			case "mapAttrs", "filterAttrs", "intersectAttrs", "removeAttrs", "groupBy", "partition":
+				if len(args) == 2 {
+					d.IsAttrExpr = true
+				}
+			case "toString":
+				if len(args) == 1 {
 					d.IsStringExpr = true
+				}
+			case "concatStringsSep", "concatMapStrings":
+				if len(args) == 2 {
+					d.IsStringExpr = true
+				}
+			case "concatMapStringsSep":
+				if len(args) == 3 {
+					d.IsStringExpr = true
+				}
+			case "length":
+				if len(args) == 1 {
+					d.IsIntExpr = true
+				}
+			case "count":
+				if len(args) == 2 {
+					d.IsIntExpr = true
+				}
+			case "isList", "isAttrs", "isString", "isInt", "isBool", "isNull":
+				if len(args) == 1 {
+					d.IsBoolExpr = true
+				}
+			case "hasAttr", "elem", "any", "all":
+				if len(args) == 2 {
+					d.IsBoolExpr = true
 				}
 			}
 		}
 	}
 	return d
+}
+
+// isStrictIn returns true if evaluating e-class `id` to WHNF is guaranteed to force `param` to WHNF
+// (i.e., `f ⊥ = ⊥` in Nix call-by-need semantics).
+func (g *EGraph) isStrictIn(id EClassID, param string) bool {
+	visited := make(map[EClassID]bool)
+	return g.isStrictInRec(g.Find(id), param, visited, 0)
+}
+
+func (g *EGraph) isStrictInRec(id EClassID, param string, visited map[EClassID]bool, depth int) bool {
+	if depth > 24 || id == InvalidClass || visited[id] {
+		return false
+	}
+	ec := g.classes[id]
+	if ec == nil {
+		return false
+	}
+	visited[id] = true
+	defer delete(visited, id)
+
+	for _, n := range ec.Nodes {
+		switch n.Op {
+		case OpIdent:
+			if n.Label == param {
+				return true
+			}
+		case OpUnary:
+			if len(n.Children) == 1 && g.isStrictInRec(g.Find(n.Children[0]), param, visited, depth+1) {
+				return true
+			}
+		case OpBin:
+			if len(n.Children) == 2 {
+				l, r := g.Find(n.Children[0]), g.Find(n.Children[1])
+				switch n.Label {
+				case "+", "-", "*", "/", "++", "//", "==", "!=", "<", "<=", ">", ">=":
+					if g.isStrictInRec(l, param, visited, depth+1) || g.isStrictInRec(r, param, visited, depth+1) {
+						return true
+					}
+				case "&&", "||", "->":
+					// Short-circuiting: strictly forces left operand first.
+					if g.isStrictInRec(l, param, visited, depth+1) {
+						return true
+					}
+				}
+			}
+		case OpIf:
+			if len(n.Children) == 3 {
+				c, t, e := g.Find(n.Children[0]), g.Find(n.Children[1]), g.Find(n.Children[2])
+				if g.isStrictInRec(c, param, visited, depth+1) {
+					return true
+				}
+				if g.isStrictInRec(t, param, visited, depth+1) && g.isStrictInRec(e, param, visited, depth+1) {
+					return true
+				}
+			}
+		case OpSelect, OpSelectOr, OpHasAttr, OpHasAttrDyn, OpSelectDynOr:
+			if len(n.Children) >= 1 && g.isStrictInRec(g.Find(n.Children[0]), param, visited, depth+1) {
+				return true
+			}
+		case OpSelectDyn:
+			if len(n.Children) == 2 {
+				if g.isStrictInRec(g.Find(n.Children[0]), param, visited, depth+1) ||
+					g.isStrictInRec(g.Find(n.Children[1]), param, visited, depth+1) {
+					return true
+				}
+			}
+		case OpLet:
+			if len(n.Children) == 2 && n.Label != param {
+				val, body := g.Find(n.Children[0]), g.Find(n.Children[1])
+				if g.isStrictInRec(body, param, visited, depth+1) {
+					return true
+				}
+				if g.isStrictInRec(body, n.Label, visited, depth+1) && g.isStrictInRec(val, param, visited, depth+1) {
+					return true
+				}
+			}
+		case OpApp:
+			if len(n.Children) == 2 {
+				fn, arg := g.Find(n.Children[0]), g.Find(n.Children[1])
+				// Application always forces the function expression to WHNF.
+				if g.isStrictInRec(fn, param, visited, depth+1) {
+					return true
+				}
+				// Compositional strictness: applying a provably strict lambda forces its argument.
+				if fnEC := g.classes[fn]; fnEC != nil && fnEC.Data.IsStrictLam {
+					if g.isStrictInRec(arg, param, visited, depth+1) {
+						return true
+					}
+				}
+				// Known strict builtin argument positions.
+				if fnName, args := g.decomposeAppSimple(n); fnName != "" {
+					if g.isStrictInBuiltinArgs(fnName, args, param, visited, depth+1) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (g *EGraph) isStrictInBuiltinArgs(fnName string, args []EClassID, param string, visited map[EClassID]bool, depth int) bool {
+	check := func(idx int) bool {
+		return idx < len(args) && g.isStrictInRec(g.Find(args[idx]), param, visited, depth)
+	}
+	switch fnName {
+	case "length", "head", "tail", "attrNames", "attrValues", "toString",
+		"isList", "isAttrs", "isString", "isInt", "isBool", "isNull",
+		"reverseList", "concatLists", "listToAttrs", "unique", "flatten", "mergeAttrsList":
+		return len(args) == 1 && check(0)
+	case "map", "filter", "concatMap", "elem", "any", "all",
+		"mapAttrs", "filterAttrs", "mapAttrsToList", "sort", "groupBy",
+		"partition", "concatMapStrings", "count", "genList":
+		return len(args) == 2 && check(1)
+	case "elemAt", "hasAttr", "catAttrs", "concatStringsSep", "intersectAttrs", "removeAttrs":
+		return len(args) == 2 && (check(0) || check(1))
+	case "optional", "optionals":
+		return len(args) == 2 && check(0)
+	case "concatMapStringsSep":
+		return len(args) == 3 && (check(0) || check(2))
+	case "foldl'", "foldl", "foldr":
+		return len(args) == 3 && check(2)
+	}
+	return false
 }
 
 func (g *EGraph) decomposeAppSimple(n ENode) (string, []EClassID) {
@@ -458,11 +790,19 @@ func mergeClassData(a, b ClassData) ClassData {
 		out.HasBoolLit = true
 		out.BoolLit = b.BoolLit
 	}
+	if !out.HasListLen && b.HasListLen {
+		out.HasListLen = true
+		out.ListLen = b.ListLen
+	}
 	out.IsEmptyList = a.IsEmptyList || b.IsEmptyList
+	out.IsNonEmptyList = a.IsNonEmptyList || b.IsNonEmptyList
 	out.IsEmptyAttr = a.IsEmptyAttr || b.IsEmptyAttr
 	out.IsListExpr = a.IsListExpr || b.IsListExpr
 	out.IsAttrExpr = a.IsAttrExpr || b.IsAttrExpr
 	out.IsStringExpr = a.IsStringExpr || b.IsStringExpr
+	out.IsIntExpr = a.IsIntExpr || b.IsIntExpr
+	out.IsBoolExpr = a.IsBoolExpr || b.IsBoolExpr
+	out.IsStrictLam = a.IsStrictLam || b.IsStrictLam
 	return out
 }
 
@@ -600,7 +940,8 @@ func (g *EGraph) substRec(id EClassID, varName string, replClass EClassID, replF
 		body := n.Children[0]
 		if replFV[param] {
 			// Alpha-rename param to avoid capture!
-			fresh := g.FreshVar(param)
+			bodyFV := g.ClassFreeVars(body)
+			fresh := g.FreshVarAvoiding(param, bodyFV, replFV)
 			freshID := g.Add(ENode{Op: OpIdent, Label: fresh})
 			renamedBody := g.substRec(body, param, freshID, map[string]bool{fresh: true}, visited, depth+1)
 			if renamedBody == InvalidClass {
@@ -624,7 +965,9 @@ func (g *EGraph) substRec(id EClassID, varName string, replClass EClassID, replF
 		}
 		val, body := n.Children[0], n.Children[1]
 		if replFV[bound] {
-			fresh := g.FreshVar(bound)
+			valFV := g.ClassFreeVars(val)
+			bodyFV := g.ClassFreeVars(body)
+			fresh := g.FreshVarAvoiding(bound, valFV, bodyFV, replFV)
 			freshID := g.Add(ENode{Op: OpIdent, Label: fresh})
 			rVal := g.substRec(val, bound, freshID, map[string]bool{fresh: true}, visited, depth+1)
 			rBody := g.substRec(body, bound, freshID, map[string]bool{fresh: true}, visited, depth+1)

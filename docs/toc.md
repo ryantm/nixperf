@@ -2,6 +2,8 @@
 
 * [](#overview)
 * [](#llm-workflow)
+* [](#cli-engines)
+* [](#research)
 * [](#rules)
   * [](#perf001)
   * [](#perf002)
@@ -274,3 +276,6 @@
   * [](#rt026)
   * [](#rt027)
   * [](#rt028)
+  * [](#rt029)
+  * [](#rt030)
+  * [](#rt031)

@@ -5,3 +5,5 @@
 *.out
 coverage.txt
 .direnv/
+__pycache__/
+*.pyc

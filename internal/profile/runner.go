@@ -3,6 +3,8 @@ package profile
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -80,6 +82,7 @@ type ProfileResult struct {
 	MemoCandidates []MemoCandidate    `json:"memo_candidates,omitempty"`
 	MultiRun       *MultiRunStats     `json:"multi_run,omitempty"`
 	StdoutPreview string             `json:"stdout_preview,omitempty"`
+	StdoutHash    string             `json:"stdout_hash,omitempty"`
 	StderrPreview string             `json:"stderr_preview,omitempty"`
 }
 
@@ -308,6 +311,7 @@ func runSingle(ctx context.Context, opts Options, freq int, saveRaw bool) (*Prof
 		WallMs:        float64(wall.Microseconds()) / 1000.0,
 		Process:       pm,
 		StdoutPreview: truncatePreview(stdoutBuf.String(), 300),
+		StdoutHash:    hashNormalizedOutput(stdoutBuf.Bytes()),
 		StderrPreview: truncatePreview(filterNonTraceStderr(stderrBuf.String()), 600),
 	}
 
@@ -386,6 +390,24 @@ func truncatePreview(s string, maxLen int) string {
 		return s
 	}
 	return s[:maxLen] + "..."
+}
+
+// hashNormalizedOutput computes a SHA-256 hex digest of trimmed evaluator stdout.
+// If the trimmed output is valid JSON, it compacts it first so pretty-printed `nix eval --json`
+// and compact `iets eval --json` produce identical digests.
+func hashNormalizedOutput(raw []byte) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	if (trimmed[0] == '{' || trimmed[0] == '[' || trimmed[0] == '"') && json.Valid(trimmed) {
+		var buf bytes.Buffer
+		if err := json.Compact(&buf, trimmed); err == nil {
+			trimmed = buf.Bytes()
+		}
+	}
+	sum := sha256.Sum256(trimmed)
+	return hex.EncodeToString(sum[:])
 }
 
 func medianFloat(sorted []float64) float64 {

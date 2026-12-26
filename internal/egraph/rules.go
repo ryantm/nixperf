@@ -2,6 +2,7 @@ package egraph
 
 import (
 	"fmt"
+	"math"
 	"strings"
 )
 
@@ -9,6 +10,7 @@ import (
 type SaturateConfig struct {
 	MaxIterations int
 	MaxNodes      int
+	Target        string // optional evaluator cost model target ("nix", "iets", "both")
 }
 
 // DefaultSaturateConfig returns fast, bounded saturation settings suitable for both CLI and linting.
@@ -120,6 +122,8 @@ func (g *EGraph) runRewritePass(iter int) int {
 			switch n.Op {
 			case OpLet:
 				g.applyLetRules(id, n, addMerge)
+			case OpLam:
+				g.applyLamRules(id, n, addMerge)
 			case OpApp:
 				g.applyAppRules(id, n, addMerge)
 			case OpBin:
@@ -128,6 +132,10 @@ func (g *EGraph) runRewritePass(iter int) int {
 				g.applyUnaryRules(id, n, addMerge)
 			case OpIf:
 				g.applyIfRules(id, n, addMerge)
+			case OpSelect:
+				g.applySelectRules(id, n, addMerge)
+			case OpHasAttr:
+				g.applyHasAttrRules(id, n, addMerge)
 			}
 		}
 	}
@@ -165,6 +173,75 @@ func (g *EGraph) applyLetRules(id EClassID, n ENode, emit func(EClassID, EClassI
 			emit(id, inlined, "let-linear-inline", fmt.Sprintf("inline single-use binding `%s` to enable fusion", name))
 		}
 	}
+
+	// CSE on identical nested let bindings: `let x = e; in let y = e; in body` -> `let x = e; in body[y := x]`
+	if !g.ClassFreeVars(val)[name] {
+		for _, innerLet := range g.nodesOfOp(body, OpLet) {
+			if len(innerLet.Children) != 2 {
+				continue
+			}
+			yName, yVal, innerBody := innerLet.Label, innerLet.Children[0], innerLet.Children[1]
+			if g.Find(yVal) == g.Find(val) && !g.ClassFreeVars(yVal)[yName] {
+				if yName == name {
+					res := g.Add(ENode{Op: OpLet, Label: name, Children: []EClassID{val, innerBody}})
+					emit(id, res, "let-cse-binding", fmt.Sprintf("deduplicate identical let binding `%s`", name))
+				} else {
+					rewrittenBody := g.Subst(innerBody, yName, g.mkIdent(name))
+					if rewrittenBody != InvalidClass {
+						res := g.Add(ENode{Op: OpLet, Label: name, Children: []EClassID{val, rewrittenBody}})
+						emit(id, res, "let-cse-binding", fmt.Sprintf("deduplicate identical let bindings `%s` and `%s`", name, yName))
+					}
+				}
+			}
+		}
+	}
+}
+
+func (g *EGraph) applyLamRules(id EClassID, n ENode, emit func(EClassID, EClassID, string, string)) {
+	if len(n.Children) != 1 {
+		return
+	}
+	param := n.Label
+	body := n.Children[0]
+
+	// Loop-invariant let-floating out of a lambda:
+	// `p: let v = val; in inner` -> `let v' = val; in p: inner'` when `p` is not free in `val`.
+	// 100% sound in lazy Nix because `let` bindings are lazy thunks.
+	for _, ln := range g.nodesOfOp(body, OpLet) {
+		if len(ln.Children) != 2 {
+			continue
+		}
+		vName, val, inner := ln.Label, ln.Children[0], ln.Children[1]
+		if g.isCheapAtom(val) {
+			continue
+		}
+		valFV := g.ClassFreeVars(val)
+		if valFV[param] || valFV[vName] {
+			continue
+		}
+		// Avoid creating duplicate floated lets if this class already contains an OpLet with val.
+		alreadyFloated := false
+		for _, existing := range g.nodesOfOp(id, OpLet) {
+			if len(existing.Children) == 2 && g.Find(existing.Children[0]) == g.Find(val) {
+				alreadyFloated = true
+				break
+			}
+		}
+		if alreadyFloated {
+			continue
+		}
+		newName := vName
+		newInner := inner
+		if newName == param {
+			newName = g.FreshVar(vName)
+			newInner = g.Subst(inner, vName, g.mkIdent(newName))
+			if newInner == InvalidClass {
+				continue
+			}
+		}
+		floated := g.Add(ENode{Op: OpLet, Label: newName, Children: []EClassID{val, g.mkLam(param, newInner)}})
+		emit(id, floated, "let-float-lam", fmt.Sprintf("float loop-invariant binding `%s` out of lambda `%s:`", vName, param))
+	}
 }
 
 // --- 2. Application, Beta-Reduction, Functor/Monad/Catamorphism/AttrSet/Fold Rules ---
@@ -177,6 +254,8 @@ func (g *EGraph) applyAppRules(id EClassID, n ENode, emit func(EClassID, EClassI
 
 	// 2a. Capture-avoiding beta-reduction: `(x: body) arg` -> `body[x := arg]`
 	// Safe to beta-reduce when `x` occurs <= 1 time in `body`, OR `arg` is cheap/atomic (ident, lit, builtin).
+	// When `x` occurs >= 2 times and `arg` is non-atomic, convert to a shared `let` binding (`beta-to-let`)
+	// to avoid both duplicating work and paying Closure/beta-redex overhead.
 	if fnEC := g.Class(fnClass); fnEC != nil {
 		for _, fnNode := range fnEC.Nodes {
 			if fnNode.Op == OpLam && len(fnNode.Children) == 1 {
@@ -186,9 +265,85 @@ func (g *EGraph) applyAppRules(id EClassID, n ENode, emit func(EClassID, EClassI
 					if reduced != InvalidClass {
 						emit(id, reduced, "beta-reduce", fmt.Sprintf("beta-reduce application of `(%s: ...)`", fnNode.Label))
 					}
+				} else if uses >= 2 {
+					bound := fnNode.Label
+					body := fnNode.Children[0]
+					if g.ClassFreeVars(argClass)[bound] {
+						fresh := g.FreshVar(bound)
+						renamed := g.Subst(body, bound, g.mkIdent(fresh))
+						if renamed == InvalidClass {
+							continue
+						}
+						bound = fresh
+						body = renamed
+					}
+					letNode := g.Add(ENode{Op: OpLet, Label: bound, Children: []EClassID{argClass, body}})
+					emit(id, letNode, "beta-to-let", fmt.Sprintf("lower multi-use beta-redex `(%s: ...)` to shared `let` binding", fnNode.Label))
 				}
 			}
 		}
+	}
+
+	// 2b. Let-floating out of application argument / function positions:
+	// `fn (let v = val; in arg)` -> `let v = val; in fn arg`
+	// `(let v = val; in fn) arg` -> `let v = val; in fn arg`
+	for _, ln := range g.nodesOfOp(argClass, OpLet) {
+		if len(ln.Children) != 2 || g.isCheapAtom(ln.Children[0]) {
+			continue
+		}
+		vName, val, innerArg := ln.Label, ln.Children[0], ln.Children[1]
+		if g.ClassFreeVars(val)[vName] {
+			continue
+		}
+		already := false
+		for _, existing := range g.nodesOfOp(id, OpLet) {
+			if len(existing.Children) == 2 && g.Find(existing.Children[0]) == g.Find(val) {
+				already = true
+				break
+			}
+		}
+		if already {
+			continue
+		}
+		newName, newArg := vName, innerArg
+		if g.ClassFreeVars(fnClass)[newName] {
+			newName = g.FreshVar(vName)
+			newArg = g.Subst(innerArg, vName, g.mkIdent(newName))
+			if newArg == InvalidClass {
+				continue
+			}
+		}
+		floated := g.Add(ENode{Op: OpLet, Label: newName, Children: []EClassID{val, g.mkApp(fnClass, newArg)}})
+		emit(id, floated, "let-float-app", fmt.Sprintf("float `let %s` out of application argument", vName))
+	}
+	for _, ln := range g.nodesOfOp(fnClass, OpLet) {
+		if len(ln.Children) != 2 || g.isCheapAtom(ln.Children[0]) {
+			continue
+		}
+		vName, val, innerFn := ln.Label, ln.Children[0], ln.Children[1]
+		if g.ClassFreeVars(val)[vName] {
+			continue
+		}
+		already := false
+		for _, existing := range g.nodesOfOp(id, OpLet) {
+			if len(existing.Children) == 2 && g.Find(existing.Children[0]) == g.Find(val) {
+				already = true
+				break
+			}
+		}
+		if already {
+			continue
+		}
+		newName, newFn := vName, innerFn
+		if g.ClassFreeVars(argClass)[newName] {
+			newName = g.FreshVar(vName)
+			newFn = g.Subst(innerFn, vName, g.mkIdent(newName))
+			if newFn == InvalidClass {
+				continue
+			}
+		}
+		floated := g.Add(ENode{Op: OpLet, Label: newName, Children: []EClassID{val, g.mkApp(newFn, argClass)}})
+		emit(id, floated, "let-float-app", fmt.Sprintf("float `let %s` out of application function", vName))
 	}
 
 	// Decompose curried builtin applications: `f a1 a2 ...`
@@ -243,6 +398,21 @@ func (g *EGraph) applyAppRules(id EClassID, n ENode, emit func(EClassID, EClassI
 					res := g.mkApp(g.mkBuiltin("attrNames"), inner[1])
 					emit(id, res, "attrNames-mapAttrs-elim", "eliminate unused `mapAttrs` inside `attrNames`")
 				}
+				// attrNames { a = 1; b = 2; } == [ "a" "b" ]
+				for _, an := range g.nodesOfOp(app.args[0], OpAttr) {
+					if len(an.Children) == 0 {
+						emit(id, g.Add(ENode{Op: OpList}), "attrNames-attr-const", "fold `attrNames { }` -> `[ ]`")
+					} else {
+						keys := strings.Split(an.Label, "\x00")
+						if len(keys) == len(an.Children) {
+							elems := make([]EClassID, len(keys))
+							for i, k := range keys {
+								elems[i] = g.Add(ENode{Op: OpString, Label: k})
+							}
+							emit(id, g.Add(ENode{Op: OpList, Children: elems}), "attrNames-attr-const", "fold `attrNames` of static attrset literal")
+						}
+					}
+				}
 			}
 		case "hasAttr":
 			if len(app.args) == 2 {
@@ -250,6 +420,25 @@ func (g *EGraph) applyAppRules(id EClassID, n ENode, emit func(EClassID, EClassI
 				for _, inner := range g.matchBuiltinAppClass(app.args[1], "mapAttrs", 2) {
 					res := g.mkApp2(g.mkBuiltin("hasAttr"), app.args[0], inner[1])
 					emit(id, res, "hasAttr-mapAttrs-elim", "eliminate unused `mapAttrs` inside `hasAttr`")
+				}
+				// hasAttr "k" { ... } == true / false
+				if kEC := g.Class(app.args[0]); kEC != nil && kEC.Data.HasStringLit {
+					for _, an := range g.nodesOfOp(app.args[1], OpAttr) {
+						found := false
+						if len(an.Children) > 0 {
+							for _, k := range strings.Split(an.Label, "\x00") {
+								if k == kEC.Data.StringLit {
+									found = true
+									break
+								}
+							}
+						}
+						lbl := "false"
+						if found {
+							lbl = "true"
+						}
+						emit(id, g.Add(ENode{Op: OpBool, Label: lbl}), "hasAttr-builtin-const", "fold `hasAttr` on static attrset literal")
+					}
 				}
 			}
 		case "attrValues":
@@ -266,6 +455,12 @@ func (g *EGraph) applyAppRules(id EClassID, n ENode, emit func(EClassID, EClassI
 							emit(id, res, "attrValues-mapAttrs-deforest", "deforest `attrValues (mapAttrs (_: v: ...) s)` -> `builtins.map (v: ...) (builtins.attrValues s)`")
 						}
 					}
+				}
+				// attrValues { a = 1; b = 2; } == [ 1 2 ]
+				for _, an := range g.nodesOfOp(app.args[0], OpAttr) {
+					elems := make([]EClassID, len(an.Children))
+					copy(elems, an.Children)
+					emit(id, g.Add(ENode{Op: OpList, Children: elems}), "attrValues-attr-const", "fold `attrValues` of static attrset literal")
 				}
 			}
 		case "mapAttrs":
@@ -314,6 +509,77 @@ func (g *EGraph) applyAppRules(id EClassID, n ENode, emit func(EClassID, EClassI
 				for _, inner := range g.matchBuiltinAppClass(app.args[0], "reverseList", 1) {
 					emit(id, inner[0], "reverse-involution", "cancel `reverseList (reverseList xs)` -> `xs`")
 				}
+				// reverseList [ e0 ... ek ] == [ ek ... e0 ]
+				for _, ln := range g.nodesOfOp(app.args[0], OpList) {
+					rev := make([]EClassID, len(ln.Children))
+					for i := range ln.Children {
+						rev[i] = ln.Children[len(ln.Children)-1-i]
+					}
+					emit(id, g.Add(ENode{Op: OpList, Children: rev}), "reverseList-list-const", "fold `reverseList` of static list literal")
+				}
+			}
+		case "head":
+			if len(app.args) == 1 {
+				// head [ e0 e1 ... ] == e0 (non-empty list literal)
+				for _, ln := range g.nodesOfOp(app.args[0], OpList) {
+					if len(ln.Children) >= 1 {
+						emit(id, ln.Children[0], "head-list-const", "fold `head` of non-empty list literal")
+					}
+				}
+				// head (map f xs) -> f (head xs) when f is provably strict OR xs is provably non-empty!
+				for _, inner := range g.matchBuiltinAppClass(app.args[0], "map", 2) {
+					fEC, xsEC := g.Class(inner[0]), g.Class(inner[1])
+					strictF := fEC != nil && fEC.Data.IsStrictLam
+					nonEmptyXS := xsEC != nil && xsEC.Data.IsNonEmptyList
+					if strictF || nonEmptyXS {
+						res := g.mkApp(inner[0], g.mkApp(g.mkBuiltin("head"), inner[1]))
+						reason := "non-empty list"
+						if strictF {
+							reason = "provably strict lambda"
+						}
+						emit(id, res, "head-map-fusion", fmt.Sprintf("deforest `head (map f xs)` -> `f (head xs)` (%s)", reason))
+					}
+				}
+			}
+		case "tail":
+			if len(app.args) == 1 {
+				// tail [ e0 e1 ... ] == [ e1 ... ]
+				for _, ln := range g.nodesOfOp(app.args[0], OpList) {
+					if len(ln.Children) >= 1 {
+						rest := make([]EClassID, len(ln.Children)-1)
+						copy(rest, ln.Children[1:])
+						emit(id, g.Add(ENode{Op: OpList, Children: rest}), "tail-list-const", "fold `tail` of non-empty list literal")
+					}
+				}
+			}
+		case "elemAt":
+			if len(app.args) == 2 {
+				xs, idx := app.args[0], app.args[1]
+				idxEC := g.Class(idx)
+				// elemAt [ e0 ... ek ] i == ei when 0 <= i < len
+				if idxEC != nil && idxEC.Data.HasIntLit && idxEC.Data.IntLit >= 0 {
+					for _, ln := range g.nodesOfOp(xs, OpList) {
+						if int(idxEC.Data.IntLit) < len(ln.Children) {
+							emit(id, ln.Children[idxEC.Data.IntLit], "elemAt-list-const", "fold `elemAt` of static list literal")
+						}
+					}
+				}
+				// elemAt (map f xs) i -> f (elemAt xs i) when f is provably strict
+				// (or xs has known length and 0 <= i < len).
+				for _, inner := range g.matchBuiltinAppClass(xs, "map", 2) {
+					fEC, baseEC := g.Class(inner[0]), g.Class(inner[1])
+					strictF := fEC != nil && fEC.Data.IsStrictLam
+					inBounds := baseEC != nil && baseEC.Data.HasListLen && idxEC != nil && idxEC.Data.HasIntLit &&
+						idxEC.Data.IntLit >= 0 && int(idxEC.Data.IntLit) < baseEC.Data.ListLen
+					if strictF || inBounds {
+						res := g.mkApp(inner[0], g.mkApp2(g.mkBuiltin("elemAt"), inner[1], idx))
+						reason := "in-bounds index"
+						if strictF {
+							reason = "provably strict lambda"
+						}
+						emit(id, res, "elemAt-map-fusion", fmt.Sprintf("deforest `elemAt (map f xs) i` -> `f (elemAt xs i)` (%s)", reason))
+					}
+				}
 			}
 		case "length":
 			if len(app.args) == 1 {
@@ -327,10 +593,10 @@ func (g *EGraph) applyAppRules(id EClassID, n ENode, emit func(EClassID, EClassI
 					res := g.mkApp(g.mkBuiltin("length"), inner[0])
 					emit(id, res, "length-reverse-elim", "eliminate unused `reverseList` inside `length`")
 				}
-				// length [ e1 ... ek ] == k
-				for _, ln := range g.nodesOfOp(app.args[0], OpList) {
-					res := g.Add(ENode{Op: OpInt, Label: fmt.Sprintf("%d", len(ln.Children))})
-					emit(id, res, "length-list-const", "fold `length` of static list literal")
+				// length xs == k when list length is statically known via lattice (literal, map, reverseList, genList, ++)
+				if argEC := g.Class(app.args[0]); argEC != nil && argEC.Data.HasListLen {
+					res := g.Add(ENode{Op: OpInt, Label: fmt.Sprintf("%d", argEC.Data.ListLen)})
+					emit(id, res, "length-list-const", "fold `length` of statically-sized list")
 				}
 			}
 		case "concatLists":
@@ -350,10 +616,24 @@ func (g *EGraph) applyAppRules(id EClassID, n ENode, emit func(EClassID, EClassI
 			}
 		case "concatStringsSep":
 			if len(app.args) == 2 {
-				// concatMapStringsSep sep f xs <-> concatStringsSep sep (map f xs)
-				for _, inner := range g.matchBuiltinAppClass(app.args[1], "map", 2) {
-					// Keep builtins.concatStringsSep sep (builtins.map f xs) — already optimal in C++.
-					_ = inner
+				// concatStringsSep sep [ "a" "b" ... ] -> "a<sep>b..." when all literals
+				if sepEC := g.Class(app.args[0]); sepEC != nil && sepEC.Data.HasStringLit {
+					for _, ln := range g.nodesOfOp(app.args[1], OpList) {
+						parts := make([]string, len(ln.Children))
+						allLit := true
+						for i, c := range ln.Children {
+							ec := g.Class(c)
+							if ec == nil || !ec.Data.HasStringLit {
+								allLit = false
+								break
+							}
+							parts[i] = ec.Data.StringLit
+						}
+						if allLit {
+							joined := strings.Join(parts, sepEC.Data.StringLit)
+							emit(id, g.Add(ENode{Op: OpString, Label: joined}), "concatStringsSep-const", "fold `concatStringsSep` on static string literals")
+						}
+					}
 				}
 			}
 		case "concatMapStrings":
@@ -377,17 +657,25 @@ func (g *EGraph) applyAppRules(id EClassID, n ENode, emit func(EClassID, EClassI
 				if g.isIdentityLam(f) {
 					emit(id, xs, "map-id-elim", "eliminate identity `map (x: x) xs` -> `xs`")
 				}
-				// map f (map g xs) -> map (x: f (g x)) xs (ONLY when at least one of f or g is a lambda so beta-reduction can fuse!)
-				if g.hasOp(f, OpLam) {
-					for _, inner := range g.matchBuiltinAppClass(xs, "map", 2) {
-						gFn, base := inner[0], inner[1]
-						if g.hasOp(gFn, OpLam) {
-							v := g.FreshVar("x")
-							vID := g.mkIdent(v)
-							composed := g.mkLam(v, g.mkApp(f, g.mkApp(gFn, vID)))
-							res := g.mkApp2(g.mkBuiltin("map"), composed, base)
-							emit(id, res, "map-map-fuse", "fuse `map f (map g xs)` -> `builtins.map (x: f (g x)) xs`")
+				// map f (map g xs) -> map (x: f (g x)) xs
+				// Allowed for both inline lambdas (which beta-reduce on all targets) and opaque
+				// functions (where dual-evaluator cost model preserves Nix and fuses on iets!).
+				for _, inner := range g.matchBuiltinAppClass(xs, "map", 2) {
+					gFn, base := inner[0], inner[1]
+					// Avoid regenerating duplicate alpha-variants once a fused map over `base` exists in `id`.
+					alreadyFused := false
+					for _, existing := range g.matchBuiltinAppClass(id, "map", 2) {
+						if g.Find(existing[1]) == g.Find(base) {
+							alreadyFused = true
+							break
 						}
+					}
+					if !alreadyFused {
+						v := g.FreshVar("x")
+						vID := g.mkIdent(v)
+						composed := g.mkLam(v, g.mkApp(f, g.mkApp(gFn, vID)))
+						res := g.mkApp2(g.mkBuiltin("map"), composed, base)
+						emit(id, res, "map-map-fuse", "fuse `map f (map g xs)` -> `builtins.map (x: f (g x)) xs`")
 					}
 				}
 				// map f (filter p xs):
@@ -584,16 +872,14 @@ func (g *EGraph) applyAppRules(id EClassID, n ENode, emit func(EClassID, EClassI
 					for _, anArgs := range g.matchBuiltinAppClass(ks, "attrNames", 1) {
 						sClass := anArgs[0]
 						if kParam, valExpr, ok := g.matchNameValueLam(mapFn); ok {
-							vParam := g.FreshVar("v")
-							vIdent := g.mkIdent(vParam)
 							// Replace s.${kParam} inside valExpr with vIdent if present!
 							selNode := g.Add(ENode{Op: OpSelectDyn, Children: []EClassID{sClass, g.mkIdent(kParam)}})
 							if g.Find(selNode) == g.Find(valExpr) {
 								// Exact `value = s.${k}` -> just `s`!
 								emit(id, sClass, "listToAttrs-identity-attrNames", "eliminate round-trip `listToAttrs (map (k: { name = k; value = s.${k}; }) (attrNames s))` -> `s`")
 							} else {
-								_ = vIdent
-								res := g.mkApp2(g.mkBuiltin("mapAttrs"), g.mkLam(kParam, g.mkLam("_", valExpr)), sClass)
+								vParam := g.FreshVarAvoiding("v", g.ClassFreeVars(valExpr), map[string]bool{kParam: true})
+								res := g.mkApp2(g.mkBuiltin("mapAttrs"), g.mkLam(kParam, g.mkLam(vParam, valExpr)), sClass)
 								emit(id, res, "listToAttrs-map-attrNames-mapAttrs", "replace `listToAttrs (map ... (attrNames s))` with `builtins.mapAttrs`")
 							}
 						}
@@ -756,6 +1042,41 @@ func (g *EGraph) applyBinRules(id EClassID, n ENode, emit func(EClassID, EClassI
 	}
 
 	switch n.Label {
+	case "+":
+		// Int constant folding: `a + b`
+		if ld.Data.HasIntLit && rd.Data.HasIntLit {
+			if sum, ok := addInt64Checked(ld.Data.IntLit, rd.Data.IntLit); ok {
+				emit(id, g.Add(ENode{Op: OpInt, Label: fmt.Sprintf("%d", sum)}), "const-fold-int-add", "fold integer addition")
+			}
+		}
+		// String constant folding: `"a" + "b"` -> `"ab"`
+		if ld.Data.HasStringLit && rd.Data.HasStringLit {
+			emit(id, g.Add(ENode{Op: OpString, Label: ld.Data.StringLit + rd.Data.StringLit}), "const-fold-str-concat", "fold string concatenation")
+		}
+		// String empty identity: `"" + s -> s`, `s + "" -> s` (guarded by IsStringExpr)
+		if ld.Data.HasStringLit && ld.Data.StringLit == "" && rd.Data.IsStringExpr {
+			emit(id, r, "str-empty-left", "simplify `\"\" + s` -> `s`")
+		}
+		if rd.Data.HasStringLit && rd.Data.StringLit == "" && ld.Data.IsStringExpr {
+			emit(id, l, "str-empty-right", "simplify `s + \"\"` -> `s`")
+		}
+	case "-":
+		if ld.Data.HasIntLit && rd.Data.HasIntLit {
+			if diff, ok := subInt64Checked(ld.Data.IntLit, rd.Data.IntLit); ok {
+				emit(id, g.Add(ENode{Op: OpInt, Label: fmt.Sprintf("%d", diff)}), "const-fold-int-sub", "fold integer subtraction")
+			}
+		}
+	case "*":
+		if ld.Data.HasIntLit && rd.Data.HasIntLit {
+			if prod, ok := mulInt64Checked(ld.Data.IntLit, rd.Data.IntLit); ok {
+				emit(id, g.Add(ENode{Op: OpInt, Label: fmt.Sprintf("%d", prod)}), "const-fold-int-mul", "fold integer multiplication")
+			}
+		}
+	case "/":
+		if ld.Data.HasIntLit && rd.Data.HasIntLit && rd.Data.IntLit != 0 && !(ld.Data.IntLit == math.MinInt64 && rd.Data.IntLit == -1) {
+			quot := ld.Data.IntLit / rd.Data.IntLit
+			emit(id, g.Add(ENode{Op: OpInt, Label: fmt.Sprintf("%d", quot)}), "const-fold-int-div", "fold integer division")
+		}
 	case "++":
 		// xs ++ [] == xs, [] ++ xs == xs
 		if rd.Data.IsEmptyList {
@@ -764,8 +1085,19 @@ func (g *EGraph) applyBinRules(id EClassID, n ENode, emit func(EClassID, EClassI
 		if ld.Data.IsEmptyList {
 			emit(id, r, "concat-empty-left", "simplify `[ ] ++ xs` -> `xs`")
 		}
+		// [ a b ] ++ [ c d ] == [ a b c d ]
+		for _, ll := range g.nodesOfOp(l, OpList) {
+			for _, rl := range g.nodesOfOp(r, OpList) {
+				if len(ll.Children) > 0 && len(rl.Children) > 0 && len(ll.Children)+len(rl.Children) <= 64 {
+					merged := make([]EClassID, 0, len(ll.Children)+len(rl.Children))
+					merged = append(merged, ll.Children...)
+					merged = append(merged, rl.Children...)
+					emit(id, g.Add(ENode{Op: OpList, Children: merged}), "concat-list-const", "fold concatenation of static list literals")
+				}
+			}
+		}
 		// Flatten left/right nested ++ chains of length >= 3 into `builtins.concatLists [ a b c ... ]`!
-		chain := g.collectConcatChain(id, 12)
+		chain := g.collectConcatChain(id, 64)
 		if len(chain) >= 3 {
 			listNode := g.Add(ENode{Op: OpList, Children: chain})
 			res := g.mkApp(g.mkBuiltin("concatLists"), listNode)
@@ -779,9 +1111,29 @@ func (g *EGraph) applyBinRules(id EClassID, n ENode, emit func(EClassID, EClassI
 			emit(id, r, "update-empty-left", "simplify `{ } // a` -> `a`")
 		}
 	case "==", "!=", ">", "<", ">=", "<=":
+		// Constant fold literal comparisons (int, string, bool)
+		if ld.Data.HasIntLit && rd.Data.HasIntLit {
+			emit(id, g.Add(ENode{Op: OpBool, Label: boolStr(cmpInt(n.Label, ld.Data.IntLit, rd.Data.IntLit))}), "const-fold-int-cmp", "fold integer comparison")
+		} else if ld.Data.HasStringLit && rd.Data.HasStringLit {
+			emit(id, g.Add(ENode{Op: OpBool, Label: boolStr(cmpStr(n.Label, ld.Data.StringLit, rd.Data.StringLit))}), "const-fold-str-cmp", "fold string comparison")
+		} else if ld.Data.HasBoolLit && rd.Data.HasBoolLit && (n.Label == "==" || n.Label == "!=") {
+			res := ld.Data.BoolLit == rd.Data.BoolLit
+			if n.Label == "!=" {
+				res = !res
+			}
+			emit(id, g.Add(ENode{Op: OpBool, Label: boolStr(res)}), "const-fold-bool-cmp", "fold boolean comparison")
+		}
 		// length (filter p xs) > 0  /  length (filter p xs) != 0  /  filter p xs != []  -> builtins.any p xs
 		// length (filter p xs) == 0 /  filter p xs == []  -> !(builtins.any p xs)
 		g.applyLengthFilterComparisonRules(id, n.Label, l, r, emit)
+	case "->":
+		if ld.Data.HasBoolLit {
+			if ld.Data.BoolLit {
+				emit(id, r, "implies-true-left", "simplify `true -> x` -> `x`")
+			} else {
+				emit(id, g.Add(ENode{Op: OpBool, Label: "true"}), "implies-false-left", "simplify `false -> x` -> `true`")
+			}
+		}
 	case "&&":
 		if ld.Data.HasBoolLit {
 			if ld.Data.BoolLit {
@@ -889,10 +1241,19 @@ func (g *EGraph) applyLengthFilterComparisonRules(id EClassID, op string, l, r E
 // --- 4. Unary & Conditional Simplifications ---
 
 func (g *EGraph) applyUnaryRules(id EClassID, n ENode, emit func(EClassID, EClassID, string, string)) {
-	if len(n.Children) != 1 || n.Label != "!" {
+	if len(n.Children) != 1 {
 		return
 	}
 	sub := n.Children[0]
+	if n.Label == "-" {
+		if ec := g.Class(sub); ec != nil && ec.Data.HasIntLit && ec.Data.IntLit != math.MinInt64 {
+			emit(id, g.Add(ENode{Op: OpInt, Label: fmt.Sprintf("%d", -ec.Data.IntLit)}), "const-fold-int-neg", "fold unary integer negation")
+		}
+		return
+	}
+	if n.Label != "!" {
+		return
+	}
 	// !!x -> x
 	for _, un := range g.nodesOfOp(sub, OpUnary) {
 		if un.Label == "!" && len(un.Children) == 1 {
@@ -915,6 +1276,113 @@ func (g *EGraph) applyUnaryRules(id EClassID, n ENode, emit func(EClassID, EClas
 			emit(id, g.mkBin("==", bn.Children[0], bn.Children[1]), "not-neq", "simplify `!(a != b)` -> `a == b`")
 		}
 	}
+}
+
+func (g *EGraph) applySelectRules(id EClassID, n ENode, emit func(EClassID, EClassID, string, string)) {
+	if len(n.Children) != 1 {
+		return
+	}
+	for _, an := range g.nodesOfOp(n.Children[0], OpAttr) {
+		if len(an.Children) == 0 {
+			continue
+		}
+		keys := strings.Split(an.Label, "\x00")
+		for i, k := range keys {
+			if k == n.Label && i < len(an.Children) {
+				emit(id, an.Children[i], "select-attr-const", fmt.Sprintf("fold static attribute selection `.%s`", n.Label))
+				break
+			}
+		}
+	}
+}
+
+func (g *EGraph) applyHasAttrRules(id EClassID, n ENode, emit func(EClassID, EClassID, string, string)) {
+	if len(n.Children) != 1 {
+		return
+	}
+	for _, an := range g.nodesOfOp(n.Children[0], OpAttr) {
+		found := false
+		if len(an.Children) > 0 {
+			for _, k := range strings.Split(an.Label, "\x00") {
+				if k == n.Label {
+					found = true
+					break
+				}
+			}
+		}
+		emit(id, g.Add(ENode{Op: OpBool, Label: boolStr(found)}), "hasAttr-attr-const", fmt.Sprintf("fold static `? %s` check on attrset literal", n.Label))
+	}
+}
+
+func boolStr(b bool) string {
+	if b {
+		return "true"
+	}
+	return "false"
+}
+
+func addInt64Checked(a, b int64) (int64, bool) {
+	if (b > 0 && a > math.MaxInt64-b) || (b < 0 && a < math.MinInt64-b) {
+		return 0, false
+	}
+	return a + b, true
+}
+
+func subInt64Checked(a, b int64) (int64, bool) {
+	if (b < 0 && a > math.MaxInt64+b) || (b > 0 && a < math.MinInt64+b) {
+		return 0, false
+	}
+	return a - b, true
+}
+
+func mulInt64Checked(a, b int64) (int64, bool) {
+	if a == 0 || b == 0 {
+		return 0, true
+	}
+	if a == math.MinInt64 && b == -1 || b == math.MinInt64 && a == -1 {
+		return 0, false
+	}
+	res := a * b
+	if res/b != a {
+		return 0, false
+	}
+	return res, true
+}
+
+func cmpInt(op string, a, b int64) bool {
+	switch op {
+	case "==":
+		return a == b
+	case "!=":
+		return a != b
+	case "<":
+		return a < b
+	case "<=":
+		return a <= b
+	case ">":
+		return a > b
+	case ">=":
+		return a >= b
+	}
+	return false
+}
+
+func cmpStr(op string, a, b string) bool {
+	switch op {
+	case "==":
+		return a == b
+	case "!=":
+		return a != b
+	case "<":
+		return a < b
+	case "<=":
+		return a <= b
+	case ">":
+		return a > b
+	case ">=":
+		return a >= b
+	}
+	return false
 }
 
 func (g *EGraph) applyIfRules(id EClassID, n ENode, emit func(EClassID, EClassID, string, string)) {
@@ -1248,26 +1716,43 @@ func (g *EGraph) matchNameValueLam(lamClass EClassID) (string, EClassID, bool) {
 
 func (g *EGraph) collectConcatChain(id EClassID, maxLen int) []EClassID {
 	var out []EClassID
+	overflow := false
+	visited := make(map[EClassID]bool)
 	var walk func(c EClassID, depth int)
 	walk = func(c EClassID, depth int) {
+		if overflow {
+			return
+		}
 		if len(out) > maxLen || depth > maxLen {
+			overflow = true
+			return
+		}
+		c = g.Find(c)
+		if visited[c] {
+			overflow = true
 			return
 		}
 		ec := g.Class(c)
 		if ec == nil {
+			overflow = true
 			return
 		}
+		visited[c] = true
+		defer delete(visited, c)
 		for _, n := range ec.Nodes {
-			if n.Op == OpBin && n.Label == "++" {
+			if n.Op == OpBin && n.Label == "++" && len(n.Children) == 2 {
 				walk(n.Children[0], depth+1)
 				walk(n.Children[1], depth+1)
 				return
 			}
 		}
-		out = append(out, g.Find(c))
+		out = append(out, c)
+		if len(out) > maxLen {
+			overflow = true
+		}
 	}
 	walk(id, 0)
-	if len(out) > maxLen {
+	if overflow || len(out) > maxLen {
 		return nil
 	}
 	return out

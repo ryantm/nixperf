@@ -10,9 +10,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ryantm/nixperf/internal/autotune"
 	"github.com/ryantm/nixperf/internal/compare"
 	"github.com/ryantm/nixperf/internal/complexity"
+	"github.com/ryantm/nixperf/internal/graph"
 	"github.com/ryantm/nixperf/internal/lint"
+	"github.com/ryantm/nixperf/internal/lsp"
+	"github.com/ryantm/nixperf/internal/mcp"
 	"github.com/ryantm/nixperf/internal/nixparse"
 	"github.com/ryantm/nixperf/internal/optimize"
 	"github.com/ryantm/nixperf/internal/profile"
@@ -39,10 +43,24 @@ func run(args []string) int {
 		return cmdCompare(args[1:])
 	case "optimize":
 		return cmdOptimize(args[1:])
+	case "autotune":
+		return cmdAutotune(args[1:])
 	case "superopt":
 		return cmdSuperopt(args[1:])
 	case "complexity":
 		return cmdComplexity(args[1:])
+	case "scale":
+		return cmdScale(args[1:])
+	case "duel":
+		return cmdDuel(args[1:])
+	case "graph":
+		return cmdGraph(args[1:])
+	case "bisect":
+		return cmdBisect(args[1:])
+	case "mcp":
+		return cmdMCP(args[1:])
+	case "lsp":
+		return cmdLSP(args[1:])
 	case "rules":
 		return cmdRules(args[1:])
 	case "version", "-v", "--version":
@@ -66,11 +84,18 @@ Usage:
 
 Commands:
   lint       Ultra-fast static linter & deterministic auto-fixer for pathological Nix patterns (CI-ready)
-  profile    Profile Nix evaluation (time, CPU, peak RSS, GC, flamegraph, dominators, call trace) with LLM-digestible output
-  optimize   Combined profile + static lint with runtime-to-code hotspot correlation for LLMs
-  superopt   E-Graph equality-saturation superoptimizer with calibrated Nix cost model & live verification
-  complexity Deterministic empirical Big-O scaling profiler pinpointing O(N^2)/O(b^N) functions & primops
+  profile    Profile Nix evaluation (time, CPU, peak RSS, GC, flamegraph, dominators, call trace) with LLM/JSON/HTML output
+  optimize   Combined profile + static lint + profile-guided E-Graph superopt (-superopt) for LLMs
+  autotune   Closed-loop autonomous speculative optimizer with differential parity verification & tournament benchmarking
+  superopt   E-Graph equality-saturation superoptimizer with calibrated Nix/iets cost models & live verification
+  complexity Deterministic empirical Big-O scaling profiler & autonomous library hunter (-hunt)
+  bisect     Deterministic O(log C) git performance bisect over Nix/iets evaluator counters
+  scale      Multi-worker iets parallel scaling & scheduler contention sweep
+  duel       Head-to-head differential benchmark comparing nix vs iets on the same evaluation
+  graph      Whole-program static Nix dependency graph, blame chains, diamonds & Mermaid export
   compare    Diff two profile JSON snapshots (metrics, function/primop deltas, dominators) with CI regression gates
+  mcp        Start Model Context Protocol (MCP) JSON-RPC 2.0 stdio server for AI coding agents
+  lsp        Start Nix Performance Language Server (LSP 3.17) over stdio with diagnostics, hover & quickfix/E-Graph actions
   rules      List and document all pathological Nix lint rules
   version    Print nixperf version
 
@@ -251,7 +276,7 @@ func cmdProfile(args []string) int {
 	file := fs.String("file", "", "Nix file to evaluate")
 	evaluator := fs.String("evaluator", "nix", "Nix evaluator backend: nix or iets")
 	profileMode := fs.String("profile-mode", "eval", "iets flamegraph mode: eval (time) or alloc (arena bytes)")
-	format := fs.String("format", "llm", "Output format: llm, json")
+	format := fs.String("format", "llm", "Output format: llm, json, html")
 	outPath := fs.String("out", "", "Write primary report to file instead of stdout")
 	jsonOut := fs.String("json-out", "", "Also write machine-readable profile JSON to this path")
 	freq := fs.Int("freq", 99, "Flamegraph sampling frequency in Hz (0 = every call)")
@@ -341,6 +366,8 @@ func cmdProfile(args []string) int {
 			fmt.Fprintf(os.Stderr, "nixperf profile: %v\n", err)
 			return 2
 		}
+	case "html":
+		output = profile.FormatHTML(res)
 	default:
 		fmt.Fprintf(os.Stderr, "nixperf profile: unknown format %q\n", *format)
 		return 2
@@ -429,6 +456,8 @@ func cmdOptimize(args []string) int {
 	evaluator := fs.String("evaluator", "nix", "Nix evaluator backend: nix or iets")
 	format := fs.String("format", "llm", "Output format: llm, json")
 	saveBaseline := fs.String("save-baseline", "", "Save profile baseline JSON to this path for later `nixperf compare`")
+	useSuperopt := fs.Bool("superopt", false, "Run profile-guided E-Graph superoptimization on hot files/lines")
+	superoptTarget := fs.String("superopt-target", "", "E-Graph cost model target for -superopt: nix, iets, or both (defaults to evaluator)")
 	freq := fs.Int("freq", 99, "Flamegraph sampling frequency in Hz (0 = every call)")
 	traceCalls := fs.Bool("trace-calls", false, "Enable --trace-function-calls")
 	impure := fs.Bool("impure", false, "Pass --impure to nix eval")
@@ -460,6 +489,14 @@ func cmdOptimize(args []string) int {
 		return 2
 	}
 
+	normSuperoptTarget := strings.ToLower(strings.TrimSpace(*superoptTarget))
+	switch normSuperoptTarget {
+	case "", "nix", "iets", "both":
+	default:
+		fmt.Fprintf(os.Stderr, "nixperf optimize: invalid -superopt-target %q (expected nix, iets, or both)\n", *superoptTarget)
+		return 2
+	}
+
 	rep, err := optimize.Run(context.Background(), optimize.Options{
 		Profile: profile.Options{
 			Expr:         *expr,
@@ -474,8 +511,10 @@ func cmdOptimize(args []string) int {
 			TraceIFD:     true,
 			Runs:         *runs,
 		},
-		LintPaths:    lintPaths,
-		SaveBaseline: *saveBaseline,
+		LintPaths:      lintPaths,
+		SaveBaseline:   *saveBaseline,
+		Superopt:       *useSuperopt,
+		SuperoptTarget: normSuperoptTarget,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "nixperf optimize: %v\n", err)
@@ -576,6 +615,7 @@ func cmdSuperopt(args []string) int {
 	fs := flag.NewFlagSet("superopt", flag.ContinueOnError)
 	expr := fs.String("expr", "", "Single Nix expression to superoptimize")
 	prelude := fs.String("prelude", "", "Optional Nix prelude (e.g. `let xs = ...; in`) used with -verify")
+	target := fs.String("target", "nix", "Evaluator cost model target: nix, iets, or both")
 	format := fs.String("format", "llm", "Output format: text, llm, json")
 	verify := fs.Bool("verify", false, "Run live nix-instantiate semantic equivalence check & NIX_SHOW_STATS benchmark (with -expr)")
 	explain := fs.Bool("explain", true, "Show algebraic E-Graph derivation chain")
@@ -599,9 +639,18 @@ func cmdSuperopt(args []string) int {
 		return 2
 	}
 
+	normTarget := strings.ToLower(strings.TrimSpace(*target))
+	switch normTarget {
+	case "", "nix", "iets", "both":
+	default:
+		fmt.Fprintf(os.Stderr, "nixperf superopt: invalid -target %q (expected nix, iets, or both)\n", *target)
+		return 2
+	}
+
 	rep, err := superopt.Run(context.Background(), superopt.Options{
 		Expr:          *expr,
 		Prelude:       *prelude,
+		Target:        normTarget,
 		Paths:         fs.Args(),
 		Excludes:      excludes,
 		MaxIterations: *maxIters,
@@ -640,8 +689,9 @@ func cmdSuperopt(args []string) int {
 func cmdComplexity(args []string) int {
 	fs := flag.NewFlagSet("complexity", flag.ContinueOnError)
 	expr := fs.String("expr", "", "Nix function of N to sweep, e.g. `n: ...`")
-	file := fs.String("file", "", "Nix file evaluating to a function of N")
+	file := fs.String("file", "", "Nix file evaluating to a function of N (or library file with -hunt)")
 	attr := fs.String("attr", "", "Optional attribute inside -file")
+	hunt := fs.Bool("hunt", false, "Autonomous library complexity hunt over exported functions in -file")
 	evaluator := fs.String("evaluator", "nix", "Nix evaluator backend: nix or iets")
 	sizesStr := fs.String("sizes", "20,40,80,160", "Comma-separated input sizes N to sweep (at least 3)")
 	strict := fs.Bool("strict", true, "Pass --strict to nix-instantiate")
@@ -674,6 +724,48 @@ func cmdComplexity(args []string) int {
 			return 2
 		}
 		sizes = append(sizes, v)
+	}
+
+	if *hunt {
+		huntFile := *file
+		if huntFile == "" && fs.NArg() > 0 {
+			huntFile = fs.Arg(0)
+		}
+		if huntFile == "" {
+			fmt.Fprintf(os.Stderr, "nixperf complexity -hunt: provide -file <path.nix>\n")
+			return 2
+		}
+		hrep, err := complexity.RunHunt(context.Background(), complexity.HuntOptions{
+			File:      huntFile,
+			Evaluator: *evaluator,
+			Sizes:     sizes,
+			Strict:    *strict,
+			Impure:    *impure,
+			TopN:      *topN,
+			Timeout:   time.Duration(*timeoutSec) * time.Second,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "nixperf complexity -hunt: %v\n", err)
+			return 2
+		}
+		switch strings.ToLower(*format) {
+		case "llm", "md", "markdown":
+			fmt.Print(complexity.FormatHuntLLM(hrep))
+		case "json":
+			out, err := complexity.FormatHuntJSON(hrep)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "nixperf complexity -hunt: %v\n", err)
+				return 2
+			}
+			fmt.Print(out)
+		default:
+			fmt.Fprintf(os.Stderr, "nixperf complexity: unknown format %q\n", *format)
+			return 2
+		}
+		if *failSuper && hrep.SuperlinearCount > 0 {
+			return 1
+		}
+		return 0
 	}
 
 	installable := ""
@@ -718,6 +810,450 @@ func cmdComplexity(args []string) int {
 	}
 	if *failSuper && rep.HasSuperlinear {
 		return 1
+	}
+	return 0
+}
+
+func cmdScale(args []string) int {
+	flagArgs, extraNix := splitPassthroughArgs(args)
+	fs := flag.NewFlagSet("scale", flag.ContinueOnError)
+	expr := fs.String("expr", "", "Nix expression to evaluate")
+	file := fs.String("file", "", "Nix file to evaluate")
+	workersStr := fs.String("workers", "1,2,4", "Comma-separated iets worker counts to sweep (e.g. 1,2,4)")
+	runs := fs.Int("runs", 3, "Number of measured runs per worker count")
+	warmup := fs.Int("warmup", 0, "Number of unmeasured warmup runs per worker count")
+	format := fs.String("format", "llm", "Output format: llm, json")
+	strict := fs.Bool("strict", true, "Pass --strict to iets eval")
+	impure := fs.Bool("impure", false, "Pass --impure to iets eval")
+	useCache := fs.Bool("use-eval-cache", false, "Allow iets eval cache (disabled by default)")
+	timeoutSec := fs.Int("timeout", 0, "Timeout in seconds (0 = none)")
+
+	fs.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Usage: nixperf scale [flags] [installable] [-- extra nix args...]\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(flagArgs); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+
+	var workers []int
+	for _, tok := range strings.Split(*workersStr, ",") {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			continue
+		}
+		var v int
+		if _, err := fmt.Sscanf(tok, "%d", &v); err != nil || v <= 0 {
+			fmt.Fprintf(os.Stderr, "nixperf scale: invalid worker count %q\n", tok)
+			return 2
+		}
+		workers = append(workers, v)
+	}
+	if len(workers) == 0 {
+		fmt.Fprintf(os.Stderr, "nixperf scale: -workers must specify at least one positive integer\n")
+		return 2
+	}
+
+	pos := fs.Args()
+	installable := ""
+	if len(pos) > 0 {
+		installable = pos[0]
+		if len(pos) > 1 {
+			extraNix = append(pos[1:], extraNix...)
+		}
+	}
+	if *expr == "" && *file == "" && installable == "" {
+		fmt.Fprintf(os.Stderr, "nixperf scale: provide -expr, -file, or an installable (e.g. .#attr)\n")
+		return 2
+	}
+
+	res, err := profile.RunIetsScaling(context.Background(), profile.ScalingOptions{
+		Expr:         *expr,
+		File:         *file,
+		Installable:  installable,
+		ExtraNixArgs: extraNix,
+		Impure:       *impure,
+		UseEvalCache: *useCache,
+		NoStrict:     !*strict,
+		Workers:      workers,
+		Runs:         *runs,
+		Warmup:       *warmup,
+		Timeout:      time.Duration(*timeoutSec) * time.Second,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "nixperf scale: %v\n", err)
+		return 2
+	}
+
+	switch strings.ToLower(*format) {
+	case "llm", "md", "markdown":
+		fmt.Print(profile.FormatScalingLLM(res))
+	case "json":
+		out, err := profile.FormatScalingJSON(res)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "nixperf scale: %v\n", err)
+			return 2
+		}
+		fmt.Print(out)
+	default:
+		fmt.Fprintf(os.Stderr, "nixperf scale: unknown format %q\n", *format)
+		return 2
+	}
+	return 0
+}
+
+func cmdDuel(args []string) int {
+	flagArgs, extraNix := splitPassthroughArgs(args)
+	fs := flag.NewFlagSet("duel", flag.ContinueOnError)
+	expr := fs.String("expr", "", "Nix expression to benchmark on both nix and iets")
+	file := fs.String("file", "", "Nix file to benchmark on both nix and iets")
+	runs := fs.Int("runs", 3, "Number of measured runs per evaluator")
+	warmup := fs.Int("warmup", 0, "Number of unmeasured warmup runs per evaluator")
+	format := fs.String("format", "llm", "Output format: llm, json")
+	strict := fs.Bool("strict", true, "Pass --strict to iets eval (nix eval is strict by default)")
+	impure := fs.Bool("impure", false, "Pass --impure to both evaluators")
+	useCache := fs.Bool("use-eval-cache", false, "Allow eval cache on both evaluators")
+	freq := fs.Int("freq", 99, "Flamegraph sampling frequency in Hz for nix")
+	topN := fs.Int("top", 15, "Number of hotspots to include")
+	profileMode := fs.String("profile-mode", "eval", "iets flamegraph mode: eval or alloc")
+	timeoutSec := fs.Int("timeout", 0, "Timeout in seconds (0 = none)")
+
+	fs.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Usage: nixperf duel [flags] [installable] [-- extra nix args...]\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(flagArgs); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+
+	pos := fs.Args()
+	installable := ""
+	if len(pos) > 0 {
+		installable = pos[0]
+		if len(pos) > 1 {
+			extraNix = append(pos[1:], extraNix...)
+		}
+	}
+	if *expr == "" && *file == "" && installable == "" {
+		fmt.Fprintf(os.Stderr, "nixperf duel: provide -expr, -file, or an installable (e.g. .#attr)\n")
+		return 2
+	}
+	if *strict {
+		extraNix = append([]string{"--strict"}, extraNix...)
+	}
+
+	res, err := compare.RunDuel(context.Background(), compare.DuelOptions{
+		Expr:         *expr,
+		File:         *file,
+		Installable:  installable,
+		ExtraNixArgs: extraNix,
+		UseEvalCache: *useCache,
+		Impure:       *impure,
+		Runs:         *runs,
+		Warmup:       *warmup,
+		Freq:         *freq,
+		TopN:         *topN,
+		ProfileMode:  *profileMode,
+		Timeout:      time.Duration(*timeoutSec) * time.Second,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "nixperf duel: %v\n", err)
+		return 2
+	}
+
+	switch strings.ToLower(*format) {
+	case "llm", "md", "markdown":
+		fmt.Print(compare.FormatDuelLLM(res))
+	case "json":
+		out, err := compare.FormatDuelJSON(res)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "nixperf duel: %v\n", err)
+			return 2
+		}
+		fmt.Print(out)
+	default:
+		fmt.Fprintf(os.Stderr, "nixperf duel: unknown format %q\n", *format)
+		return 2
+	}
+	return 0
+}
+
+func cmdGraph(args []string) int {
+	fs := flag.NewFlagSet("graph", flag.ContinueOnError)
+	format := fs.String("format", "llm", "Output format: llm, json, mermaid")
+	maxNodes := fs.Int("max-nodes", 60, "Maximum nodes to render in mermaid output")
+	workers := fs.Int("workers", 0, "Number of parallel worker goroutines (0 = GOMAXPROCS)")
+	var excludes multiFlag
+	fs.Var(&excludes, "exclude", "Directory or glob pattern to exclude (repeatable)")
+
+	fs.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Usage: nixperf graph [flags] [path]\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+
+	rootDir := "."
+	if fs.NArg() > 0 {
+		rootDir = fs.Arg(0)
+	}
+
+	rep, err := graph.AnalyzeDir(rootDir, graph.BuildOptions{
+		Excludes: excludes,
+		Workers:  *workers,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "nixperf graph: %v\n", err)
+		return 2
+	}
+
+	switch strings.ToLower(*format) {
+	case "llm", "md", "markdown":
+		fmt.Print(graph.FormatLLM(rep))
+	case "json":
+		out, err := graph.FormatJSON(rep)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "nixperf graph: %v\n", err)
+			return 2
+		}
+		fmt.Print(out)
+	case "mermaid", "mmd":
+		fmt.Print(graph.FormatMermaid(rep, *maxNodes))
+	default:
+		fmt.Fprintf(os.Stderr, "nixperf graph: unknown format %q\n", *format)
+		return 2
+	}
+	return 0
+}
+
+func cmdBisect(args []string) int {
+	fs := flag.NewFlagSet("bisect", flag.ContinueOnError)
+	goodRef := fs.String("good", "", "Known-good baseline git ref (commit, tag, or branch; required)")
+	badRef := fs.String("bad", "HEAD", "Regressed git ref")
+	expr := fs.String("expr", "", "Nix expression to evaluate inside each commit's worktree")
+	file := fs.String("file", "", "Nix file (relative to repo) to evaluate at each commit")
+	attr := fs.String("attr", "", "Optional attribute inside -file")
+	evaluator := fs.String("evaluator", "nix", "Nix evaluator backend: nix or iets")
+	metric := fs.String("metric", "calls", "Deterministic counter metric: "+strings.Join(complexity.SupportedBisectMetrics(), ", "))
+	threshold := fs.Float64("threshold", 10.0, "Regression threshold in % above good baseline")
+	strict := fs.Bool("strict", true, "Pass --strict to evaluator")
+	impure := fs.Bool("impure", false, "Pass --impure to evaluator")
+	firstParent := fs.Bool("first-parent", true, "Prefer --first-parent ancestry path")
+	repoDir := fs.String("repo", ".", "Path to git repository")
+	format := fs.String("format", "llm", "Output format: llm, json")
+	timeoutSec := fs.Int("timeout", 0, "Timeout in seconds (0 = none)")
+
+	fs.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Usage: nixperf bisect [flags] [installable]\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+
+	installable := ""
+	if fs.NArg() > 0 {
+		installable = fs.Arg(0)
+	}
+	if *goodRef == "" {
+		fmt.Fprintf(os.Stderr, "nixperf bisect: -good ref is required\n")
+		return 2
+	}
+	if *expr == "" && *file == "" && installable == "" {
+		fmt.Fprintf(os.Stderr, "nixperf bisect: provide -expr, -file, or an installable\n")
+		return 2
+	}
+
+	rep, err := complexity.RunBisect(context.Background(), complexity.BisectOptions{
+		RepoDir:      *repoDir,
+		GoodRef:      *goodRef,
+		BadRef:       *badRef,
+		Expr:         *expr,
+		File:         *file,
+		Attr:         *attr,
+		Installable:  installable,
+		Evaluator:    *evaluator,
+		Metric:       *metric,
+		ThresholdPct: *threshold,
+		Strict:       *strict,
+		Impure:       *impure,
+		FirstParent:  *firstParent,
+		Timeout:      time.Duration(*timeoutSec) * time.Second,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "nixperf bisect: %v\n", err)
+		return 2
+	}
+
+	switch strings.ToLower(*format) {
+	case "llm", "md", "markdown":
+		fmt.Print(complexity.FormatBisectLLM(rep))
+	case "json":
+		out, err := complexity.FormatBisectJSON(rep)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "nixperf bisect: %v\n", err)
+			return 2
+		}
+		fmt.Print(out)
+	default:
+		fmt.Fprintf(os.Stderr, "nixperf bisect: unknown format %q\n", *format)
+		return 2
+	}
+	return 0
+}
+
+func cmdAutotune(args []string) int {
+	fs := flag.NewFlagSet("autotune", flag.ContinueOnError)
+	file := fs.String("file", "", "Path to the .nix file to optimize (required)")
+	evalExpr := fs.String("eval-expr", "", "Optional Nix expression to evaluate (e.g. importing -file)")
+	evalFile := fs.String("eval-file", "", "Optional separate Nix file to evaluate")
+	evalAttr := fs.String("eval-attr", "", "Optional attribute inside -eval-file or -file to evaluate")
+	evaluator := fs.String("evaluator", "nix", "Nix evaluator backend: nix or iets")
+	target := fs.String("target", "", "E-Graph cost model target: nix, iets, or both (defaults to evaluator)")
+	includeUnsafe := fs.Bool("include-unsafe", false, "Also evaluate opt-in advisory lint fixes (e.g. PERF233)")
+	strict := fs.Bool("strict", true, "Pass --strict to iets eval for deep value parity checking")
+	apply := fs.Bool("apply", false, "Write the winning parity-verified patch to -file (unless -dry-run is set)")
+	dryRun := fs.Bool("dry-run", false, "Never modify -file permanently; preview unified diff only")
+	maxCandidates := fs.Int("max-candidates", 0, "Maximum candidate patch sets to evaluate (0 = default 8)")
+	runs := fs.Int("runs", 1, "Measured evaluation runs per baseline/candidate")
+	impure := fs.Bool("impure", false, "Pass --impure to evaluator")
+	format := fs.String("format", "llm", "Output format: llm, json")
+	timeoutSec := fs.Int("timeout", 0, "Per-evaluation timeout in seconds (0 = none)")
+
+	fs.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Usage: nixperf autotune [flags] [-file <path.nix>]\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+
+	targetFile := *file
+	if targetFile == "" && fs.NArg() > 0 {
+		targetFile = fs.Arg(0)
+	}
+	if targetFile == "" {
+		fmt.Fprintf(os.Stderr, "nixperf autotune: -file <path.nix> is required\n")
+		return 2
+	}
+
+	normTarget := strings.ToLower(strings.TrimSpace(*target))
+	switch normTarget {
+	case "", "nix", "iets", "both":
+	default:
+		fmt.Fprintf(os.Stderr, "nixperf autotune: invalid -target %q (expected nix, iets, or both)\n", *target)
+		return 2
+	}
+
+	rep, err := autotune.Run(context.Background(), autotune.Options{
+		TargetFile:    targetFile,
+		EvalExpr:      *evalExpr,
+		EvalFile:      *evalFile,
+		EvalAttr:      *evalAttr,
+		Evaluator:     *evaluator,
+		Target:        normTarget,
+		IncludeUnsafe: *includeUnsafe,
+		Strict:        *strict,
+		Apply:         *apply,
+		DryRun:        *dryRun,
+		MaxCandidates: *maxCandidates,
+		Runs:          *runs,
+		Impure:        *impure,
+		Timeout:       time.Duration(*timeoutSec) * time.Second,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "nixperf autotune: %v\n", err)
+		return 2
+	}
+
+	switch strings.ToLower(*format) {
+	case "llm", "md", "markdown":
+		fmt.Print(autotune.FormatLLM(rep))
+	case "json":
+		out, err := autotune.FormatJSON(rep)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "nixperf autotune: %v\n", err)
+			return 2
+		}
+		fmt.Print(out)
+	default:
+		fmt.Fprintf(os.Stderr, "nixperf autotune: unknown format %q\n", *format)
+		return 2
+	}
+	return 0
+}
+
+func cmdMCP(args []string) int {
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	showVersion := fs.Bool("version", false, "Print MCP server version and protocol version")
+	fs.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Usage: nixperf mcp [flags]\n\nStarts the nixperf Model Context Protocol (MCP) JSON-RPC 2.0 server on stdin/stdout.\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+	if *showVersion {
+		fmt.Printf("nixperf mcp %s (protocol %s)\n", version, mcp.ProtocolVersion)
+		return 0
+	}
+	if err := mcp.RunStdio(context.Background(), os.Stdin, os.Stdout); err != nil {
+		fmt.Fprintf(os.Stderr, "nixperf mcp: %v\n", err)
+		return 2
+	}
+	return 0
+}
+
+func cmdLSP(args []string) int {
+	fs := flag.NewFlagSet("lsp", flag.ContinueOnError)
+	target := fs.String("target", "nix", "E-Graph cost model target for hover & code actions: nix, iets, or both")
+	showVersion := fs.Bool("version", false, "Print LSP server version")
+	fs.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Usage: nixperf lsp [flags]\n\nStarts the nixperf Language Server Protocol (LSP 3.17) server on stdin/stdout.\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+	if *showVersion {
+		fmt.Printf("nixperf lsp %s\n", version)
+		return 0
+	}
+	normTarget := strings.ToLower(strings.TrimSpace(*target))
+	switch normTarget {
+	case "", "nix", "iets", "both":
+	default:
+		fmt.Fprintf(os.Stderr, "nixperf lsp: invalid -target %q (expected nix, iets, or both)\n", *target)
+		return 2
+	}
+	if err := lsp.RunStdioWithOptions(context.Background(), os.Stdin, os.Stdout, lsp.Options{
+		Target:  normTarget,
+		Version: version,
+	}); err != nil {
+		fmt.Fprintf(os.Stderr, "nixperf lsp: %v\n", err)
+		return 2
 	}
 	return 0
 }

@@ -184,6 +184,7 @@ func RunPaths(paths []string, opts RunOptions) (*RunResult, error) {
 
 	// Cross-file graph pass (PERF079: repeated cross-file nixpkgs/parameterized local imports).
 	out.Diagnostics = append(out.Diagnostics, analyzeCrossFileGraph(results, opts.Lint)...)
+	out.Diagnostics = deduplicateSameSpan(out.Diagnostics)
 
 	sort.Slice(out.Diagnostics, func(i, j int) bool {
 		a, b := out.Diagnostics[i], out.Diagnostics[j]

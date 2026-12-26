@@ -1,0 +1,298 @@
+[
+  {
+    "id": "fusion_map_map",
+    "category": "algebraic_fusion",
+    "title": "map f (map g xs) -> map (x: f (g x)) xs",
+    "description": "Fuse two sequential list maps to eliminate intermediate list allocation (N=250,000).",
+    "before": "let xs = builtins.genList (i: i) 250000; in builtins.foldl' (a: b: a + b) 0 (builtins.map (x: x * 2) (builtins.map (x: x + 1) xs))",
+    "after": "let xs = builtins.genList (i: i) 250000; in builtins.foldl' (a: b: a + b) 0 (builtins.map (x: (x + 1) * 2) xs)"
+  },
+  {
+    "id": "fusion_filter_filter",
+    "category": "algebraic_fusion",
+    "title": "filter p (filter q xs) -> filter (x: q x && p x) xs",
+    "description": "Fuse nested filters into a single predicate pass (N=250,000).",
+    "before": "let xs = builtins.genList (i: i) 250000; in builtins.length (builtins.filter (x: x - (x / 3) * 3 == 0) (builtins.filter (x: x - (x / 2) * 2 == 0) xs))",
+    "after": "let xs = builtins.genList (i: i) 250000; in builtins.length (builtins.filter (x: (x - (x / 2) * 2 == 0) && (x - (x / 3) * 3 == 0)) xs)"
+  },
+  {
+    "id": "fusion_concat_map",
+    "category": "algebraic_fusion",
+    "title": "concatLists (map f xs) -> concatMap f xs",
+    "description": "Fuse concatLists + map into single-primop concatMap (N=150,000).",
+    "before": "let xs = builtins.genList (i: i) 150000; in builtins.length (builtins.concatLists (builtins.map (x: [ x (x + 1) ]) xs))",
+    "after": "let xs = builtins.genList (i: i) 150000; in builtins.length (builtins.concatMap (x: [ x (x + 1) ]) xs)"
+  },
+  {
+    "id": "fusion_length_map",
+    "category": "algebraic_fusion",
+    "title": "length (map f xs) -> length xs",
+    "description": "Eliminate dead map beneath length (N=400,000).",
+    "before": "let xs = builtins.genList (i: i) 400000; in builtins.length (builtins.map (x: x * 3 + 7) xs)",
+    "after": "let xs = builtins.genList (i: i) 400000; in builtins.length xs"
+  },
+  {
+    "id": "fusion_triple_map_chain",
+    "category": "algebraic_fusion",
+    "title": "3-stage map chain -> single composed map",
+    "description": "Fuse three nested map passes into one traversal (N=200,000).",
+    "before": "let xs = builtins.genList (i: i) 200000; in builtins.foldl' (a: b: a + b) 0 (builtins.map (x: x - 5) (builtins.map (x: x * 3) (builtins.map (x: x + 2) xs)))",
+    "after": "let xs = builtins.genList (i: i) 200000; in builtins.foldl' (a: b: a + b) 0 (builtins.map (x: (x + 2) * 3 - 5) xs)"
+  },
+  {
+    "id": "fusion_map_filter_vs_concatmap",
+    "category": "algebraic_fusion",
+    "title": "map f (filter p xs) -> concatMap (if p then [f] else [])",
+    "description": "Compare two-pass map+filter against single-pass concatMap (N=200,000).",
+    "before": "let xs = builtins.genList (i: i) 200000; in builtins.foldl' (a: b: a + b) 0 (builtins.map (x: x * 2) (builtins.filter (x: x - (x / 2) * 2 == 0) xs))",
+    "after": "let xs = builtins.genList (i: i) 200000; in builtins.foldl' (a: b: a + b) 0 (builtins.concatMap (x: if x - (x / 2) * 2 == 0 then [ (x * 2) ] else []) xs)"
+  },
+  {
+    "id": "deforest_genlist_map",
+    "category": "deforestation",
+    "title": "map f (genList g n) -> genList (i: f (g i)) n",
+    "description": "Deforest intermediate list produced by genList before map (N=300,000).",
+    "before": "builtins.foldl' (a: b: a + b) 0 (builtins.map (x: x * 2 + 1) (builtins.genList (i: i + 3) 300000))",
+    "after": "builtins.foldl' (a: b: a + b) 0 (builtins.genList (i: (i + 3) * 2 + 1) 300000)"
+  },
+  {
+    "id": "deforest_concatstrings_map_genlist",
+    "category": "deforestation",
+    "title": "concatStringsSep (map f (genList id n)) -> concatStringsSep (genList f n)",
+    "description": "Deforest intermediate integer list before string conversion and join (N=120,000).",
+    "before": "builtins.stringLength (builtins.concatStringsSep \",\" (builtins.map (i: \"item-${toString i}\") (builtins.genList (i: i) 120000)))",
+    "after": "builtins.stringLength (builtins.concatStringsSep \",\" (builtins.genList (i: \"item-${toString i}\") 120000))"
+  },
+  {
+    "id": "deforest_listtoattrs_map_genlist",
+    "category": "deforestation",
+    "title": "listToAttrs (map f (genList id n)) -> listToAttrs (genList f n)",
+    "description": "Deforest intermediate list before listToAttrs construction (N=80,000).",
+    "before": "builtins.length (builtins.attrNames (builtins.listToAttrs (builtins.map (i: { name = \"k${toString i}\"; value = i * 2; }) (builtins.genList (i: i) 80000))))",
+    "after": "builtins.length (builtins.attrNames (builtins.listToAttrs (builtins.genList (i: { name = \"k${toString i}\"; value = i * 2; }) 80000)))"
+  },
+  {
+    "id": "deforest_fold_concat_vs_concatlists",
+    "category": "deforestation",
+    "title": "foldl' (a: b: a ++ b) [] xss -> concatLists xss",
+    "description": "Eliminate O(N^2) intermediate list copies during flatten (4,000 sublists of len 5).",
+    "before": "let xss = builtins.genList (i: [ i (i + 1) (i + 2) (i + 3) (i + 4) ]) 4000; in builtins.length (builtins.foldl' (a: b: a ++ b) [] xss)",
+    "after": "let xss = builtins.genList (i: [ i (i + 1) (i + 2) (i + 3) (i + 4) ]) 4000; in builtins.length (builtins.concatLists xss)"
+  },
+  {
+    "id": "deforest_multi_stage_pipeline",
+    "category": "deforestation",
+    "title": "4-stage genList/map/map/filter/fold -> single foldl'",
+    "description": "Collapse 4 intermediate list allocations into a single strict fold (N=250,000).",
+    "before": "builtins.foldl' (a: b: a + b) 0 (builtins.filter (x: x - (x / 3) * 3 == 0) (builtins.map (x: x + 1) (builtins.map (x: x * 2) (builtins.genList (i: i) 250000))))",
+    "after": "builtins.foldl' (a: i: let v = i * 2 + 1; in if v - (v / 3) * 3 == 0 then a + v else a) 0 (builtins.genList (i: i) 250000)"
+  },
+  {
+    "id": "quad_foldl_list_append",
+    "category": "quadratic_folds",
+    "title": "foldl' (acc: x: acc ++ [f x]) [] xs -> map f xs",
+    "description": "Quadratic list append in foldl' vs linear map primop (N=8,000).",
+    "before": "let xs = builtins.genList (i: i) 8000; in builtins.foldl' (a: b: a + b) 0 (builtins.foldl' (acc: x: acc ++ [ (x * 2) ]) [] xs)",
+    "after": "let xs = builtins.genList (i: i) 8000; in builtins.foldl' (a: b: a + b) 0 (builtins.map (x: x * 2) xs)"
+  },
+  {
+    "id": "quad_foldl_attrset_update",
+    "category": "quadratic_folds",
+    "title": "foldl' (acc: i: acc // { k = i; }) {} -> listToAttrs",
+    "description": "Quadratic attrset copy via // in foldl' vs O(N log N) listToAttrs (N=5,000).",
+    "before": "let xs = builtins.genList (i: i) 5000; in builtins.length (builtins.attrNames (builtins.foldl' (acc: i: acc // { \"k${toString i}\" = i; }) {} xs))",
+    "after": "let xs = builtins.genList (i: i) 5000; in builtins.length (builtins.attrNames (builtins.listToAttrs (builtins.map (i: { name = \"k${toString i}\"; value = i; }) xs)))"
+  },
+  {
+    "id": "quad_foldl_string_concat",
+    "category": "quadratic_folds",
+    "title": "foldl' (acc: s: acc + \",\" + s) -> concatStringsSep",
+    "description": "Quadratic string concatenation in foldl' vs linear concatStringsSep (N=6,000).",
+    "before": "let xs = builtins.genList (i: \"pkg-${toString i}\") 6000; in builtins.stringLength (builtins.foldl' (acc: s: if acc == \"\" then s else acc + \",\" + s) \"\" xs)",
+    "after": "let xs = builtins.genList (i: \"pkg-${toString i}\") 6000; in builtins.stringLength (builtins.concatStringsSep \",\" xs)"
+  },
+  {
+    "id": "quad_lib_unique_strings",
+    "category": "quadratic_folds",
+    "title": "lib.unique string list (O(N^2)) -> attrNames (listToAttrs)",
+    "description": "Real nixpkgs/lib.unique O(N^2) elem loop vs O(N log N) attrset dedup (N=3,500).",
+    "before": "let lib = import /home/ryantm/p/nixpkgs/lib; xs = builtins.genList (i: \"k${toString (i - (i / 1750) * 1750)}\") 3500; in builtins.sort (a: b: a < b) (lib.unique xs)",
+    "after": "let xs = builtins.genList (i: \"k${toString (i - (i / 1750) * 1750)}\") 3500; in builtins.attrNames (builtins.listToAttrs (builtins.map (s: { name = s; value = null; }) xs))"
+  },
+  {
+    "id": "quad_lib_subtract_lists",
+    "category": "quadratic_folds",
+    "title": "lib.subtractLists (O(N*M)) -> attrset membership filter",
+    "description": "Real nixpkgs/lib.subtractLists quadratic elem filter vs O((N+M) log N) attrset index (N=3,000, M=3,000).",
+    "before": "let lib = import /home/ryantm/p/nixpkgs/lib; a = builtins.genList (i: \"k${toString (i * 2)}\") 3000; b = builtins.genList (i: \"k${toString i}\") 3000; in builtins.length (lib.subtractLists a b)",
+    "after": "let a = builtins.genList (i: \"k${toString (i * 2)}\") 3000; b = builtins.genList (i: \"k${toString i}\") 3000; seen = builtins.listToAttrs (builtins.map (s: { name = s; value = true; }) a); in builtins.length (builtins.filter (s: !(seen ? ${s})) b)"
+  },
+  {
+    "id": "quad_foldr_list_cons",
+    "category": "quadratic_folds",
+    "title": "lib.foldr (x: acc: [f x] ++ acc) [] -> map f xs",
+    "description": "Real nixpkgs/lib.foldr list prepend O(N^2) vs linear builtins.map (N=4,500).",
+    "before": "let lib = import /home/ryantm/p/nixpkgs/lib; xs = builtins.genList (i: i) 4500; in builtins.foldl' (a: b: a + b) 0 (lib.foldr (x: acc: [ (x + 1) ] ++ acc) [] xs)",
+    "after": "let xs = builtins.genList (i: i) 4500; in builtins.foldl' (a: b: a + b) 0 (builtins.map (x: x + 1) xs)"
+  },
+  {
+    "id": "attrs_attrnames_map_vs_mapattrs",
+    "category": "attrset_ops",
+    "title": "listToAttrs (map (k: ...) (attrNames s)) -> mapAttrs",
+    "description": "Replace attrNames + map + listToAttrs with native builtins.mapAttrs (N=80,000).",
+    "before": "let s = builtins.listToAttrs (builtins.genList (i: { name = \"k${toString i}\"; value = i; }) 80000); in builtins.foldl' (a: b: a + b) 0 (builtins.attrValues (builtins.listToAttrs (builtins.map (k: { name = k; value = s.${k} + 1; }) (builtins.attrNames s))))",
+    "after": "let s = builtins.listToAttrs (builtins.genList (i: { name = \"k${toString i}\"; value = i; }) 80000); in builtins.foldl' (a: b: a + b) 0 (builtins.attrValues (builtins.mapAttrs (_: v: v + 1) s))"
+  },
+  {
+    "id": "attrs_elem_attrnames_vs_hasattr",
+    "category": "attrset_ops",
+    "title": "elem k (attrNames s) -> hasAttr k s",
+    "description": "Linear scan over attrNames vs O(log N) binary search via hasAttr (2,000 attrs, 2,000 probes).",
+    "before": "let s = builtins.listToAttrs (builtins.genList (i: { name = \"k${toString (i * 2)}\"; value = i; }) 2000); probes = builtins.genList (i: \"k${toString i}\") 2000; in builtins.length (builtins.filter (k: builtins.elem k (builtins.attrNames s)) probes)",
+    "after": "let s = builtins.listToAttrs (builtins.genList (i: { name = \"k${toString (i * 2)}\"; value = i; }) 2000); probes = builtins.genList (i: \"k${toString i}\") 2000; in builtins.length (builtins.filter (k: builtins.hasAttr k s) probes)"
+  },
+  {
+    "id": "attrs_map_select_vs_attrvalues",
+    "category": "attrset_ops",
+    "title": "map (k: s.${k}) (attrNames s) -> attrValues s",
+    "description": "Extract all attrset values via native attrValues instead of attrNames + dynamic select (N=100,000).",
+    "before": "let s = builtins.listToAttrs (builtins.genList (i: { name = \"k${toString i}\"; value = i; }) 100000); in builtins.foldl' (a: b: a + b) 0 (builtins.map (k: s.${k}) (builtins.attrNames s))",
+    "after": "let s = builtins.listToAttrs (builtins.genList (i: { name = \"k${toString i}\"; value = i; }) 100000); in builtins.foldl' (a: b: a + b) 0 (builtins.attrValues s)"
+  },
+  {
+    "id": "attrs_removeattrs_fold_vs_batch",
+    "category": "attrset_ops",
+    "title": "foldl' (acc: k: removeAttrs acc [k]) s ks -> removeAttrs s ks",
+    "description": "Batch key removal in a single removeAttrs call vs O(N*K) iterative removal (4,000 attrs, drop 2,000).",
+    "before": "let s = builtins.listToAttrs (builtins.genList (i: { name = \"k${toString i}\"; value = i; }) 4000); ks = builtins.genList (i: \"k${toString (i * 2)}\") 2000; in builtins.length (builtins.attrNames (builtins.foldl' (acc: k: builtins.removeAttrs acc [ k ]) s ks))",
+    "after": "let s = builtins.listToAttrs (builtins.genList (i: { name = \"k${toString i}\"; value = i; }) 4000); ks = builtins.genList (i: \"k${toString (i * 2)}\") 2000; in builtins.length (builtins.attrNames (builtins.removeAttrs s ks))"
+  },
+  {
+    "id": "attrs_recursiveupdate_vs_shallow",
+    "category": "attrset_ops",
+    "title": "lib.recursiveUpdate a b (flat) -> a // b",
+    "description": "Shallow // primop vs Nix-level lib.recursiveUpdate on flat 15,000-key attrsets.",
+    "before": "let lib = import /home/ryantm/p/nixpkgs/lib; a = builtins.listToAttrs (builtins.genList (i: { name = \"k${toString i}\"; value = i; }) 15000); b = builtins.listToAttrs (builtins.genList (i: { name = \"k${toString (i + 7500)}\"; value = i * 3; }) 15000); in builtins.foldl' (x: y: x + y) 0 (builtins.attrValues (lib.recursiveUpdate a b))",
+    "after": "let a = builtins.listToAttrs (builtins.genList (i: { name = \"k${toString i}\"; value = i; }) 15000); b = builtins.listToAttrs (builtins.genList (i: { name = \"k${toString (i + 7500)}\"; value = i * 3; }) 15000); in builtins.foldl' (x: y: x + y) 0 (builtins.attrValues (a // b))"
+  },
+  {
+    "id": "str_foldl_plus_vs_concatstringssep",
+    "category": "string_ops",
+    "title": "foldl' (a: b: a + b) \"\" xs -> concatStringsSep \"\" xs",
+    "description": "Repeated string + allocation vs single-allocation concatStringsSep (N=6,000).",
+    "before": "let xs = builtins.genList (i: \"chunk_${toString i}_payload;\") 6000; in builtins.stringLength (builtins.foldl' (a: b: a + b) \"\" xs)",
+    "after": "let xs = builtins.genList (i: \"chunk_${toString i}_payload;\") 6000; in builtins.stringLength (builtins.concatStringsSep \"\" xs)"
+  },
+  {
+    "id": "str_match_vs_substring_prefix",
+    "category": "string_ops",
+    "title": "builtins.match \"^nix-.*\" s -> builtins.substring 0 4 s == \"nix-\"",
+    "description": "Avoid regex engine invocation for simple prefix checks (N=120,000).",
+    "before": "let xs = builtins.genList (i: if i - (i / 2) * 2 == 0 then \"nix-pkg-${toString i}\" else \"other-${toString i}\") 120000; in builtins.length (builtins.filter (s: builtins.match \"nix-.*\" s != null) xs)",
+    "after": "let xs = builtins.genList (i: if i - (i / 2) * 2 == 0 then \"nix-pkg-${toString i}\" else \"other-${toString i}\") 120000; in builtins.length (builtins.filter (s: builtins.substring 0 4 s == \"nix-\") xs)"
+  },
+  {
+    "id": "str_stringtocharacters_length",
+    "category": "string_ops",
+    "title": "length (lib.stringToCharacters s) -> builtins.stringLength s",
+    "description": "Avoid exploding a 40,000-char string into 40,000 1-byte string allocations just to count characters.",
+    "before": "let lib = import /home/ryantm/p/nixpkgs/lib; s = builtins.concatStringsSep \"\" (builtins.genList (_: \"abcd\") 10000); in builtins.length (lib.stringToCharacters s)",
+    "after": "let s = builtins.concatStringsSep \"\" (builtins.genList (_: \"abcd\") 10000); in builtins.stringLength s"
+  },
+  {
+    "id": "str_replacestrings_fold_vs_batch",
+    "category": "string_ops",
+    "title": "foldl' replaceStrings [a] [b] -> batched replaceStrings froms tos",
+    "description": "500 single-pair replaceStrings calls over a 10,000-char string vs one batched replaceStrings call.",
+    "before": "let base = builtins.concatStringsSep \" \" (builtins.genList (i: \"tok${toString i}_xxxx\") 800); pairs = builtins.genList (i: { from = \"tok${toString i}_xxxx\"; to = \"val${toString i}_yyyy\"; }) 500; in builtins.stringLength (builtins.foldl' (acc: p: builtins.replaceStrings [ p.from ] [ p.to ] acc) base pairs)",
+    "after": "let base = builtins.concatStringsSep \" \" (builtins.genList (i: \"tok${toString i}_xxxx\") 800); froms = builtins.genList (i: \"tok${toString i}_xxxx\") 500; tos = builtins.genList (i: \"val${toString i}_yyyy\") 500; in builtins.stringLength (builtins.replaceStrings froms tos base)"
+  },
+  {
+    "id": "evalmodules_many_small_vs_coalesced",
+    "category": "evalmodules",
+    "title": "evalModules: 250 small modules -> 1 coalesced module",
+    "description": "Real nixpkgs/lib.evalModules overhead of 250 per-option module entries vs coalesced module.",
+    "before": "let lib = import /home/ryantm/p/nixpkgs/lib; mods = builtins.genList (i: { lib, ... }: { options.\"opt${toString i}\" = lib.mkOption { type = lib.types.int; default = 0; }; config.\"opt${toString i}\" = i * 2; }) 250; res = lib.evalModules { modules = mods; }; in builtins.foldl' (a: b: a + b) 0 (builtins.attrValues res.config)",
+    "after": "let lib = import /home/ryantm/p/nixpkgs/lib; mod = { lib, ... }: { options = builtins.listToAttrs (builtins.genList (i: { name = \"opt${toString i}\"; value = lib.mkOption { type = lib.types.int; default = 0; }; }) 250); config = builtins.listToAttrs (builtins.genList (i: { name = \"opt${toString i}\"; value = i * 2; }) 250); }; res = lib.evalModules { modules = [ mod ]; }; in builtins.foldl' (a: b: a + b) 0 (builtins.attrValues res.config)"
+  },
+  {
+    "id": "evalmodules_mkmerge_attrs_vs_single",
+    "category": "evalmodules",
+    "title": "evalModules: 400 mkMerge fragments -> single merged attrset",
+    "description": "Real nixpkgs/lib.evalModules merging 400 mkMerge attrset fragments vs pre-built attrset.",
+    "before": "let lib = import /home/ryantm/p/nixpkgs/lib; res = lib.evalModules { modules = [ ({ lib, ... }: { options.items = lib.mkOption { type = lib.types.attrsOf lib.types.int; default = {}; }; config.items = lib.mkMerge (builtins.genList (i: { \"k${toString i}\" = i; }) 400); }) ]; }; in builtins.foldl' (a: b: a + b) 0 (builtins.attrValues res.config.items)",
+    "after": "let lib = import /home/ryantm/p/nixpkgs/lib; res = lib.evalModules { modules = [ ({ lib, ... }: { options.items = lib.mkOption { type = lib.types.attrsOf lib.types.int; default = {}; }; config.items = builtins.listToAttrs (builtins.genList (i: { name = \"k${toString i}\"; value = i; }) 400); }) ]; }; in builtins.foldl' (a: b: a + b) 0 (builtins.attrValues res.config.items)"
+  },
+  {
+    "id": "evalmodules_submodule_hoisted_type",
+    "category": "evalmodules",
+    "title": "evalModules: 150 per-entry submodules -> attrsOf shared submodule",
+    "description": "Real nixpkgs/lib.evalModules with 150 distinct submodule option declarations vs 1 attrsOf shared submodule.",
+    "before": "let lib = import /home/ryantm/p/nixpkgs/lib; sub = lib.types.submodule { options = { port = lib.mkOption { type = lib.types.int; default = 80; }; enabled = lib.mkOption { type = lib.types.bool; default = true; }; }; }; res = lib.evalModules { modules = [ ({ lib, ... }: { options = builtins.listToAttrs (builtins.genList (i: { name = \"svc${toString i}\"; value = lib.mkOption { type = sub; default = {}; }; }) 150); config = builtins.listToAttrs (builtins.genList (i: { name = \"svc${toString i}\"; value = { port = 8000 + i; }; }) 150); }) ]; }; in builtins.foldl' (a: v: a + v.port) 0 (builtins.attrValues res.config)",
+    "after": "let lib = import /home/ryantm/p/nixpkgs/lib; sub = lib.types.submodule { options = { port = lib.mkOption { type = lib.types.int; default = 80; }; enabled = lib.mkOption { type = lib.types.bool; default = true; }; }; }; res = lib.evalModules { modules = [ ({ lib, ... }: { options.services = lib.mkOption { type = lib.types.attrsOf sub; default = {}; }; config.services = builtins.listToAttrs (builtins.genList (i: { name = \"svc${toString i}\"; value = { port = 8000 + i; }; }) 150); }) ]; }; in builtins.foldl' (a: v: a + v.port) 0 (builtins.attrValues res.config.services)"
+  },
+  {
+    "id": "closure_rec_vs_let",
+    "category": "closure_leaks",
+    "title": "rec { ... } attrset self-env capture -> let ... in { ... }",
+    "description": "Avoid recursive attrset closure capturing entire sibling environment in N=150,000 computed elements.",
+    "before": "let mk = i: rec { a = i + 1; b = a * 2; c = b + 3; d = c - i; }; in builtins.foldl' (acc: x: acc + x.d) 0 (builtins.genList mk 150000)",
+    "after": "let mk = i: let a = i + 1; b = a * 2; c = b + 3; d = c - i; in { inherit a b c d; }; in builtins.foldl' (acc: x: acc + x.d) 0 (builtins.genList mk 150000)"
+  },
+  {
+    "id": "closure_with_scope_vs_inherit",
+    "category": "closure_leaks",
+    "title": "with bigSet; (dynamic lookup) -> let inherit (bigSet) k0 k1;",
+    "description": "Dynamic `with` attrset scope lookup inside 250,000-element genList vs static lexical inherit (500-key bigSet).",
+    "before": "let bigSet = builtins.listToAttrs (builtins.genList (i: { name = \"k${toString i}\"; value = i + 1; }) 500); in with bigSet; builtins.foldl' (a: b: a + b) 0 (builtins.genList (i: k0 + k1 + k2 + i) 250000)",
+    "after": "let bigSet = builtins.listToAttrs (builtins.genList (i: { name = \"k${toString i}\"; value = i + 1; }) 500); inherit (bigSet) k0 k1 k2; in builtins.foldl' (a: b: a + b) 0 (builtins.genList (i: k0 + k1 + k2 + i) 250000)"
+  },
+  {
+    "id": "closure_freevar_hoist_attr_select",
+    "category": "closure_leaks",
+    "title": "Closure capturing big attrset for repeated lookup -> hoisted scalar",
+    "description": "Capture 500-key attrset in 250,000 closures doing s.k42 vs hoisting k42 outside the loop.",
+    "before": "let big = builtins.listToAttrs (builtins.genList (i: { name = \"k${toString i}\"; value = i + 10; }) 500); fns = builtins.genList (i: _: big.k42 + big.k99 + i) 250000; in builtins.foldl' (acc: f: acc + f null) 0 fns",
+    "after": "let big = builtins.listToAttrs (builtins.genList (i: { name = \"k${toString i}\"; value = i + 10; }) 500); c = big.k42 + big.k99; fns = builtins.genList (i: _: c + i) 250000; in builtins.foldl' (acc: f: acc + f null) 0 fns"
+  },
+  {
+    "id": "whnf_foldl_lazy_vs_strict",
+    "category": "whnf_thunk_leaks",
+    "title": "lazy lib.foldl (thunk chain) -> strict builtins.foldl'",
+    "description": "40 batches of lazy lib.foldl (N=2,500 each, staying under max-call-depth) vs strict builtins.foldl'.",
+    "before": "let lib = import /home/ryantm/p/nixpkgs/lib; xs = builtins.genList (i: i) 2500; in builtins.foldl' (a: b: a + b) 0 (builtins.genList (k: lib.foldl (a: b: a + b) k xs) 40)",
+    "after": "let xs = builtins.genList (i: i) 2500; in builtins.foldl' (a: b: a + b) 0 (builtins.genList (k: builtins.foldl' (a: b: a + b) k xs) 40)"
+  },
+  {
+    "id": "whnf_pair_acc_unforced_vs_seq",
+    "category": "whnf_thunk_leaks",
+    "title": "foldl' attrset acc WHNF thunk leak -> seq-forced fields",
+    "description": "30 batches of N=3,000 foldl' over attrset accumulator leaving 3000-deep thunk chains in acc.a/acc.b vs seq-forced fields.",
+    "before": "let xs = builtins.genList (i: i) 3000; run = k: let r = builtins.foldl' (acc: x: { a = acc.a + x; b = acc.b + 1; }) { a = k; b = 0; } xs; in r.a + r.b; in builtins.foldl' (a: b: a + b) 0 (builtins.genList run 30)",
+    "after": "let xs = builtins.genList (i: i) 3000; run = k: let r = builtins.foldl' (acc: x: let a = acc.a + x; b = acc.b + 1; in builtins.seq a (builtins.seq b { inherit a b; })) { a = k; b = 0; } xs; in r.a + r.b; in builtins.foldl' (a: b: a + b) 0 (builtins.genList run 30)"
+  },
+  {
+    "id": "whnf_rec_dfs_vs_genericclosure",
+    "category": "whnf_thunk_leaks",
+    "title": "Recursive elem-visited graph walk -> builtins.genericClosure",
+    "description": "Naive recursive Nix DFS with O(N) visited check vs native C++/Rust builtins.genericClosure (N=1,000 nodes).",
+    "before": "let n = 1000; nexts = k: if k + 1 < n then [ (k + 1) ] ++ (if k + 2 < n then [ (k + 2) ] else []) else []; dfs = visited: stack: if stack == [] then visited else let cur = builtins.head stack; rest = builtins.tail stack; in if builtins.elem cur visited then dfs visited rest else dfs (visited ++ [ cur ]) (nexts cur ++ rest); in builtins.length (dfs [] [ 0 ])",
+    "after": "let n = 1000; nexts = item: let k = item.key; in (if k + 1 < n then [ { key = k + 1; } ] else []) ++ (if k + 2 < n then [ { key = k + 2; } ] else []); in builtins.length (builtins.genericClosure { startSet = [ { key = 0; } ]; operator = nexts; })"
+  },
+  {
+    "id": "parallel_wide_attrset_eval",
+    "category": "parallel_scaling",
+    "title": "16 independent heavy branches (sequential // vs wide listToAttrs)",
+    "description": "16 independent heavy branches (N=40,000 each) exposing iets --workers 4 parallel strict attrset evaluation.",
+    "before": "let work = k: builtins.foldl' (a: i: a + (i * (k + 1)) - ((i * (k + 1)) / 7) * 7) 0 (builtins.genList (i: i) 40000); in builtins.foldl' (acc: k: acc // { \"b${toString k}\" = work k; }) {} (builtins.genList (k: k) 16)",
+    "after": "let work = k: builtins.foldl' (a: i: a + (i * (k + 1)) - ((i * (k + 1)) / 7) * 7) 0 (builtins.genList (i: i) 40000); in builtins.listToAttrs (builtins.genList (k: { name = \"b${toString k}\"; value = work k; }) 16)"
+  },
+  {
+    "id": "parallel_independent_list_work",
+    "category": "parallel_scaling",
+    "title": "24 independent heavy list items (sequential append vs genList)",
+    "description": "24 independent heavy list computations (N=12,000 strings each) exposing iets --workers 4 strict list evaluation scaling.",
+    "before": "let work = k: builtins.stringLength (builtins.concatStringsSep \"-\" (builtins.genList (i: \"w${toString k}_${toString i}\") 12000)); in builtins.foldl' (acc: k: acc ++ [ (work k) ]) [] (builtins.genList (k: k) 24)",
+    "after": "let work = k: builtins.stringLength (builtins.concatStringsSep \"-\" (builtins.genList (i: \"w${toString k}_${toString i}\") 12000)); in builtins.genList work 24"
+  }
+]
