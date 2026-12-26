@@ -121,6 +121,8 @@ func TestProtocolLifecycleAndErrors(t *testing.T) {
 		"static_cost",
 		"drv_closure",
 		"structural_refactor",
+		"build_plan_audit",
+		"build_profile",
 	}
 	if len(listRes.Tools) != len(expectedTools) {
 		t.Fatalf("expected %d tools, got %d", len(expectedTools), len(listRes.Tools))
@@ -618,5 +620,247 @@ func TestToolWave8StaticCostClosureAndRefactor(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(flakeNix); string(got) != flakeSrc {
 		t.Errorf("structural_refactor mutated flake.nix on disk")
+	}
+}
+
+func TestToolWave13BuildPlanAuditAndProfile(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. Offline build_plan_audit with synthetic .drv (BLD005) + local workspace .nix file.
+	pkgNixPath := filepath.Join(tmp, "default.nix")
+	pkgNixSrc := `{ stdenv, gnumake }:
+stdenv.mkDerivation {
+  pname = "demo-app";
+  version = "1.0";
+  nativeBuildInputs = [ gnumake ];
+  buildPhase = "make";
+}
+`
+	if err := os.WriteFile(pkgNixPath, []byte(pkgNixSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	drvPath := filepath.Join(tmp, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-demo-app-1.0.drv")
+	drvContent := `Derive([("out","/nix/store/11111111111111111111111111111111-demo-app-1.0","","")],[],["/nix/store/44444444444444444444444444444444-demo-src"],"x86_64-linux","/bin/sh",["-c","make"],[("buildPhase","make"),("name","demo-app-1.0"),("nativeBuildInputs","/nix/store/55555555555555555555555555555555-gnumake-4.4"),("pname","demo-app"),("stdenv","/nix/store/66666666666666666666666666666666-stdenv-linux"),("version","1.0")])`
+	if err := os.WriteFile(drvPath, []byte(drvContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	planJSONReq, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "build_plan_audit",
+			"arguments": map[string]any{
+				"drv_paths":   []string{drvPath},
+				"workspace":   tmp,
+				"probe":       false,
+				"fix_dry_run": true,
+				"format":      "json",
+			},
+		},
+	})
+	planLLMReq, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "build_plan_audit",
+			"arguments": map[string]any{
+				"drv_paths": []string{drvPath},
+				"workspace": tmp,
+				"probe":     false,
+				"format":    "llm",
+			},
+		},
+	})
+
+	// 2. Offline build_profile with synthetic @nix internal-json log triggering phases & anomalies.
+	logPath := filepath.Join(tmp, "build.log")
+	logLines := strings.Join([]string{
+		`@nix {"action":"start","id":1,"type":102,"text":"realising","timestamp":1700000000.0}`,
+		`@nix {"action":"start","id":2,"parent":1,"type":105,"fields":["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-slow-c-app-1.0.drv","",1,1],"timestamp":1700000000.1}`,
+		`@nix {"action":"result","id":2,"type":104,"fields":["configurePhase"],"timestamp":1700000000.2}`,
+		`@nix {"action":"result","id":2,"type":104,"fields":["buildPhase"],"timestamp":1700000005.2}`,
+		`@nix {"action":"result","id":2,"type":104,"fields":["installPhase"],"timestamp":1700000010.2}`,
+		`@nix {"action":"stop","id":2,"timestamp":1700000010.5}`,
+		`@nix {"action":"stop","id":1,"timestamp":1700000010.6}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(logPath, []byte(logLines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	profLLMReq, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "build_profile",
+			"arguments": map[string]any{
+				"from_log": logPath,
+				"max_jobs": 8,
+				"format":   "llm",
+			},
+		},
+	})
+	profJSONReq, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "build_profile",
+			"arguments": map[string]any{
+				"from_log": logPath,
+				"max_jobs": 8,
+				"format":   "json",
+			},
+		},
+	})
+	profBadReq, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      5,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "build_profile",
+			"arguments": map[string]any{
+				"from_log": logPath,
+				"format":   "xml",
+			},
+		},
+	})
+
+	resps := runSession(t, string(planJSONReq), string(planLLMReq), string(profLLMReq), string(profJSONReq), string(profBadReq))
+	if len(resps) != 5 {
+		t.Fatalf("expected 5 responses, got %d", len(resps))
+	}
+
+	// Verify build_plan_audit JSON
+	ctrPlanJSON := decodeCallResult(t, resps[0])
+	if ctrPlanJSON.IsError {
+		t.Fatalf("build_plan_audit json failed: %+v", ctrPlanJSON)
+	}
+	var planObj struct {
+		Audit struct {
+			TotalFindings int `json:"total_findings"`
+		} `json:"audit"`
+		Trace struct {
+			UserCount int `json:"user_count"`
+		} `json:"trace"`
+		FixPlan struct {
+			PlannedCount int `json:"planned_count"`
+			Patches      []struct {
+				Diff    string `json:"diff"`
+				Applied bool   `json:"applied"`
+			} `json:"patches"`
+		} `json:"fix_plan"`
+	}
+	if err := json.Unmarshal([]byte(ctrPlanJSON.Content[0].Text), &planObj); err != nil {
+		t.Fatalf("build_plan_audit json invalid: %v\n%s", err, ctrPlanJSON.Content[0].Text)
+	}
+	if planObj.Audit.TotalFindings == 0 {
+		t.Fatalf("expected BLD findings in build_plan_audit, got 0")
+	}
+	if planObj.Trace.UserCount == 0 {
+		t.Fatalf("expected user-scoped traced finding, got 0")
+	}
+	if planObj.FixPlan.PlannedCount == 0 || len(planObj.FixPlan.Patches) == 0 {
+		t.Fatalf("expected dry-run planned fix patch, got %+v", planObj.FixPlan)
+	}
+	if planObj.FixPlan.Patches[0].Applied {
+		t.Fatalf("build_plan_audit MCP tool must NEVER set applied=true")
+	}
+	if !strings.Contains(planObj.FixPlan.Patches[0].Diff, "enableParallelBuilding = true;") {
+		t.Fatalf("expected enableParallelBuilding diff, got:\n%s", planObj.FixPlan.Patches[0].Diff)
+	}
+	// Verify disk file strictly untouched.
+	if got, _ := os.ReadFile(pkgNixPath); string(got) != pkgNixSrc {
+		t.Fatalf("build_plan_audit mutated default.nix on disk!")
+	}
+
+	// Verify build_plan_audit LLM
+	ctrPlanLLM := decodeCallResult(t, resps[1])
+	if ctrPlanLLM.IsError || !strings.Contains(ctrPlanLLM.Content[0].Text, "BLD005") {
+		t.Fatalf("unexpected build_plan_audit llm result: %+v", ctrPlanLLM)
+	}
+
+	// Verify build_profile LLM & JSON
+	ctrProfLLM := decodeCallResult(t, resps[2])
+	if ctrProfLLM.IsError || !strings.Contains(ctrProfLLM.Content[0].Text, "slow-c-app-1.0") || !strings.Contains(ctrProfLLM.Content[0].Text, "BRT") {
+		t.Fatalf("unexpected build_profile llm result: %+v", ctrProfLLM)
+	}
+	ctrProfJSON := decodeCallResult(t, resps[3])
+	if ctrProfJSON.IsError {
+		t.Fatalf("build_profile json failed: %+v", ctrProfJSON)
+	}
+	var profObj map[string]any
+	if err := json.Unmarshal([]byte(ctrProfJSON.Content[0].Text), &profObj); err != nil {
+		t.Fatalf("build_profile json invalid: %v", err)
+	}
+	if profObj["critical_path"] == nil || profObj["anomalies"] == nil {
+		t.Fatalf("expected critical_path and anomalies in build_profile JSON: %s", ctrProfJSON.Content[0].Text)
+	}
+
+	// Verify invalid format returns IsError=true
+	ctrProfBad := decodeCallResult(t, resps[4])
+	if !ctrProfBad.IsError {
+		t.Fatalf("expected IsError=true for invalid build_profile format")
+	}
+
+	// 3. LookPath-guarded live build_plan_audit on pure offline Nix derivation.
+	if _, err := exec.LookPath("nix-instantiate"); err == nil {
+		liveDir := t.TempDir()
+		liveNix := filepath.Join(liveDir, "default.nix")
+		liveSrc := `let
+  stdenv = {
+    mkDerivation = args: derivation {
+      name = "${args.pname}-${args.version}";
+      pname = args.pname;
+      version = args.version;
+      system = builtins.currentSystem;
+      builder = "/bin/sh";
+      args = [ "-c" "echo ok > $out" ];
+      nativeBuildInputs = args.nativeBuildInputs or "";
+      buildPhase = args.buildPhase or "make";
+    };
+  };
+in
+stdenv.mkDerivation {
+  pname = "live-mcp-app";
+  version = "1.0";
+  nativeBuildInputs = "/nix/store/55555555555555555555555555555555-gnumake-4.4";
+  buildPhase = "make";
+}
+`
+		if err := os.WriteFile(liveNix, []byte(liveSrc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		liveReq, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      10,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "build_plan_audit",
+				"arguments": map[string]any{
+					"file":        liveNix,
+					"workspace":   liveDir,
+					"fix_dry_run": true,
+					"format":      "json",
+				},
+			},
+		})
+		liveResps := runSession(t, string(liveReq))
+		if len(liveResps) != 1 {
+			t.Fatalf("expected 1 live response, got %d", len(liveResps))
+		}
+		ctrLive := decodeCallResult(t, liveResps[0])
+		if ctrLive.IsError {
+			t.Fatalf("live build_plan_audit failed: %s", ctrLive.Content[0].Text)
+		}
+		if !strings.Contains(ctrLive.Content[0].Text, "BLD005") {
+			t.Fatalf("expected BLD005 in live build_plan_audit output:\n%s", ctrLive.Content[0].Text)
+		}
+		if got, _ := os.ReadFile(liveNix); string(got) != liveSrc {
+			t.Fatalf("live build_plan_audit mutated default.nix on disk!")
+		}
 	}
 }

@@ -212,7 +212,8 @@ func isKnownValueFlag(tok string) bool {
 		"eval-file", "eval-attr", "target", "config", "preset", "profile",
 		"new-from-rev", "fail-on", "min-severity", "enable", "disable", "exclude",
 		"color", "prelude", "cache-dir", "watch-interval", "drv", "dump-dir",
-		"blast-radius", "bloat-kb", "top", "max-nodes", "nix-args", "iets-args":
+		"blast-radius", "bloat-kb", "top", "max-nodes", "nix-args", "iets-args",
+		"from-log", "workspace", "max-jobs", "cores", "timeout":
 		return true
 	default:
 		return false

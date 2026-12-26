@@ -20,7 +20,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - id: docs
-        uses: ryantm/mmdoc-action@v1
+        # v1.2.0 pins mmdoc 1.4.0: collapsible nested sidebar TOC + build-time TeX/MathJax -> MathML
+        uses: ryantm/mmdoc-action@v1.2.0
         with:
           project-name: nixperf
           src: docs

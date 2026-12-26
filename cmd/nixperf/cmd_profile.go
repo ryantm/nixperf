@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ryantm/nixperf/internal/autotune"
+	"github.com/ryantm/nixperf/internal/buildprof"
 	"github.com/ryantm/nixperf/internal/compare"
 	"github.com/ryantm/nixperf/internal/optimize"
 	"github.com/ryantm/nixperf/internal/profile"
@@ -245,6 +247,58 @@ func cmdCompare(args []string) int {
 		return 2
 	}
 
+	baseBytes, err := os.ReadFile(fs.Arg(0))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "nixperf compare: load baseline: %v\n", err)
+		return 2
+	}
+	candBytes, err := os.ReadFile(fs.Arg(1))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "nixperf compare: load candidate: %v\n", err)
+		return 2
+	}
+
+	baseIsBuild := isBuildProfileJSON(baseBytes)
+	candIsBuild := isBuildProfileJSON(candBytes)
+	if baseIsBuild != candIsBuild {
+		fmt.Fprintf(os.Stderr, "nixperf compare: cannot compare a build profile JSON with an eval profile JSON\n")
+		return 2
+	}
+	if baseIsBuild && candIsBuild {
+		var baseBuild, candBuild buildprof.BuildProfile
+		if err := json.Unmarshal(baseBytes, &baseBuild); err != nil {
+			fmt.Fprintf(os.Stderr, "nixperf compare: decode baseline build profile: %v\n", err)
+			return 2
+		}
+		if err := json.Unmarshal(candBytes, &candBuild); err != nil {
+			fmt.Fprintf(os.Stderr, "nixperf compare: decode candidate build profile: %v\n", err)
+			return 2
+		}
+		diff := buildprof.CompareBuilds(&baseBuild, &candBuild)
+		var output string
+		switch strings.ToLower(*format) {
+		case "llm", "md", "markdown":
+			output = buildprof.FormatDiffLLM(diff)
+		case "json":
+			output, err = buildprof.FormatDiffJSON(diff)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "nixperf compare: %v\n", err)
+				return 2
+			}
+		default:
+			fmt.Fprintf(os.Stderr, "nixperf compare: build profile comparison supports -format llm or json (got %q)\n", *format)
+			return 2
+		}
+		if err := writeOutput("", output); err != nil {
+			fmt.Fprintf(os.Stderr, "nixperf compare: %v\n", err)
+			return 2
+		}
+		if *maxTimeReg > 0 && diff.WallTimeDeltaPct > *maxTimeReg {
+			return 1
+		}
+		return 0
+	}
+
 	base, err := profile.LoadProfileJSON(fs.Arg(0))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "nixperf compare: load baseline: %v\n", err)
@@ -287,6 +341,28 @@ func cmdCompare(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+func isBuildProfileJSON(data []byte) bool {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(data, &top); err != nil || len(top) == 0 {
+		return false
+	}
+	if _, ok := top["critical_path"]; ok {
+		return true
+	}
+	if _, ok := top["critical_path_ms"]; ok {
+		return true
+	}
+	if _, hasTotal := top["total_drvs"]; hasTotal {
+		if _, hasDrvs := top["derivations"]; hasDrvs {
+			return true
+		}
+		if _, hasLocal := top["local_build_count"]; hasLocal {
+			return true
+		}
+	}
+	return false
 }
 
 func cmdOptimize(args []string) int {

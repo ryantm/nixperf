@@ -3,16 +3,16 @@
 **`nixperf`** is a fast, zero-dependency Go CLI, MCP server, and LSP server designed for **LLMs and Nix engineers** to measure, diagnose, lint, superoptimize, and verify Nix expressions for **evaluation time, CPU, and memory usage** across both **C++ Nix** and **Rust [`iets`](https://github.com/DeterminateSystems/iets)**.
 
 - **Documentation & Rule Reference**: https://ryantm.github.io/nixperf/ (built with [mmdoc](https://github.com/ryantm/mmdoc) — also available as agent-friendly [`llms.txt`](https://ryantm.github.io/nixperf/llms.txt) and [`llms-full.txt`](https://ryantm.github.io/nixperf/llms-full.txt))
-- **CLI Engines & Integrations**: https://ryantm.github.io/nixperf/cli-engines/ (`lint -cache/-watch`, `complexity -static`/`cost`, `refactor`, `closure`, `profile -dual/-live/-format pprof`, `superopt`, `bisect`, `duel`, `scale`, `graph`, `autotune`, `serve mcp|lsp`) and https://ryantm.github.io/nixperf/integrations/ (`nixperf.toml`, presets, `-diff-only`, GitHub Action, editors, `treefmt-nix`, `pre-commit`)
-- **Research, Case Studies & Verified Soundness**: https://ryantm.github.io/nixperf/research/ (37-case Nix 2.35 vs `iets 0.4.1` matrix & whole-`nixpkgs` results), https://ryantm.github.io/nixperf/case-studies/ (verified `nixpkgs/lib` optimizations), https://ryantm.github.io/nixperf/nixos-case-study/ (real multi-host NixOS evaluation audit), and [`benchmarks/soundness_report.md`](benchmarks/soundness_report.md) (**0 failures** across 1,000+ live Nix/`iets` differential fuzz checks)
-- **Rule Explanations**: https://ryantm.github.io/nixperf/rules/ (`PERF001`–`PERF242`, with Nix/`iets` `EvaluatorImpact` tags)
-- **Runtime Anomalies**: https://ryantm.github.io/nixperf/anomalies/ (`RT001`–`RT031`)
+- **CLI Engines & Integrations**: https://ryantm.github.io/nixperf/cli-engines/ (`lint -cache/-watch`, `build -plan-only/-from-log/-fix`, `complexity -static`/`cost`, `refactor`, `closure -audit`, `profile -dual/-live/-format pprof`, `superopt`, `bisect`, `duel`, `scale`, `graph`, `autotune`, `serve mcp|lsp`), https://ryantm.github.io/nixperf/build-performance/ (Nix build profiling, `BLD001`–`BLD014`, `BRT001`–`BRT008`, source-traced auto-fixes), and https://ryantm.github.io/nixperf/integrations/ (`nixperf.toml`, presets, `-diff-only`, GitHub Action, editors, `treefmt-nix`, `pre-commit`)
+- **Research, Case Studies & Verified Soundness**: https://ryantm.github.io/nixperf/research/ (37-case Nix 2.35 vs `iets 0.4.1` matrix & whole-`nixpkgs` results), https://ryantm.github.io/nixperf/case-studies/ (verified `nixpkgs/lib` optimizations), https://ryantm.github.io/nixperf/nixos-case-study/ (real multi-host NixOS evaluation audit), https://ryantm.github.io/nixperf/build-case-study/ (real-world Nix **build** case study: `BLD001` `lib.fileset.toSource` 100% cache hits, `BLD005` 4.51× faster `buildPhase`, `BLD006` 80.9% smaller build closure, all byte-for-byte output parity), and [`benchmarks/soundness_report.md`](benchmarks/soundness_report.md) (**0 failures** across 1,000+ live Nix/`iets` differential fuzz checks)
+- **Rule Explanations**: https://ryantm.github.io/nixperf/rules/ (`PERF001`–`PERF242` with Nix/`iets` `EvaluatorImpact` tags, plus `BLD001`–`BLD014` static `.drv` build-plan rules)
+- **Runtime Anomalies**: https://ryantm.github.io/nixperf/anomalies/ (`RT001`–`RT031` eval anomalies and `BRT001`–`BRT008` build runtime anomalies)
 
 ---
 
 ## Command Suite
 
-`nixperf --help` organizes **12 primary commands** into 3 groups (plus 100% backwards-compatible standalone aliases `scale`, `duel`, `bisect`, `autotune`, `cost`, `mcp`, `lsp` and `nixperf help <command>`):
+`nixperf --help` organizes **13 primary commands** into 3 groups (plus 100% backwards-compatible standalone aliases `scale`, `duel`, `bisect`, `autotune`, `cost`, `mcp`, `lsp` and `nixperf help <command>`):
 
 ### Core Workflow
 
@@ -20,8 +20,9 @@
 | --- | --- |
 | `nixperf lint` | Parallel static linter (**242 rules**, **185 auto-fixable**, **0 parse errors**, **0 same-span overlaps**, and **-4,068+ FPs eliminated** via precision calibration across 45,995 `nixpkgs` files in ~1.05 s; **320 ms** warm with `-cache`) with incremental `.gob` `-cache`, continuous `-watch` mode, `nixperf.toml`, presets (`strict\|recommended\|minimal\|iets\|nixos`), git `-diff-only`/`-new-from-rev`, `-profile` PGO heat promotion, and `-format rich\|text\|llm\|json\|sarif\|github`. |
 | `nixperf profile` | Dual-evaluator (`-evaluator nix\|iets`, `-profile-mode eval\|alloc`, `-dual` Time × Alloc correlation, `-live` ~10 Hz ANSI progress, `-scale [workers]`) profiler with `getrusage`, OOM-surviving `/proc` RSS timeline, NixOS module & option-path attribution, GC/bump-arena stats, Call-Graph Dominators, `RT001`–`RT031` anomalies, and `-format llm\|json\|html\|speedscope\|firefox\|pprof` exports. |
+| `nixperf build` | Live Nix build profiler (`nix build --log-format internal-json`, `-live`, `-from-log`, weighted critical path, `stdenv` phases, `BRT001`–`BRT008`, `-format llm\|json\|html\|trace`) and zero-build `-plan-only` `.drv` auditor (`BLD001`–`BLD014`) with 3-channel `.drv` → Nix source trace-back and capture-safe `-fix`/`-fix-dry-run`/`-verify` auto-fixing. |
 | `nixperf optimize` | Combined profile + static lint + `PG001`–`PG014` dynamic hotspot diagnostics + optional profile-guided E-Graph superoptimization (`-superopt`), All-in-One **Executive Performance Studio** (`-format html`), and closed-loop parity-verified `-autotune`. |
-| `nixperf compare` | Diff two profile JSON snapshots with `benchstat`-grade statistics (Welch's t-test, Mann-Whitney U, bootstrap 95% CI), Red/Blue Diff HTML (`-format html`), and CI regression gates — or run a live head-to-head Nix vs `iets` `-duel` with `-nix-args`/`-iets-args` and cross-evaluator frame canonicalization. |
+| `nixperf compare` | Diff two eval or build profile JSON snapshots (auto-detects `BuildProfile` JSONs for critical-path, cache-hit, and phase deltas; `benchstat`-grade statistics & Red/Blue Diff HTML for eval profiles) with CI regression gates — or run a live head-to-head Nix vs `iets` `-duel` with `-nix-args`/`-iets-args`. |
 | `nixperf complexity` | Deterministic empirical Big-O profiler, whole-repo inter-procedural static symbolic cost & NixOS module abstract interpreter (`-static`, alias `nixperf cost`, propagating cross-file $O(N^3)$ call chains), autonomous library hunter (`-hunt`), and deterministic $O(\log C)$ git performance `-bisect`. |
 
 ### Inspect & Fix
@@ -31,13 +32,13 @@
 | `nixperf superopt` | E-Graph equality-saturation superoptimizer with empirically calibrated `-target nix\|iets\|both` cost models and zero-prelude live `-verify`. |
 | `nixperf refactor` | Whole-file capture-avoiding structural hoisting (`PERF112`/`PERF228`) & parse consolidation (`PERF229`), plus strictly advisory `flake.lock` `.follows` RAM-savings & risk simulation (`PERF078`, never auto-edits `flake.nix`). |
 | `nixperf graph` | Whole-program static Nix dependency graph, diamond parameterized import detection, heavy blame chains, duplicate `nixpkgs` fixpoints, and Mermaid export. |
-| `nixperf closure` | Zero-dep `.drv` ATerm closure inspector (`nix`, `iets --dump-drvs`, `-drv`, or `-dump-dir`) for oversized `drv.env` bloat, duplicate content, critical-path depth, high fan-in choke points, and exact rebuild `-blast-radius` simulation (`llm\|json\|mermaid\|html`). |
+| `nixperf closure` | Zero-dep `.drv` ATerm closure inspector (`nix`, `iets --dump-drvs`, `-drv`, or `-dump-dir`) for oversized `drv.env` bloat, duplicate content, critical-path depth, high fan-in choke points, rebuild `-blast-radius` simulation, and `-audit` static build-plan rules (`BLD001`–`BLD014`; `llm\|json\|mermaid\|html`). |
 
 ### Editor, Agent & Reference
 
 | Command | Purpose |
 | --- | --- |
-| `nixperf serve <mcp\|lsp>` | Start the **MCP** JSON-RPC 2.0 stdio server (**11 tools** for AI coding agents) or **LSP 3.17** stdio server (diagnostics, Nix/`iets` calibrated cost hover, quickfixes, E-Graph refactors). |
+| `nixperf serve <mcp\|lsp>` | Start the **MCP** JSON-RPC 2.0 stdio server (**13 tools** for AI coding agents, including `build_plan_audit` and `build_profile`) or **LSP 3.17** stdio server (diagnostics, Nix/`iets` calibrated cost hover, quickfixes, E-Graph refactors). |
 | `nixperf rules` | Inspect rule metadata (`text`, `llm`, `json`), including `evaluator_impact`, severity, category, and auto-fix status. |
 | `nixperf version` | Print the `nixperf` version. |
 
@@ -124,11 +125,21 @@ nixperf profile -format speedscope -out profile.speedscope.json .#packages.x86_6
 nixperf profile -format firefox -out profile.firefox.json .#packages.x86_64-linux.default
 ```
 
-### 5. Derivation Closure Bloat & Rebuild Blast-Radius (`closure`, `graph`)
+### 5. Build Profiling, Zero-Build Plan Auditing & Closure Inspection (`build`, `closure`, `graph`)
 
 ```bash
-# Inspect .drv closure for oversized drv.env bloat, duplicate content, critical path & rebuild blast radius
-nixperf closure -evaluator iets -blast-radius src,patches .#packages.x86_64-linux.default
+# Live build profiling (critical path, stdenv phases, BRT001-BRT008) & Perfetto/HTML exports
+nixperf build -live .#packages.x86_64-linux.default
+nixperf build -format html -out build.html .#packages.x86_64-linux.default
+nixperf build -format trace -out build.trace.json .#packages.x86_64-linux.default
+nixperf build -from-log ci-build-internal.log -format llm
+
+# Zero-build .drv plan audit (BLD001-BLD014) + 3-channel source-traced auto-fix preview/apply
+nixperf build -plan-only -fix-dry-run .#packages.x86_64-linux.default
+nixperf build -plan-only -fix -verify .#packages.x86_64-linux.default
+
+# Inspect .drv closure + static build-plan audit (-audit) & rebuild blast radius
+nixperf closure -audit -evaluator iets -blast-radius src,patches .#packages.x86_64-linux.default
 nixperf closure -format html -out closure.html .#packages.x86_64-linux.default
 nixperf closure -format mermaid -max-nodes 40 .#packages.x86_64-linux.default > closure.mmd
 
@@ -156,7 +167,7 @@ nixperf compare -duel -runs 3 -impure -nix-args "--option warn-dirty false" -iet
 ### 7. AI Agent (MCP) & Editor (LSP) Servers (`serve`)
 
 ```bash
-# Start MCP JSON-RPC 2.0 server over stdio (11 tools for Claude Code / Codex / Cursor / etc.)
+# Start MCP JSON-RPC 2.0 server over stdio (13 tools for Claude Code / Codex / Cursor / etc.)
 nixperf serve mcp
 
 # Start LSP 3.17 server over stdio with Nix/iets cost hover, diagnostics, quickfix & E-Graph actions
@@ -215,7 +226,7 @@ jobs:
 
 Ready-to-paste editor/agent configs live in [`editors/`](editors/) (Neovim, Helix, Zed, VS Code, Claude Code, MCP) and packaging/hook configs live in [`packaging/`](packaging/) (`pre-commit`, `treefmt-nix`, `nixpkgs`).
 
-See [docs/integrations.md](docs/integrations.md) for `nixperf.toml`, presets, CI, and editor setup; [docs/llm-workflow.md](docs/llm-workflow.md) for the autonomous LLM optimization loop; [docs/cli-engines.md](docs/cli-engines.md) for the complete engine guide; [docs/research.md](docs/research.md) for empirical Nix 2.35 vs `iets 0.4.1` benchmark findings; [docs/case-studies.md](docs/case-studies.md) for verified `nixpkgs/lib` optimizations; [docs/nixos-case-study.md](docs/nixos-case-study.md) for the real-world multi-host NixOS evaluation case study; and [benchmarks/soundness_report.md](benchmarks/soundness_report.md) for differential soundness verification (0 failures across 1,000+ live Nix/`iets` fuzz checks).
+See [docs/integrations.md](docs/integrations.md) for `nixperf.toml`, presets, CI, and editor setup; [docs/llm-workflow.md](docs/llm-workflow.md) for the autonomous LLM optimization loop; [docs/cli-engines.md](docs/cli-engines.md) for the complete engine guide; [docs/research.md](docs/research.md) for empirical Nix 2.35 vs `iets 0.4.1` benchmark findings; [docs/case-studies.md](docs/case-studies.md) for verified `nixpkgs/lib` optimizations; [docs/nixos-case-study.md](docs/nixos-case-study.md) for the real-world multi-host NixOS evaluation case study; [docs/build-case-study.md](docs/build-case-study.md) for the real-world Nix build performance case study (`nixperf build` dogfooding with verified build speedups and output parity); and [benchmarks/soundness_report.md](benchmarks/soundness_report.md) for differential soundness verification (0 failures across 1,000+ live Nix/`iets` fuzz checks).
 
 ## License
 

@@ -1,0 +1,1368 @@
+{
+  "environment": {
+    "host": "Linux-7.3.0-x86_64-with-glibc2.44",
+    "cpu_cores": 20,
+    "nix_version": "nix (Determinate Nix 3.25.0) 2.35.6",
+    "nixpkgs_store_path": "/nix/store/agx186f1zsr1bwdq57bf1mcz1x4nr7x7-source",
+    "runs": 3
+  },
+  "dogfood_repos": {
+    "nixperf_default": {
+      "root_drv": "/nix/store/zyw3qlpphmmqdddrv90fd25mznmdw970-nixperf-0.1.0.drv",
+      "inspect_ms": 117.77,
+      "audit_ms": 59.27,
+      "trace_ms": 296.69,
+      "total_drvs": 662,
+      "total_findings": 370,
+      "auto_fixable": 139,
+      "by_rule": {
+        "BLD002": 220,
+        "BLD003": 119,
+        "BLD005": 5,
+        "BLD006": 7,
+        "BLD007": 4,
+        "BLD008": 4,
+        "BLD009": 1,
+        "BLD010": 9,
+        "BLD012": 1
+      },
+      "by_severity": {
+        "info": 238,
+        "warning": 132
+      },
+      "default_top30_root_visible": false,
+      "root_traced": [
+        {
+          "rule_id": "BLD012",
+          "scope": "upstream",
+          "match_method": "meta.position",
+          "file": "/nix/store/zkpcgadfaq44k7kkr0h6ap40rwqh2wn8-source/flake.nix",
+          "line": 35,
+          "message": "Go derivation \"nixperf-0.1.0\" has build-plan inefficiencies: CGO_ENABLED not set to 0 despite no C libraries in buildInputs"
+        }
+      ],
+      "live_rebuild_profile": {
+        "drv_path": "/nix/store/siw5yahha30smccgrgl1zxjgp5raxc51-nixperf-0.1.0.drv",
+        "exit_code": 0,
+        "wall_time_ms": 10639.93,
+        "eval_time_ms": 20.64,
+        "build_phase_wall_ms": 10568.25,
+        "critical_path_ms": 10568.25,
+        "critical_path_source": "dag",
+        "total_drvs": 1,
+        "local_build_count": 1,
+        "cache_hit_count": 0,
+        "cache_hit_rate_pct": 0,
+        "event_count": 97,
+        "dag_loaded": true,
+        "dag_node_count": 662,
+        "phases": {
+          "checkPhase": {
+            "total_ms": 5274.65,
+            "share_pct": 50.1,
+            "max_ms": 5274.59,
+            "count": 2
+          },
+          "buildPhase": {
+            "total_ms": 5084.26,
+            "share_pct": 48.3,
+            "max_ms": 5084.22,
+            "count": 2
+          },
+          "fixupPhase": {
+            "total_ms": 119.39,
+            "share_pct": 1.13,
+            "max_ms": 119.34,
+            "count": 2
+          },
+          "unpackPhase": {
+            "total_ms": 21.67,
+            "share_pct": 0.21,
+            "max_ms": 21.6,
+            "count": 2
+          },
+          "installPhase": {
+            "total_ms": 10.33,
+            "share_pct": 0.1,
+            "max_ms": 10.3,
+            "count": 2
+          },
+          "updateAutotoolsGnuConfigScriptsPhase": {
+            "total_ms": 6.44,
+            "share_pct": 0.06,
+            "max_ms": 6.4,
+            "count": 2
+          },
+          "configurePhase": {
+            "total_ms": 5.6,
+            "share_pct": 0.05,
+            "max_ms": 5.56,
+            "count": 2
+          },
+          "patchPhase": {
+            "total_ms": 4.97,
+            "share_pct": 0.05,
+            "max_ms": 4.93,
+            "count": 2
+          }
+        },
+        "anomalies": [
+          {
+            "code": "BRT001",
+            "severity": "high",
+            "title": "Serial Critical-Path Bottleneck",
+            "evidence": "`nixperf-0.1.0` consumed 99.3% of wall time (10568.2 ms / 10639.9 ms) while 95% of build slots sat idle (avg parallelism 1.00)"
+          }
+        ]
+      }
+    },
+    "nixfiles_home1": {
+      "root_drv": "/nix/store/1y7lww4549nm87mh85mav9ambhsi38sm-nixos-system-home1-26.11.20261212.ff8c166.drv",
+      "inspect_ms": 1580.3,
+      "audit_ms": 666.87,
+      "trace_ms": 687.04,
+      "total_drvs": 5022,
+      "total_findings": 2105,
+      "auto_fixable": 1596,
+      "by_rule": {
+        "BLD001": 9,
+        "BLD002": 470,
+        "BLD003": 593,
+        "BLD004": 12,
+        "BLD005": 278,
+        "BLD006": 25,
+        "BLD007": 41,
+        "BLD008": 579,
+        "BLD009": 7,
+        "BLD010": 10,
+        "BLD011": 71,
+        "BLD012": 10
+      },
+      "by_severity": {
+        "info": 1110,
+        "warning": 995
+      },
+      "trace_scopes": {
+        "user": 1,
+        "overlay": 4,
+        "upstream": 2100
+      },
+      "local_traced": [
+        {
+          "rule_id": "BLD006",
+          "scope": "overlay",
+          "match_method": "overlay-ast",
+          "drv_name": "bluez-headers-5.87",
+          "file": "systems/replit1.nix",
+          "line": 27,
+          "fix_kind": "stdenv_nocc"
+        },
+        {
+          "rule_id": "BLD005",
+          "scope": "overlay",
+          "match_method": "overlay-ast",
+          "drv_name": "codex-0.171.0",
+          "file": "packages/codex-live-palette.nix",
+          "line": 13,
+          "fix_kind": "enable_parallel_building"
+        },
+        {
+          "rule_id": "BLD011",
+          "scope": "overlay",
+          "match_method": "overlay-ast",
+          "drv_name": "codex-0.171.0",
+          "file": "packages/codex-live-palette.nix",
+          "line": 13,
+          "fix_kind": "add_ninja"
+        },
+        {
+          "rule_id": "BLD003",
+          "scope": "user",
+          "match_method": "ast-index",
+          "drv_name": "fleet-ca-trust-source",
+          "file": "modules/emudhra.nix",
+          "line": 17,
+          "fix_kind": "prefer_local_build"
+        },
+        {
+          "rule_id": "BLD002",
+          "scope": "overlay",
+          "match_method": "overlay-ast",
+          "drv_name": "bluez-headers-5.87",
+          "file": "systems/replit1.nix",
+          "line": 27,
+          "fix_kind": ""
+        }
+      ],
+      "dry_run_patches": [
+        {
+          "file": "modules/emudhra.nix",
+          "scope": "user",
+          "fix_kinds": [
+            "prefer_local_build"
+          ],
+          "parse_ok": true,
+          "idempotent": true,
+          "diff": "--- a//home/ryantm/p/nixfiles/modules/emudhra.nix\n+++ b//home/ryantm/p/nixfiles/modules/emudhra.nix\n@@ -14,7 +14,7 @@\n     extraCertificateFiles = config.security.pki.certificateFiles;\n     extraCertificateStrings = config.security.pki.certificates;\n   };\n-  trustSource = pkgs.runCommand \"fleet-ca-trust-source\" { } ''\n+  trustSource = pkgs.runCommand \"fleet-ca-trust-source\" { allowSubstitutes = false; preferLocalBuild = true; } ''\n     mkdir -p $out/blocklist\n     cp -r ${caCertificates.p11kit}/etc/ssl/trust-source/. $out/\n     cp ${blocked} $out/blocklist/emudhra-compromised.pem\n"
+        },
+        {
+          "file": "packages/codex-live-palette.nix",
+          "scope": "overlay",
+          "fix_kinds": [
+            "enable_parallel_building"
+          ],
+          "parse_ok": true,
+          "idempotent": true,
+          "diff": "--- a//home/ryantm/p/nixfiles/packages/codex-live-palette.nix\n+++ b//home/ryantm/p/nixfiles/packages/codex-live-palette.nix\n@@ -45,4 +45,5 @@\n       -- --skip auto_daemon_start_failure_exits_with_manual_fallback_hint\n     runHook postCheck\n   '';\n+  enableParallelBuilding = true;\n })\n"
+        }
+      ]
+    },
+    "nixpkgs_samples": {
+      "hello": {
+        "root_drv": "/nix/store/224sbami7hh556i3wf4rli2y8jk7ws29-hello-2.12.3.drv",
+        "inspect_ms": 288.25,
+        "audit_ms": 63.3,
+        "total_drvs": 621,
+        "total_findings": 361,
+        "auto_fixable": 134,
+        "by_rule": {
+          "BLD002": 217,
+          "BLD003": 119,
+          "BLD005": 4,
+          "BLD006": 6,
+          "BLD007": 1,
+          "BLD008": 4,
+          "BLD009": 1,
+          "BLD010": 9
+        },
+        "root_findings": []
+      },
+      "jq": {
+        "root_drv": "/nix/store/1n7kxrzp9b0spxqs8pppb3rw8i450mm5-jq-1.8.2.drv",
+        "inspect_ms": 299.65,
+        "audit_ms": 68.16,
+        "total_drvs": 650,
+        "total_findings": 367,
+        "auto_fixable": 136,
+        "by_rule": {
+          "BLD002": 220,
+          "BLD003": 119,
+          "BLD005": 5,
+          "BLD006": 7,
+          "BLD007": 1,
+          "BLD008": 4,
+          "BLD009": 2,
+          "BLD010": 9
+        },
+        "root_findings": []
+      },
+      "cmake": {
+        "root_drv": "/nix/store/r43pihvcfbhz5y3jw5n7mhdhp3wm0qa3-cmake-4.5.0.drv",
+        "inspect_ms": 328.04,
+        "audit_ms": 71.4,
+        "total_drvs": 735,
+        "total_findings": 378,
+        "auto_fixable": 145,
+        "by_rule": {
+          "BLD002": 222,
+          "BLD003": 120,
+          "BLD005": 9,
+          "BLD006": 7,
+          "BLD007": 1,
+          "BLD008": 7,
+          "BLD009": 2,
+          "BLD010": 9,
+          "BLD011": 1
+        },
+        "root_findings": []
+      },
+      "ripgrep": {
+        "root_drv": "/nix/store/6l3clrgnpv090w8pf3xis70560xzl0p3-ripgrep-16.0.0.drv",
+        "inspect_ms": 488.35,
+        "audit_ms": 114.44,
+        "total_drvs": 1074,
+        "total_findings": 464,
+        "auto_fixable": 200,
+        "by_rule": {
+          "BLD002": 252,
+          "BLD003": 126,
+          "BLD004": 1,
+          "BLD005": 27,
+          "BLD006": 10,
+          "BLD007": 8,
+          "BLD008": 19,
+          "BLD009": 2,
+          "BLD010": 9,
+          "BLD011": 10
+        },
+        "root_findings": [
+          {
+            "rule_id": "BLD008",
+            "message": "Derivation \"ripgrep-16.0.0\" runs doCheck = true (cargo) without enableParallelChecking"
+          }
+        ]
+      }
+    }
+  },
+  "benchmarks": {
+    "case1_bld001_clean_source": {
+      "rule": "BLD001",
+      "title": "Cache-Busting Unfiltered src = ./. vs lib.fileset.toSource",
+      "audit_before": {
+        "root_drv": "/nix/store/qzvnyknxd1rxbwxxa3ai20flhbncdwkz-bld001-hashcheck-1.0.0.drv",
+        "inspect_ms": 310.9,
+        "audit_ms": 55.23,
+        "total_drvs": 579,
+        "total_findings": 335,
+        "auto_fixable": 132,
+        "by_rule": {
+          "BLD001": 1,
+          "BLD002": 193,
+          "BLD003": 118,
+          "BLD005": 3,
+          "BLD006": 6,
+          "BLD007": 1,
+          "BLD008": 3,
+          "BLD009": 1,
+          "BLD010": 9
+        },
+        "root_findings": [
+          {
+            "rule_id": "BLD001",
+            "severity": "warning",
+            "drv_name": "bld001-hashcheck-1.0.0",
+            "fix_kind": "clean_source",
+            "evidence": "before_ws: artifacts=[README.md]",
+            "message": "Unfiltered source directory copied into derivation \"bld001-hashcheck-1.0.0\" (before_ws: artifacts=[README.md]) causes unnecessary cache invalidations"
+          }
+        ],
+        "local_traced": [
+          {
+            "rule_id": "BLD001",
+            "scope": "user",
+            "match_method": "meta.position",
+            "drv_name": "bld001-hashcheck-1.0.0",
+            "file": "before.nix",
+            "line": 5,
+            "fix_kind": "clean_source"
+          }
+        ],
+        "planned_patches": [
+          {
+            "file": "before.nix",
+            "scope": "user",
+            "fix_kinds": [
+              "clean_source"
+            ],
+            "parse_ok": true,
+            "idempotent": true,
+            "diff": "--- a//tmp/nixperf-case1-0o7q6_32/before_ws/before.nix\n+++ b//tmp/nixperf-case1-0o7q6_32/before_ws/before.nix\n@@ -3,7 +3,7 @@\n stdenv.mkDerivation {\n   pname = \"bld001-hashcheck\";\n   version = \"1.0.0\";\n-  src = ./.;\n+  src = lib.cleanSource ./.;\n   makeFlags = [ \"CC=${stdenv.cc.targetPrefix}cc\" ];\n   enableParallelBuilding = true;\n \n"
+          }
+        ]
+      },
+      "audit_after": {
+        "root_drv": "/nix/store/y6ffly4m35lsmhw094jszj7qnhzi4d8n-bld001-hashcheck-1.0.0.drv",
+        "inspect_ms": 308.81,
+        "audit_ms": 55.33,
+        "total_drvs": 579,
+        "total_findings": 334,
+        "auto_fixable": 131,
+        "by_rule": {
+          "BLD002": 193,
+          "BLD003": 118,
+          "BLD005": 3,
+          "BLD006": 6,
+          "BLD007": 1,
+          "BLD008": 3,
+          "BLD009": 1,
+          "BLD010": 9
+        },
+        "root_findings": [],
+        "local_traced": [],
+        "planned_patches": []
+      },
+      "drv_parity": {
+        "passed": true,
+        "name_match": true,
+        "outputs_match": true,
+        "system_match": true,
+        "input_srcs_removed": 1,
+        "input_srcs_added": 1
+      },
+      "cache_invalidation_test": {
+        "before_drv_initial": "/nix/store/qzvnyknxd1rxbwxxa3ai20flhbncdwkz-bld001-hashcheck-1.0.0.drv",
+        "before_drv_after_readme_edit": "/nix/store/dmqvm1yc2lz6vgiid34fn89i4xarliir-bld001-hashcheck-1.0.0.drv",
+        "before_drv_unchanged": false,
+        "clean_source_drv_initial": "/nix/store/cxmxy2q5wy63il0iaqyvy1v6jqxbjq7r-bld001-hashcheck-1.0.0.drv",
+        "clean_source_drv_after_readme_edit": "/nix/store/12s35w82icjkv9inb2h9qhslxx36p0g2-bld001-hashcheck-1.0.0.drv",
+        "clean_source_drv_unchanged_on_readme_edit": false,
+        "after_fileset_drv_initial": "/nix/store/y6ffly4m35lsmhw094jszj7qnhzi4d8n-bld001-hashcheck-1.0.0.drv",
+        "after_fileset_drv_after_readme_edit": "/nix/store/y6ffly4m35lsmhw094jszj7qnhzi4d8n-bld001-hashcheck-1.0.0.drv",
+        "after_fileset_drv_unchanged": true
+      },
+      "cold_build_before": {
+        "exit_code": 0,
+        "wall_time_ms": 1695.32,
+        "eval_time_ms": 106.19,
+        "build_phase_wall_ms": 213.67,
+        "critical_path_ms": 213.67,
+        "critical_path_source": "dag",
+        "total_drvs": 1,
+        "local_build_count": 1,
+        "cache_hit_count": 0,
+        "cache_hit_rate_pct": 0,
+        "event_count": 429,
+        "dag_loaded": true,
+        "dag_node_count": 579,
+        "phases": {
+          "buildPhase": {
+            "total_ms": 75.26,
+            "share_pct": 46.57,
+            "max_ms": 75.23,
+            "count": 2
+          },
+          "fixupPhase": {
+            "total_ms": 44.51,
+            "share_pct": 27.55,
+            "max_ms": 44.48,
+            "count": 2
+          },
+          "unpackPhase": {
+            "total_ms": 13.41,
+            "share_pct": 8.3,
+            "max_ms": 13.38,
+            "count": 2
+          },
+          "configurePhase": {
+            "total_ms": 9.98,
+            "share_pct": 6.18,
+            "max_ms": 9.95,
+            "count": 2
+          },
+          "installPhase": {
+            "total_ms": 7.04,
+            "share_pct": 4.36,
+            "max_ms": 7,
+            "count": 2
+          },
+          "updateAutotoolsGnuConfigScriptsPhase": {
+            "total_ms": 6.77,
+            "share_pct": 4.19,
+            "max_ms": 6.73,
+            "count": 2
+          },
+          "patchPhase": {
+            "total_ms": 4.62,
+            "share_pct": 2.86,
+            "max_ms": 4.59,
+            "count": 2
+          }
+        },
+        "anomalies": [
+          {
+            "code": "BRT004",
+            "severity": "medium",
+            "title": "Substituter / Network Bottleneck",
+            "evidence": "Substitutions and file transfers accounted for 67.9% of wall time (1150.4 ms / 1695.3 ms; 26.7 KiB downloaded across 0 cache hits)"
+          }
+        ]
+      },
+      "cold_build_after": {
+        "exit_code": 0,
+        "wall_time_ms": 560.4,
+        "eval_time_ms": 104.94,
+        "build_phase_wall_ms": 238.16,
+        "critical_path_ms": 238.16,
+        "critical_path_source": "dag",
+        "total_drvs": 1,
+        "local_build_count": 1,
+        "cache_hit_count": 0,
+        "cache_hit_rate_pct": 0,
+        "event_count": 384,
+        "dag_loaded": true,
+        "dag_node_count": 579,
+        "phases": {
+          "buildPhase": {
+            "total_ms": 91.78,
+            "share_pct": 52.11,
+            "max_ms": 91.75,
+            "count": 2
+          },
+          "fixupPhase": {
+            "total_ms": 44.35,
+            "share_pct": 25.18,
+            "max_ms": 44.32,
+            "count": 2
+          },
+          "unpackPhase": {
+            "total_ms": 12.95,
+            "share_pct": 7.35,
+            "max_ms": 12.92,
+            "count": 2
+          },
+          "configurePhase": {
+            "total_ms": 9.17,
+            "share_pct": 5.21,
+            "max_ms": 9.14,
+            "count": 2
+          },
+          "installPhase": {
+            "total_ms": 6.75,
+            "share_pct": 3.83,
+            "max_ms": 6.71,
+            "count": 2
+          },
+          "updateAutotoolsGnuConfigScriptsPhase": {
+            "total_ms": 5.71,
+            "share_pct": 3.24,
+            "max_ms": 5.67,
+            "count": 2
+          },
+          "patchPhase": {
+            "total_ms": 5.4,
+            "share_pct": 3.07,
+            "max_ms": 5.36,
+            "count": 2
+          }
+        },
+        "anomalies": [
+          {
+            "code": "BRT001",
+            "severity": "high",
+            "title": "Serial Critical-Path Bottleneck",
+            "evidence": "`bld001-hashcheck-1.0.0` consumed 42.5% of wall time (238.2 ms / 560.4 ms) while 95% of build slots sat idle (avg parallelism 1.00)"
+          }
+        ]
+      },
+      "offline_analyze_log_check": {
+        "exit_code": 0,
+        "wall_time_ms": 342.56,
+        "eval_time_ms": 105.28,
+        "build_phase_wall_ms": 223.33,
+        "critical_path_ms": 223.33,
+        "critical_path_source": "dag",
+        "total_drvs": 1,
+        "local_build_count": 1,
+        "cache_hit_count": 0,
+        "cache_hit_rate_pct": 0,
+        "event_count": 377,
+        "dag_loaded": true,
+        "dag_node_count": 579,
+        "phases": {
+          "buildPhase": {
+            "total_ms": 79.03,
+            "share_pct": 46.92,
+            "max_ms": 78.97,
+            "count": 2
+          },
+          "fixupPhase": {
+            "total_ms": 47.77,
+            "share_pct": 28.36,
+            "max_ms": 47.73,
+            "count": 2
+          },
+          "unpackPhase": {
+            "total_ms": 13.9,
+            "share_pct": 8.25,
+            "max_ms": 13.84,
+            "count": 2
+          },
+          "configurePhase": {
+            "total_ms": 10.39,
+            "share_pct": 6.17,
+            "max_ms": 10.35,
+            "count": 2
+          },
+          "installPhase": {
+            "total_ms": 6.82,
+            "share_pct": 4.05,
+            "max_ms": 6.77,
+            "count": 2
+          },
+          "updateAutotoolsGnuConfigScriptsPhase": {
+            "total_ms": 5.6,
+            "share_pct": 3.32,
+            "max_ms": 5.53,
+            "count": 2
+          },
+          "patchPhase": {
+            "total_ms": 4.9,
+            "share_pct": 2.91,
+            "max_ms": 4.87,
+            "count": 2
+          }
+        },
+        "anomalies": []
+      },
+      "post_readme_edit_before": {
+        "exit_code": 0,
+        "wall_time_ms": 1742.89,
+        "eval_time_ms": 107.59,
+        "build_phase_wall_ms": 225.03,
+        "critical_path_ms": 225.03,
+        "critical_path_source": "dag",
+        "total_drvs": 1,
+        "local_build_count": 1,
+        "cache_hit_count": 0,
+        "cache_hit_rate_pct": 0,
+        "event_count": 425,
+        "dag_loaded": true,
+        "dag_node_count": 579,
+        "phases": {
+          "buildPhase": {
+            "total_ms": 78.19,
+            "share_pct": 46.26,
+            "max_ms": 78.15,
+            "count": 2
+          },
+          "fixupPhase": {
+            "total_ms": 46.1,
+            "share_pct": 27.28,
+            "max_ms": 46.07,
+            "count": 2
+          },
+          "unpackPhase": {
+            "total_ms": 14.97,
+            "share_pct": 8.86,
+            "max_ms": 14.92,
+            "count": 2
+          },
+          "configurePhase": {
+            "total_ms": 11,
+            "share_pct": 6.51,
+            "max_ms": 10.96,
+            "count": 2
+          },
+          "installPhase": {
+            "total_ms": 6.89,
+            "share_pct": 4.07,
+            "max_ms": 6.85,
+            "count": 2
+          },
+          "patchPhase": {
+            "total_ms": 6.21,
+            "share_pct": 3.67,
+            "max_ms": 6.17,
+            "count": 2
+          },
+          "updateAutotoolsGnuConfigScriptsPhase": {
+            "total_ms": 5.66,
+            "share_pct": 3.35,
+            "max_ms": 5.62,
+            "count": 2
+          }
+        },
+        "anomalies": [
+          {
+            "code": "BRT004",
+            "severity": "medium",
+            "title": "Substituter / Network Bottleneck",
+            "evidence": "Substitutions and file transfers accounted for 67.3% of wall time (1172.2 ms / 1742.9 ms; 26.7 KiB downloaded across 0 cache hits)"
+          }
+        ]
+      },
+      "post_readme_edit_after": {
+        "exit_code": 0,
+        "wall_time_ms": 245.85,
+        "eval_time_ms": 109.12,
+        "build_phase_wall_ms": 0,
+        "critical_path_ms": 0,
+        "critical_path_source": "timeline",
+        "total_drvs": 0,
+        "local_build_count": 0,
+        "cache_hit_count": 0,
+        "cache_hit_rate_pct": 0,
+        "event_count": 339,
+        "dag_loaded": false,
+        "dag_node_count": 0,
+        "phases": {},
+        "anomalies": []
+      },
+      "compare_post_readme_edit": {
+        "verdict": "improved",
+        "before_wall_time_ms": 1742.89,
+        "after_wall_time_ms": 245.85,
+        "wall_time_delta_ms": -1497.04,
+        "wall_time_delta_pct": -85.89,
+        "before_critical_path_ms": 225.03,
+        "after_critical_path_ms": 0,
+        "critical_path_delta_ms": -225.03,
+        "critical_path_delta_pct": -100,
+        "local_build_count_delta": -1,
+        "cache_hit_count_delta": 0,
+        "phase_deltas": [
+          {
+            "phase": "buildPhase",
+            "before_ms": 78.19,
+            "after_ms": 0,
+            "delta_ms": -78.19,
+            "delta_pct": -100
+          },
+          {
+            "phase": "fixupPhase",
+            "before_ms": 46.1,
+            "after_ms": 0,
+            "delta_ms": -46.1,
+            "delta_pct": -100
+          },
+          {
+            "phase": "unpackPhase",
+            "before_ms": 14.97,
+            "after_ms": 0,
+            "delta_ms": -14.97,
+            "delta_pct": -100
+          },
+          {
+            "phase": "configurePhase",
+            "before_ms": 11,
+            "after_ms": 0,
+            "delta_ms": -11,
+            "delta_pct": -100
+          },
+          {
+            "phase": "installPhase",
+            "before_ms": 6.89,
+            "after_ms": 0,
+            "delta_ms": -6.89,
+            "delta_pct": -100
+          },
+          {
+            "phase": "patchPhase",
+            "before_ms": 6.21,
+            "after_ms": 0,
+            "delta_ms": -6.21,
+            "delta_pct": -100
+          },
+          {
+            "phase": "updateAutotoolsGnuConfigScriptsPhase",
+            "before_ms": 5.66,
+            "after_ms": 0,
+            "delta_ms": -5.66,
+            "delta_pct": -100
+          }
+        ]
+      },
+      "output_parity": {
+        "before_sha256": "ba02cb1b437da89bace2b5da8606f5f1839770c6d56120e2c74a1ff9f93ece29",
+        "after_sha256": "ba02cb1b437da89bace2b5da8606f5f1839770c6d56120e2c74a1ff9f93ece29",
+        "post_edit_before_sha256": "ba02cb1b437da89bace2b5da8606f5f1839770c6d56120e2c74a1ff9f93ece29",
+        "post_edit_after_sha256": "ba02cb1b437da89bace2b5da8606f5f1839770c6d56120e2c74a1ff9f93ece29",
+        "byte_for_byte_identical": true,
+        "before_stdout": "hashcheck=edf80ef21fad8cf5",
+        "after_stdout": "hashcheck=edf80ef21fad8cf5",
+        "stdout_identical": true
+      }
+    },
+    "case2_bld005_parallel_build": {
+      "rule": "BLD005",
+      "title": "Missing enableParallelBuilding = true on 20-TU C Project",
+      "translation_units": 20,
+      "host_cores": 20,
+      "runs": 3,
+      "audit_before": {
+        "root_drv": "/nix/store/8cvgkchr48ayb84kgj2p4yz6xr7hpqcs-bld005-parallel-bench-1.0.0.drv",
+        "inspect_ms": 314.39,
+        "audit_ms": 52.99,
+        "total_drvs": 579,
+        "total_findings": 335,
+        "auto_fixable": 132,
+        "by_rule": {
+          "BLD002": 193,
+          "BLD003": 118,
+          "BLD005": 4,
+          "BLD006": 6,
+          "BLD007": 1,
+          "BLD008": 3,
+          "BLD009": 1,
+          "BLD010": 9
+        },
+        "root_findings": [
+          {
+            "rule_id": "BLD005",
+            "severity": "warning",
+            "drv_name": "bld005-parallel-bench-1.0.0",
+            "fix_kind": "enable_parallel_building",
+            "evidence": "build_system=make, enableParallelBuilding=unset",
+            "message": "Derivation \"bld005-parallel-bench-1.0.0\" uses make with enableParallelBuilding unset, forcing single-core builds"
+          }
+        ],
+        "local_traced": [
+          {
+            "rule_id": "BLD005",
+            "scope": "user",
+            "match_method": "meta.position",
+            "drv_name": "bld005-parallel-bench-1.0.0",
+            "file": "before.nix",
+            "line": 5,
+            "fix_kind": "enable_parallel_building"
+          }
+        ],
+        "planned_patches": [
+          {
+            "file": "before.nix",
+            "scope": "user",
+            "fix_kinds": [
+              "enable_parallel_building"
+            ],
+            "parse_ok": true,
+            "idempotent": true,
+            "diff": "--- a//tmp/nixperf-case2-myqw6f_p/before_ws/before.nix\n+++ b//tmp/nixperf-case2-myqw6f_p/before_ws/before.nix\n@@ -18,4 +18,5 @@\n     install -m755 parallel-bench $out/bin/parallel-bench\n     runHook postInstall\n   '';\n+  enableParallelBuilding = true;\n }\n"
+          }
+        ]
+      },
+      "audit_after": {
+        "root_drv": "/nix/store/609b1235d5lnl0ds5ia0p6acsdc1snfc-bld005-parallel-bench-1.0.0.drv",
+        "inspect_ms": 303.28,
+        "audit_ms": 55.14,
+        "total_drvs": 579,
+        "total_findings": 334,
+        "auto_fixable": 131,
+        "by_rule": {
+          "BLD002": 193,
+          "BLD003": 118,
+          "BLD005": 3,
+          "BLD006": 6,
+          "BLD007": 1,
+          "BLD008": 3,
+          "BLD009": 1,
+          "BLD010": 9
+        },
+        "root_findings": [],
+        "local_traced": [],
+        "planned_patches": []
+      },
+      "drv_parity": {
+        "passed": true,
+        "name_match": true,
+        "outputs_match": true,
+        "system_match": true,
+        "env_added": [
+          {
+            "key": "enableParallelBuilding",
+            "after": "1"
+          },
+          {
+            "key": "enableParallelChecking",
+            "after": "1"
+          },
+          {
+            "key": "enableParallelInstalling",
+            "after": "1"
+          }
+        ],
+        "env_removed": []
+      },
+      "before_wall_runs_ms": [
+        9563.9,
+        9585.51,
+        9641.85
+      ],
+      "after_wall_runs_ms": [
+        2019.07,
+        2434.05,
+        2605.91
+      ],
+      "before_buildphase_runs_ms": [
+        9155.4,
+        9159.23,
+        9235.19
+      ],
+      "after_buildphase_runs_ms": [
+        1610.69,
+        2033.04,
+        2194.04
+      ],
+      "wall_speedup_x": 3.94,
+      "buildphase_speedup_x": 4.51,
+      "median_before": {
+        "exit_code": 0,
+        "wall_time_ms": 9585.51,
+        "eval_time_ms": 116.09,
+        "build_phase_wall_ms": 9304.52,
+        "critical_path_ms": 9304.52,
+        "critical_path_source": "dag",
+        "total_drvs": 1,
+        "local_build_count": 1,
+        "cache_hit_count": 0,
+        "cache_hit_rate_pct": 0,
+        "event_count": 416,
+        "dag_loaded": true,
+        "dag_node_count": 579,
+        "phases": {
+          "buildPhase": {
+            "total_ms": 9159.23,
+            "share_pct": 99.02,
+            "max_ms": 9159.17,
+            "count": 2
+          },
+          "fixupPhase": {
+            "total_ms": 48.42,
+            "share_pct": 0.52,
+            "max_ms": 48.37,
+            "count": 2
+          },
+          "unpackPhase": {
+            "total_ms": 16.39,
+            "share_pct": 0.18,
+            "max_ms": 16.34,
+            "count": 2
+          },
+          "configurePhase": {
+            "total_ms": 9.58,
+            "share_pct": 0.1,
+            "max_ms": 9.54,
+            "count": 2
+          },
+          "installPhase": {
+            "total_ms": 6.37,
+            "share_pct": 0.07,
+            "max_ms": 6.33,
+            "count": 2
+          },
+          "updateAutotoolsGnuConfigScriptsPhase": {
+            "total_ms": 5.58,
+            "share_pct": 0.06,
+            "max_ms": 5.53,
+            "count": 2
+          },
+          "patchPhase": {
+            "total_ms": 4.67,
+            "share_pct": 0.05,
+            "max_ms": 4.64,
+            "count": 2
+          }
+        },
+        "anomalies": [
+          {
+            "code": "BRT001",
+            "severity": "high",
+            "title": "Serial Critical-Path Bottleneck",
+            "evidence": "`bld005-parallel-bench-1.0.0` consumed 97.1% of wall time (9304.5 ms / 9585.5 ms) while 95% of build slots sat idle (avg parallelism 1.00)"
+          }
+        ]
+      },
+      "median_after": {
+        "exit_code": 0,
+        "wall_time_ms": 2434.05,
+        "eval_time_ms": 100.18,
+        "build_phase_wall_ms": 2176.06,
+        "critical_path_ms": 2176.06,
+        "critical_path_source": "dag",
+        "total_drvs": 1,
+        "local_build_count": 1,
+        "cache_hit_count": 0,
+        "cache_hit_rate_pct": 0,
+        "event_count": 398,
+        "dag_loaded": true,
+        "dag_node_count": 579,
+        "phases": {
+          "buildPhase": {
+            "total_ms": 2033.04,
+            "share_pct": 95.87,
+            "max_ms": 2033.01,
+            "count": 2
+          },
+          "fixupPhase": {
+            "total_ms": 46.99,
+            "share_pct": 2.22,
+            "max_ms": 46.96,
+            "count": 2
+          },
+          "unpackPhase": {
+            "total_ms": 14.26,
+            "share_pct": 0.67,
+            "max_ms": 14.19,
+            "count": 2
+          },
+          "configurePhase": {
+            "total_ms": 10.17,
+            "share_pct": 0.48,
+            "max_ms": 10.15,
+            "count": 2
+          },
+          "installPhase": {
+            "total_ms": 6.29,
+            "share_pct": 0.3,
+            "max_ms": 6.25,
+            "count": 2
+          },
+          "updateAutotoolsGnuConfigScriptsPhase": {
+            "total_ms": 5.15,
+            "share_pct": 0.24,
+            "max_ms": 5.12,
+            "count": 2
+          },
+          "patchPhase": {
+            "total_ms": 4.65,
+            "share_pct": 0.22,
+            "max_ms": 4.61,
+            "count": 2
+          }
+        },
+        "anomalies": [
+          {
+            "code": "BRT001",
+            "severity": "high",
+            "title": "Serial Critical-Path Bottleneck",
+            "evidence": "`bld005-parallel-bench-1.0.0` consumed 89.4% of wall time (2176.1 ms / 2434.1 ms) while 95% of build slots sat idle (avg parallelism 1.00)"
+          }
+        ]
+      },
+      "compare_median": {
+        "verdict": "improved",
+        "before_wall_time_ms": 9585.51,
+        "after_wall_time_ms": 2434.05,
+        "wall_time_delta_ms": -7151.46,
+        "wall_time_delta_pct": -74.61,
+        "before_critical_path_ms": 9304.52,
+        "after_critical_path_ms": 2176.06,
+        "critical_path_delta_ms": -7128.46,
+        "critical_path_delta_pct": -76.61,
+        "local_build_count_delta": 0,
+        "cache_hit_count_delta": 0,
+        "phase_deltas": [
+          {
+            "phase": "buildPhase",
+            "before_ms": 9159.23,
+            "after_ms": 2033.04,
+            "delta_ms": -7126.19,
+            "delta_pct": -77.8
+          },
+          {
+            "phase": "unpackPhase",
+            "before_ms": 16.39,
+            "after_ms": 14.26,
+            "delta_ms": -2.13,
+            "delta_pct": -13
+          },
+          {
+            "phase": "fixupPhase",
+            "before_ms": 48.42,
+            "after_ms": 46.99,
+            "delta_ms": -1.43,
+            "delta_pct": -2.95
+          },
+          {
+            "phase": "configurePhase",
+            "before_ms": 9.58,
+            "after_ms": 10.17,
+            "delta_ms": 0.59,
+            "delta_pct": 6.16
+          },
+          {
+            "phase": "updateAutotoolsGnuConfigScriptsPhase",
+            "before_ms": 5.58,
+            "after_ms": 5.15,
+            "delta_ms": -0.43,
+            "delta_pct": -7.71
+          },
+          {
+            "phase": "installPhase",
+            "before_ms": 6.37,
+            "after_ms": 6.29,
+            "delta_ms": -0.08,
+            "delta_pct": -1.26
+          },
+          {
+            "phase": "patchPhase",
+            "before_ms": 4.67,
+            "after_ms": 4.65,
+            "delta_ms": -0.02,
+            "delta_pct": -0.43
+          }
+        ]
+      },
+      "output_parity": {
+        "before_sha256": "894f2122c4337254ae2be84a1e5b95fcf5551c900b1e6e2203192cfc71acb355",
+        "after_sha256": "894f2122c4337254ae2be84a1e5b95fcf5551c900b1e6e2203192cfc71acb355",
+        "byte_for_byte_identical": true,
+        "before_stdout": "parallel-bench=22686b1c27294ff2",
+        "after_stdout": "parallel-bench=22686b1c27294ff2",
+        "stdout_identical": true
+      }
+    },
+    "case3_bld006_stdenv_nocc": {
+      "rule": "BLD006",
+      "title": "Unnecessary Full stdenv -> stdenvNoCC on Script & Asset Package",
+      "runs": 3,
+      "audit_before": {
+        "root_drv": "/nix/store/h7k2v3h5r653fai5q1w1pjadqs5svwvs-bld006-asset-bundle-1.0.0.drv",
+        "inspect_ms": 308.56,
+        "audit_ms": 53.04,
+        "total_drvs": 579,
+        "total_findings": 335,
+        "auto_fixable": 132,
+        "by_rule": {
+          "BLD002": 193,
+          "BLD003": 118,
+          "BLD005": 3,
+          "BLD006": 7,
+          "BLD007": 1,
+          "BLD008": 3,
+          "BLD009": 1,
+          "BLD010": 9
+        },
+        "root_findings": [
+          {
+            "rule_id": "BLD006",
+            "severity": "warning",
+            "drv_name": "bld006-asset-bundle-1.0.0",
+            "fix_kind": "stdenv_nocc",
+            "evidence": "dontBuild=1, stdenv=stdenv-linux",
+            "message": "Derivation \"bld006-asset-bundle-1.0.0\" pulls full C/C++ stdenv despite dontBuild = true and no compiler usage"
+          }
+        ],
+        "local_traced": [
+          {
+            "rule_id": "BLD006",
+            "scope": "user",
+            "match_method": "meta.position",
+            "drv_name": "bld006-asset-bundle-1.0.0",
+            "file": "before.nix",
+            "line": 5,
+            "fix_kind": "stdenv_nocc"
+          }
+        ],
+        "planned_patches": [
+          {
+            "file": "before.nix",
+            "scope": "user",
+            "fix_kinds": [
+              "stdenv_nocc"
+            ],
+            "parse_ok": true,
+            "idempotent": true,
+            "diff": "--- a//tmp/nixperf-case3-x3vzz9zr/before_ws/before.nix\n+++ b//tmp/nixperf-case3-x3vzz9zr/before_ws/before.nix\n@@ -1,6 +1,6 @@\n-{ stdenv, lib }:\n-\n-stdenv.mkDerivation {\n+{ stdenv, stdenvNoCC, lib }:\n+\n+stdenvNoCC.mkDerivation {\n   pname = \"bld006-asset-bundle\";\n   version = \"1.0.0\";\n   src = lib.fileset.toSource {\n"
+          }
+        ]
+      },
+      "audit_after": {
+        "root_drv": "/nix/store/ikpqyyzxh2iv55cvaxs25znnssabvi5q-bld006-asset-bundle-1.0.0.drv",
+        "inspect_ms": 318.42,
+        "audit_ms": 63.88,
+        "total_drvs": 579,
+        "total_findings": 334,
+        "auto_fixable": 131,
+        "by_rule": {
+          "BLD002": 193,
+          "BLD003": 118,
+          "BLD005": 3,
+          "BLD006": 6,
+          "BLD007": 1,
+          "BLD008": 3,
+          "BLD009": 1,
+          "BLD010": 9
+        },
+        "root_findings": [],
+        "local_traced": [],
+        "planned_patches": []
+      },
+      "drv_parity": {
+        "passed": true,
+        "name_match": true,
+        "outputs_match": true,
+        "system_match": true,
+        "input_drvs_removed": [
+          "5h52m0smx4wmlqidfqymb5xlpj5yrvqd-stdenv-linux.drv"
+        ],
+        "input_drvs_added": [
+          "8zy5xvcncihy3jdkaq376r8bh32h37lx-stdenv-linux-no-cc.drv"
+        ]
+      },
+      "closure_comparison": {
+        "before_total_drvs": 579,
+        "after_total_drvs": 579,
+        "drvs_removed": 0,
+        "drvs_reduction_pct": 0.0,
+        "stdenv_full_store_paths": 59,
+        "stdenv_nocc_store_paths": 46,
+        "stdenv_full_closure_bytes": 432473640,
+        "stdenv_nocc_closure_bytes": 82774008,
+        "stdenv_full_closure_mib": 412.44,
+        "stdenv_nocc_closure_mib": 78.94,
+        "stdenv_closure_saved_mib": 333.5,
+        "stdenv_closure_reduction_pct": 80.86,
+        "dropped_store_paths": [
+          "binutils-2.46",
+          "binutils-2.46-lib",
+          "binutils-wrapper-2.46",
+          "expand-response-params",
+          "gcc-16.2.0",
+          "gcc-wrapper-16.2.0",
+          "glibc-2.44-57-bin",
+          "glibc-2.44-57-dev",
+          "gmp-6.3.0",
+          "isl-0.20",
+          "libmpc-1.4.1",
+          "linux-headers-7.3",
+          "mpfr-4.2.2"
+        ]
+      },
+      "before_wall_runs_ms": [
+        413.56,
+        421.71,
+        423.24
+      ],
+      "after_wall_runs_ms": [
+        377.73,
+        382.17,
+        383.72
+      ],
+      "median_before": {
+        "exit_code": 0,
+        "wall_time_ms": 421.71,
+        "eval_time_ms": 109.83,
+        "build_phase_wall_ms": 140.78,
+        "critical_path_ms": 140.78,
+        "critical_path_source": "dag",
+        "total_drvs": 1,
+        "local_build_count": 1,
+        "cache_hit_count": 0,
+        "cache_hit_rate_pct": 0,
+        "event_count": 352,
+        "dag_loaded": true,
+        "dag_node_count": 579,
+        "phases": {
+          "fixupPhase": {
+            "total_ms": 51.37,
+            "share_pct": 60.54,
+            "max_ms": 51.33,
+            "count": 2
+          },
+          "unpackPhase": {
+            "total_ms": 13.32,
+            "share_pct": 15.7,
+            "max_ms": 13.25,
+            "count": 2
+          },
+          "installPhase": {
+            "total_ms": 8.29,
+            "share_pct": 9.77,
+            "max_ms": 8.25,
+            "count": 2
+          },
+          "updateAutotoolsGnuConfigScriptsPhase": {
+            "total_ms": 7.13,
+            "share_pct": 8.41,
+            "max_ms": 7.1,
+            "count": 2
+          },
+          "patchPhase": {
+            "total_ms": 4.73,
+            "share_pct": 5.58,
+            "max_ms": 4.71,
+            "count": 2
+          }
+        },
+        "anomalies": []
+      },
+      "median_after": {
+        "exit_code": 0,
+        "wall_time_ms": 382.17,
+        "eval_time_ms": 106.77,
+        "build_phase_wall_ms": 107.28,
+        "critical_path_ms": 107.28,
+        "critical_path_source": "dag",
+        "total_drvs": 1,
+        "local_build_count": 1,
+        "cache_hit_count": 0,
+        "cache_hit_rate_pct": 0,
+        "event_count": 377,
+        "dag_loaded": true,
+        "dag_node_count": 579,
+        "phases": {
+          "fixupPhase": {
+            "total_ms": 45.76,
+            "share_pct": 57.68,
+            "max_ms": 45.72,
+            "count": 2
+          },
+          "unpackPhase": {
+            "total_ms": 14.52,
+            "share_pct": 18.31,
+            "max_ms": 14.47,
+            "count": 2
+          },
+          "installPhase": {
+            "total_ms": 8.58,
+            "share_pct": 10.82,
+            "max_ms": 8.56,
+            "count": 2
+          },
+          "updateAutotoolsGnuConfigScriptsPhase": {
+            "total_ms": 5.72,
+            "share_pct": 7.21,
+            "max_ms": 5.69,
+            "count": 2
+          },
+          "patchPhase": {
+            "total_ms": 4.75,
+            "share_pct": 5.99,
+            "max_ms": 4.72,
+            "count": 2
+          }
+        },
+        "anomalies": []
+      },
+      "compare_median": {
+        "verdict": "improved",
+        "before_wall_time_ms": 421.71,
+        "after_wall_time_ms": 382.17,
+        "wall_time_delta_ms": -39.54,
+        "wall_time_delta_pct": -9.38,
+        "before_critical_path_ms": 140.78,
+        "after_critical_path_ms": 107.28,
+        "critical_path_delta_ms": -33.5,
+        "critical_path_delta_pct": -23.8,
+        "local_build_count_delta": 0,
+        "cache_hit_count_delta": 0,
+        "phase_deltas": [
+          {
+            "phase": "fixupPhase",
+            "before_ms": 51.37,
+            "after_ms": 45.76,
+            "delta_ms": -5.61,
+            "delta_pct": -10.92
+          },
+          {
+            "phase": "updateAutotoolsGnuConfigScriptsPhase",
+            "before_ms": 7.13,
+            "after_ms": 5.72,
+            "delta_ms": -1.41,
+            "delta_pct": -19.78
+          },
+          {
+            "phase": "unpackPhase",
+            "before_ms": 13.32,
+            "after_ms": 14.52,
+            "delta_ms": 1.2,
+            "delta_pct": 9.01
+          },
+          {
+            "phase": "installPhase",
+            "before_ms": 8.29,
+            "after_ms": 8.58,
+            "delta_ms": 0.29,
+            "delta_pct": 3.5
+          },
+          {
+            "phase": "patchPhase",
+            "before_ms": 4.73,
+            "after_ms": 4.75,
+            "delta_ms": 0.02,
+            "delta_pct": 0.42
+          }
+        ]
+      },
+      "output_parity": {
+        "before_sha256": "bbea818902949bbfca5407da36ae3e665bcd72266fc6948ce3adf1e8a3803254",
+        "after_sha256": "bbea818902949bbfca5407da36ae3e665bcd72266fc6948ce3adf1e8a3803254",
+        "file_count": 3,
+        "byte_for_byte_identical": true,
+        "before_stdout": "bundle=bld006-asset-bundle\nschema=128\npolicy=5",
+        "after_stdout": "bundle=bld006-asset-bundle\nschema=128\npolicy=5",
+        "stdout_identical": true
+      }
+    }
+  }
+}

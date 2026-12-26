@@ -1,0 +1,5 @@
+[bundle]
+name = "bld006-asset-bundle"
+mode = "readonly"
+parallel_safe = true
+require_compiler = false

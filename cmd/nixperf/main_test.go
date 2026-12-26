@@ -1032,3 +1032,247 @@ in
 		}
 	}
 }
+
+func TestCLIWave13BuildCommands(t *testing.T) {
+	// 1. Help & top-level usage include `build` under Core Workflow with 3 clean sections.
+	code, helpOut := captureStdout(t, func() int {
+		return run([]string{"--help"})
+	})
+	if code != 0 {
+		t.Fatalf("--help exited %d", code)
+	}
+	for _, want := range []string{"Core Workflow:", "Inspect & Fix:", "Editor, Agent & Reference:", "  build "} {
+		if !strings.Contains(helpOut, want) {
+			t.Fatalf("expected %q in --help:\n%s", want, helpOut)
+		}
+	}
+	if code := run([]string{"help", "build"}); code != 0 {
+		t.Fatalf("help build exited %d, want 0", code)
+	}
+	if code := run([]string{"build", "-h"}); code != 0 {
+		t.Fatalf("build -h exited %d, want 0", code)
+	}
+	// Missing target and invalid flags exit 2.
+	for _, bad := range [][]string{
+		{"build"},
+		{"build", "-plan-only"},
+		{"build", "-evaluator", "bogus", "-plan-only", "-expr", "1"},
+		{"build", "-top", "0", "-from-log", "nope.log"},
+		{"build", "-format", "xml", "-from-log", "nope.log"},
+	} {
+		if code := run(bad); code != 2 {
+			t.Fatalf("expected exit 2 for %v, got %d", bad, code)
+		}
+	}
+
+	tmp := t.TempDir()
+
+	// 2. `nixperf build -from-log` across all 4 formats: llm, json, html, trace.
+	log1Path := filepath.Join(tmp, "build1.log")
+	log1 := strings.Join([]string{
+		`@nix {"action":"start","id":1,"type":102,"text":"realising","timestamp":1700000000.0}`,
+		`@nix {"action":"start","id":2,"parent":1,"type":105,"fields":["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-libfoo-1.0.drv","",1,1],"timestamp":1700000000.1}`,
+		`@nix {"action":"result","id":2,"type":104,"fields":["configurePhase"],"timestamp":1700000000.2}`,
+		`@nix {"action":"result","id":2,"type":104,"fields":["buildPhase"],"timestamp":1700000002.2}`,
+		`@nix {"action":"result","id":2,"type":104,"fields":["installPhase"],"timestamp":1700000008.2}`,
+		`@nix {"action":"stop","id":2,"timestamp":1700000008.6}`,
+		`@nix {"action":"start","id":3,"parent":1,"type":108,"fields":["/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-zlib-1.3","https://cache.nixos.org"],"timestamp":1700000000.1}`,
+		`@nix {"action":"stop","id":3,"timestamp":1700000000.5}`,
+		`@nix {"action":"stop","id":1,"timestamp":1700000008.7}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(log1Path, []byte(log1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	code, llmOut := captureStdout(t, func() int {
+		return run([]string{"build", "-from-log", log1Path, "-max-jobs", "4", "-format", "llm"})
+	})
+	if code != 0 || !strings.Contains(llmOut, "libfoo-1.0") || !strings.Contains(llmOut, "Weighted Critical Path") {
+		t.Fatalf("build -from-log llm failed: code=%d\n%s", code, llmOut)
+	}
+
+	beforeJSONPath := filepath.Join(tmp, "before-build.json")
+	if code := run([]string{"build", "-from-log", log1Path, "-max-jobs", "4", "-format", "json", "-out", beforeJSONPath}); code != 0 {
+		t.Fatalf("build -from-log json exited %d", code)
+	}
+	beforeRaw, err := os.ReadFile(beforeJSONPath)
+	if err != nil {
+		t.Fatalf("read before-build.json: %v", err)
+	}
+	var buildObj map[string]any
+	if err := json.Unmarshal(beforeRaw, &buildObj); err != nil {
+		t.Fatalf("invalid build json: %v", err)
+	}
+	if buildObj["total_drvs"] == nil || buildObj["critical_path"] == nil {
+		t.Fatalf("build json missing expected keys: %s", string(beforeRaw))
+	}
+
+	htmlOutPath := filepath.Join(tmp, "build.html")
+	if code := run([]string{"build", "-from-log", log1Path, "-format", "html", "-out", htmlOutPath}); code != 0 {
+		t.Fatalf("build -from-log html exited %d", code)
+	}
+	htmlBytes, err := os.ReadFile(htmlOutPath)
+	if err != nil || !strings.Contains(string(htmlBytes), "<!DOCTYPE html>") || !strings.Contains(string(htmlBytes), "libfoo-1.0") {
+		t.Fatalf("build -from-log html invalid: err=%v len=%d", err, len(htmlBytes))
+	}
+
+	traceOutPath := filepath.Join(tmp, "build.trace.json")
+	if code := run([]string{"build", "-from-log", log1Path, "-format", "trace", "-out", traceOutPath}); code != 0 {
+		t.Fatalf("build -from-log trace exited %d", code)
+	}
+	traceBytes, err := os.ReadFile(traceOutPath)
+	if err != nil {
+		t.Fatalf("read trace: %v", err)
+	}
+	var traceObj struct {
+		TraceEvents []map[string]any `json:"traceEvents"`
+	}
+	if err := json.Unmarshal(traceBytes, &traceObj); err != nil || len(traceObj.TraceEvents) == 0 {
+		t.Fatalf("invalid chrome trace output: err=%v events=%d", err, len(traceObj.TraceEvents))
+	}
+
+	// 3. `nixperf compare` auto-detects two BuildProfile JSONs (llm, json, and regression gate).
+	log2Path := filepath.Join(tmp, "build2.log")
+	log2 := strings.Join([]string{
+		`@nix {"action":"start","id":1,"type":102,"text":"realising","timestamp":1700000000.0}`,
+		`@nix {"action":"start","id":2,"parent":1,"type":105,"fields":["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-libfoo-1.0.drv","",1,1],"timestamp":1700000000.1}`,
+		`@nix {"action":"result","id":2,"type":104,"fields":["configurePhase"],"timestamp":1700000000.2}`,
+		`@nix {"action":"result","id":2,"type":104,"fields":["buildPhase"],"timestamp":1700000001.2}`,
+		`@nix {"action":"result","id":2,"type":104,"fields":["installPhase"],"timestamp":1700000003.2}`,
+		`@nix {"action":"stop","id":2,"timestamp":1700000003.5}`,
+		`@nix {"action":"start","id":3,"parent":1,"type":108,"fields":["/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-zlib-1.3","https://cache.nixos.org"],"timestamp":1700000000.1}`,
+		`@nix {"action":"stop","id":3,"timestamp":1700000000.4}`,
+		`@nix {"action":"stop","id":1,"timestamp":1700000003.6}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(log2Path, []byte(log2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	afterJSONPath := filepath.Join(tmp, "after-build.json")
+	if code := run([]string{"build", "-from-log", log2Path, "-format", "json", "-out", afterJSONPath}); code != 0 {
+		t.Fatalf("build -from-log log2 json exited %d", code)
+	}
+
+	code, diffLLM := captureStdout(t, func() int {
+		return run([]string{"compare", beforeJSONPath, afterJSONPath})
+	})
+	if code != 0 || !strings.Contains(diffLLM, "IMPROVED") || !strings.Contains(diffLLM, "libfoo-1.0") {
+		t.Fatalf("compare build profiles llm failed: code=%d\n%s", code, diffLLM)
+	}
+
+	code, diffJSON := captureStdout(t, func() int {
+		return run([]string{"compare", "-format", "json", beforeJSONPath, afterJSONPath})
+	})
+	if code != 0 {
+		t.Fatalf("compare build profiles json failed: code=%d\n%s", code, diffJSON)
+	}
+	var diffObj map[string]any
+	if err := json.Unmarshal([]byte(diffJSON), &diffObj); err != nil {
+		t.Fatalf("compare build diff json invalid: %v\n%s", err, diffJSON)
+	}
+	if diffObj["verdict"] != "improved" {
+		t.Fatalf("expected verdict=improved, got %v", diffObj["verdict"])
+	}
+
+	// Reversed comparison (faster -> slower) should trip -max-time-regression 10 with exit 1.
+	code, _ = captureStdout(t, func() int {
+		return run([]string{"compare", "-max-time-regression", "10", afterJSONPath, beforeJSONPath})
+	})
+	if code != 1 {
+		t.Fatalf("expected compare build regression gate exit 1, got %d", code)
+	}
+
+	// 4. `nixperf closure -audit` on offline .drv fixture (llm & json).
+	drvPath := filepath.Join(tmp, "cccccccccccccccccccccccccccccccc-serial-app-1.0.drv")
+	drvContent := `Derive([("out","/nix/store/11111111111111111111111111111111-serial-app-1.0","","")],[],["/nix/store/44444444444444444444444444444444-src"],"x86_64-linux","/bin/sh",["-c","make"],[("buildPhase","make"),("name","serial-app-1.0"),("nativeBuildInputs","/nix/store/55555555555555555555555555555555-gnumake-4.4"),("pname","serial-app"),("stdenv","/nix/store/66666666666666666666666666666666-stdenv-linux")])`
+	if err := os.WriteFile(drvPath, []byte(drvContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	code, closureAuditLLM := captureStdout(t, func() int {
+		return run([]string{"closure", "-audit", "-drv", drvPath, "-format", "llm"})
+	})
+	if code != 0 || !strings.Contains(closureAuditLLM, "BLD005") {
+		t.Fatalf("closure -audit llm missing BLD005: code=%d\n%s", code, closureAuditLLM)
+	}
+
+	code, closureAuditJSON := captureStdout(t, func() int {
+		return run([]string{"closure", "-audit", "-drv", drvPath, "-format", "json"})
+	})
+	if code != 0 {
+		t.Fatalf("closure -audit json exited %d\n%s", code, closureAuditJSON)
+	}
+	var caObj struct {
+		Summary   map[string]any `json:"summary"`
+		PlanAudit struct {
+			TotalFindings int            `json:"total_findings"`
+			ByRule        map[string]int `json:"by_rule"`
+		} `json:"plan_audit"`
+	}
+	if err := json.Unmarshal([]byte(closureAuditJSON), &caObj); err != nil {
+		t.Fatalf("closure -audit json invalid: %v\n%s", err, closureAuditJSON)
+	}
+	if caObj.Summary == nil || caObj.PlanAudit.TotalFindings == 0 || caObj.PlanAudit.ByRule["BLD005"] == 0 {
+		t.Fatalf("closure -audit json missing summary or BLD005: %+v", caObj)
+	}
+
+	// 5. LookPath-guarded live `nixperf build -plan-only -fix-dry-run` (pure offline derivation).
+	if _, err := exec.LookPath("nix-instantiate"); err == nil {
+		liveDir := t.TempDir()
+		liveNix := filepath.Join(liveDir, "default.nix")
+		liveSrc := `let
+  stdenv = {
+    mkDerivation = args: derivation {
+      name = "${args.pname}-${args.version}";
+      pname = args.pname;
+      version = args.version;
+      system = builtins.currentSystem;
+      builder = "/bin/sh";
+      args = [ "-c" "echo ok > $out" ];
+      nativeBuildInputs = args.nativeBuildInputs or "";
+      buildPhase = args.buildPhase or "make";
+    };
+  };
+in
+stdenv.mkDerivation {
+  pname = "live-cli-app";
+  version = "1.0";
+  nativeBuildInputs = "/nix/store/55555555555555555555555555555555-gnumake-4.4";
+  buildPhase = "make";
+}
+`
+		if err := os.WriteFile(liveNix, []byte(liveSrc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		code, planLLM := captureStdout(t, func() int {
+			return run([]string{"build", "-plan-only", "-fix-dry-run", "-verify", "-workspace", liveDir, "-file", liveNix, "-format", "llm"})
+		})
+		if code != 0 {
+			t.Fatalf("live build -plan-only -fix-dry-run llm exited %d\n%s", code, planLLM)
+		}
+		for _, want := range []string{"BLD005", "enableParallelBuilding = true;", "PASS"} {
+			if !strings.Contains(planLLM, want) {
+				t.Fatalf("live build -plan-only llm missing %q:\n%s", want, planLLM)
+			}
+		}
+
+		code, planJSON := captureStdout(t, func() int {
+			return run([]string{"build", "-plan-only", "-fix-dry-run", "-workspace", liveDir, "-file", liveNix, "-format", "json"})
+		})
+		if code != 0 {
+			t.Fatalf("live build -plan-only -fix-dry-run json exited %d\n%s", code, planJSON)
+		}
+		var planObj map[string]any
+		if err := json.Unmarshal([]byte(planJSON), &planObj); err != nil {
+			t.Fatalf("live build -plan-only json invalid: %v\n%s", err, planJSON)
+		}
+		if planObj["audit"] == nil || planObj["trace"] == nil || planObj["fix_plan"] == nil {
+			t.Fatalf("live build -plan-only json missing sections: %s", planJSON)
+		}
+
+		// Verify dry-run never modified file on disk.
+		if got, _ := os.ReadFile(liveNix); string(got) != liveSrc {
+			t.Fatalf("build -plan-only -fix-dry-run modified default.nix on disk!")
+		}
+	}
+}

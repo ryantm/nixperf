@@ -4,10 +4,10 @@ Beyond static linting ([`PERF001`–`PERF242`](#rules), precision-calibrated acr
 
 ## Consolidated CLI Structure
 
-`nixperf --help` groups **12 primary commands** into 3 sections while keeping all standalone aliases (`scale`, `duel`, `bisect`, `autotune`, `cost`, `mcp`, `lsp`) 100% backwards-compatible:
+`nixperf --help` groups **13 primary commands** into 3 sections while keeping all standalone aliases (`scale`, `duel`, `bisect`, `autotune`, `cost`, `mcp`, `lsp`) 100% backwards-compatible:
 
-- **Core Workflow**: `lint` (`-cache`, `-watch`), `profile` (`-format pprof`, `-dual`, `-live`, `-scale`), `optimize` (`-format html`, `-superopt`, `-autotune`), `compare` (`-duel` with `-nix-args`/`-iets-args`), `complexity` (`-static`, `-hunt`, `-bisect`)
-- **Inspect & Fix**: `superopt`, `refactor`, `graph`, `closure`
+- **Core Workflow**: `lint` (`-cache`, `-watch`), `profile` (`-format pprof`, `-dual`, `-live`, `-scale`), `build` (`-plan-only`, `-from-log`, `-live`, `-fix`, `-format html|trace`), `optimize` (`-format html`, `-superopt`, `-autotune`), `compare` (eval & build JSON diffs, `-duel` with `-nix-args`/`-iets-args`), `complexity` (`-static`, `-hunt`, `-bisect`)
+- **Inspect & Fix**: `superopt`, `refactor`, `graph`, `closure` (`-audit`, `-blast-radius`)
 - **Editor, Agent & Reference**: `serve <mcp|lsp>`, `rules`, `version`
 
 Use `nixperf help <command>` (including `nixperf help serve mcp` / `lsp`) for per-command flags and examples.
@@ -73,13 +73,30 @@ nixperf refactor -format json ./flake.lock
 `nixperf closure` parses Nix `.drv` ATerms directly (zero external dependencies; supports classic, fixed-output, and floating content-addressed derivations) from live `nix`, `iets eval --dump-drvs`, pre-existing `-drv` paths, or `-dump-dir` directories:
 
 - Flags oversized `drv.env` variables (`-bloat-kb`, default `32` KiB), duplicate `passAsFile`/`env`/`inputSrc` content waste, longest serial critical-path depth, high fan-in choke points, and local `inputSrc` disk footprints (`DRV001`–`DRV005`).
+- Runs static build-plan auditing (`-audit`) across `BLD001`–`BLD014` directly on the `.drv` DAG (rendered inline in `llm` and under `"plan_audit"` in `json`).
 - Runs exact reverse-reachable rebuild blast-radius simulation (`-blast-radius pat1,pat2`) reporting how many derivations and what share of the closure are invalidated if matching sources change.
 - Exports `-format llm`, `json`, `mermaid` (`-max-nodes`, default `40`), and standalone XSS-safe `html`.
 
 ```sh
-nixperf closure -evaluator iets -blast-radius src,patches .#packages.x86_64-linux.default
+nixperf closure -audit -evaluator iets -blast-radius src,patches .#packages.x86_64-linux.default
 nixperf closure -format html -out closure.html .#packages.x86_64-linux.default
-nixperf closure -drv /nix/store/...-app.drv -format mermaid > closure.mmd
+nixperf closure -drv /nix/store/...-app.drv -audit -format json
+```
+
+---
+
+## Build Execution Profiling & Source-Traced Build Auto-Fixing (`nixperf build`)
+
+`nixperf build` profiles live Nix builds (`nix build --log-format internal-json --no-link`) or captured CI build logs (`-from-log`), and also supports zero-build `.drv` plan auditing (`-plan-only`) with 3-channel `.drv` → Nix source trace-back and capture-safe auto-fixing (see [Nix Build Performance & Source-Traced Auto-Fixing](#build-performance)):
+
+- **Live / `-from-log` profiling**: Computes DAG-weighted critical paths with What-If savings, `stdenv` phase timelines, parallelism & cache-hit KPIs, and `BRT001`–`BRT008` runtime anomalies; exports `-format llm`, `json`, standalone interactive Gantt `html`, and Perfetto/Speedscope Chrome `trace` JSON. Pass `-live` for real-time ANSI progress on `stderr`.
+- **Zero-build `-plan-only` auditing & auto-fixing**: Instantiates `.drv` closures via `nix` or `iets`, detects `BLD001`–`BLD014`, traces findings to `user`/`overlay`/`upstream` scopes (using optional Channel 1 `-probe` + Channel 2 AST workspace index under `-workspace`), and previews (`-fix-dry-run`) or applies (`-fix`, optionally gated with `-verify`) capture-safe rewrites strictly to local `user`/`overlay` files.
+
+```sh
+nixperf build -live -format html -out build.html .#packages.x86_64-linux.default
+nixperf build -from-log ci-build-internal.log -format trace -out build.trace.json
+nixperf build -plan-only -fix-dry-run .#packages.x86_64-linux.default
+nixperf build -plan-only -fix -verify .#packages.x86_64-linux.default
 ```
 
 ---
@@ -270,7 +287,7 @@ nixperf profile -format firefox -out profile.firefox.json .#packages.x86_64-linu
 
 ## Statistical Profile Diffing & Red/Blue Diff HTML (`nixperf compare`)
 
-`nixperf compare` diffs two profile JSON snapshots (`baseline.json` and `candidate.json`) using `benchstat`-grade statistics across multi-run samples (Welch's t-test, Mann-Whitney U, bootstrap 95% confidence intervals, geometric mean) and supports CI regression gates (`-max-time-regression`, `-max-rss-regression`, `-max-alloc-regression`):
+`nixperf compare` diffs two eval profile JSON snapshots (`baseline.json` and `candidate.json`) using `benchstat`-grade statistics across multi-run samples (Welch's t-test, Mann-Whitney U, bootstrap 95% confidence intervals, geometric mean) and supports CI regression gates (`-max-time-regression`, `-max-rss-regression`, `-max-alloc-regression`). When given two `nixperf build -format json` snapshots, `compare` automatically detects `BuildProfile` JSON and renders critical-path, wall-time, cache-hit, derivation, phase, and `BRT001`–`BRT008` anomaly deltas (`-format llm|json`):
 
 - **`-format llm`** (default): Markdown summary with statistical significance markers (`p < 0.05`) and function/primop/dominator deltas.
 - **`-format json`**: Machine-readable diff payload.
@@ -287,7 +304,7 @@ nixperf compare -format html before.json after.json > diff.html
 
 `nixperf serve mcp` (or standalone alias `nixperf mcp`) starts a JSON-RPC 2.0 MCP server over `stdin`/`stdout` so AI coding agents (Claude Code, Codex, Cursor, Windsurf, etc.) can invoke `nixperf` natively without shell-escaping friction.
 
-### Exposed MCP Tools (11)
+### Exposed MCP Tools (13)
 
 | Tool | Description |
 | --- | --- |
@@ -302,6 +319,8 @@ nixperf compare -format html before.json after.json > diff.html
 | `static_cost` | Static symbolic cost polynomial ($O(1)$–$O(2^N)$) & WHNF thunk-tower abstract interpretation (zero evaluator required). |
 | `drv_closure` | Derivation (`.drv`) closure bloat, critical-path depth, and rebuild blast-radius simulation (`llm`/`json`/`mermaid`/`html`). |
 | `structural_refactor` | Strictly dry-run preview of whole-file hoisting refactors (`PERF112`/`228`/`229`) and advisory `flake.lock` `.follows` audit (`PERF078`; never writes files or `flake.nix`). |
+| `build_plan_audit` | Zero-build `.drv` build-plan audit (`BLD001`–`BLD014`), 3-channel source trace-back, and strictly dry-run capture-safe auto-fix diff preview (never writes files). |
+| `build_profile` | Live `nix build` or offline `from_log` build execution profiler returning weighted critical path, `stdenv` phase breakdowns, parallelism KPIs, and `BRT001`–`BRT008` anomalies (`llm`/`json`/`trace`). |
 
 ### Client Configuration Example
 

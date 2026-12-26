@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/ryantm/nixperf/internal/absint"
+	"github.com/ryantm/nixperf/internal/buildfix"
+	"github.com/ryantm/nixperf/internal/buildprof"
 	"github.com/ryantm/nixperf/internal/closure"
 	"github.com/ryantm/nixperf/internal/compare"
 	"github.com/ryantm/nixperf/internal/complexity"
@@ -16,6 +18,7 @@ import (
 	"github.com/ryantm/nixperf/internal/nixparse"
 	"github.com/ryantm/nixperf/internal/profile"
 	"github.com/ryantm/nixperf/internal/refactor"
+	"github.com/ryantm/nixperf/internal/report"
 	"github.com/ryantm/nixperf/internal/superopt"
 )
 
@@ -449,6 +452,125 @@ func (s *Server) registerDefaultTools() {
 			},
 		},
 	}, handleStructuralRefactor)
+
+	s.registerTool(ToolDefinition{
+		Name:        "build_plan_audit",
+		Description: "Audit a Nix derivation (.drv) build plan for BLD001–BLD014 inefficiencies without building, run 3-channel .drv-to-Nix source trace-back, and preview strictly dry-run capture-safe auto-fix diffs (NEVER writes files).",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"expr": map[string]any{
+					"type":        "string",
+					"description": "Nix expression evaluating to a derivation.",
+				},
+				"file": map[string]any{
+					"type":        "string",
+					"description": "Nix file evaluating to a derivation.",
+				},
+				"attr": map[string]any{
+					"type":        "string",
+					"description": "Optional attribute path inside `file`.",
+				},
+				"installable": map[string]any{
+					"type":        "string",
+					"description": "Flake installable evaluating to a derivation (e.g. .#default).",
+				},
+				"drv_paths": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
+					"description": "Pre-existing .drv paths to audit directly (skips eval).",
+				},
+				"dump_dir": map[string]any{
+					"type":        "string",
+					"description": "Pre-existing directory of dumped .drv files (skips eval).",
+				},
+				"evaluator": map[string]any{
+					"type":        "string",
+					"enum":        []string{"nix", "iets"},
+					"description": "Nix evaluator backend: nix or iets (default: nix).",
+				},
+				"workspace": map[string]any{
+					"type":        "string",
+					"description": "Local workspace root for 3-channel source trace-back (default: .).",
+				},
+				"probe": map[string]any{
+					"type":        "boolean",
+					"description": "Run Channel 1 eval position probe when evaluating live targets (default: true).",
+				},
+				"fix_dry_run": map[string]any{
+					"type":        "boolean",
+					"description": "Preview strictly dry-run capture-safe auto-fix unified diffs (default: true; NEVER writes files).",
+				},
+				"top": map[string]any{
+					"type":        "integer",
+					"minimum":     1,
+					"description": "Maximum number of findings to include (default: 30).",
+				},
+				"impure": map[string]any{
+					"type":        "boolean",
+					"description": "Pass --impure to evaluator.",
+				},
+				"format": map[string]any{
+					"type":        "string",
+					"enum":        []string{"llm", "json"},
+					"description": "Output format: llm or json (default: llm).",
+				},
+			},
+		},
+	}, handleBuildPlanAudit)
+
+	s.registerTool(ToolDefinition{
+		Name:        "build_profile",
+		Description: "Profile a live Nix build (`nix build --log-format internal-json --no-link`) or analyze a captured build log offline (`from_log`), returning weighted critical path, stdenv phase breakdown, parallelism KPIs, and BRT001–BRT008 runtime anomalies.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"installable": map[string]any{
+					"type":        "string",
+					"description": "Flake installable to build (e.g. .#default).",
+				},
+				"file": map[string]any{
+					"type":        "string",
+					"description": "Nix file evaluating to a derivation.",
+				},
+				"attr": map[string]any{
+					"type":        "string",
+					"description": "Optional attribute path inside `file`.",
+				},
+				"expr": map[string]any{
+					"type":        "string",
+					"description": "Nix expression evaluating to a derivation.",
+				},
+				"from_log": map[string]any{
+					"type":        "string",
+					"description": "Path to a previously captured `nix build --log-format internal-json` log file for offline analysis.",
+				},
+				"work_dir": map[string]any{
+					"type":        "string",
+					"description": "Optional working directory for live `nix build`.",
+				},
+				"max_jobs": map[string]any{
+					"type":        "integer",
+					"minimum":     0,
+					"description": "Pass --max-jobs to live `nix build` (0 = Nix default).",
+				},
+				"cores": map[string]any{
+					"type":        "integer",
+					"minimum":     0,
+					"description": "Pass --cores to live `nix build` (0 = Nix default).",
+				},
+				"impure": map[string]any{
+					"type":        "boolean",
+					"description": "Pass --impure to `nix build`.",
+				},
+				"format": map[string]any{
+					"type":        "string",
+					"enum":        []string{"llm", "json", "trace"},
+					"description": "Output format: llm, json, or trace (default: llm).",
+				},
+			},
+		},
+	}, handleBuildProfile)
 }
 
 // --- Tool 1: lint_code ---
@@ -1181,6 +1303,221 @@ func handleStructuralRefactor(_ context.Context, raw json.RawMessage) (string, e
 		return refactor.FormatText(rep), nil
 	default:
 		return "", fmt.Errorf("invalid format %q (expected llm, json, or text)", args.Format)
+	}
+}
+
+// --- Tool 12: build_plan_audit ---
+
+type buildPlanAuditArgs struct {
+	Expr        string   `json:"expr"`
+	File        string   `json:"file"`
+	Attr        string   `json:"attr"`
+	Installable string   `json:"installable"`
+	DrvPaths    []string `json:"drv_paths"`
+	DumpDir     string   `json:"dump_dir"`
+	Evaluator   string   `json:"evaluator"`
+	Workspace   string   `json:"workspace"`
+	Probe       *bool    `json:"probe"`
+	FixDryRun   *bool    `json:"fix_dry_run"`
+	Top         int      `json:"top"`
+	Impure      bool     `json:"impure"`
+	Format      string   `json:"format"`
+}
+
+func handleBuildPlanAudit(ctx context.Context, raw json.RawMessage) (string, error) {
+	var args buildPlanAuditArgs
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return "", fmt.Errorf("invalid build_plan_audit arguments: %w", err)
+	}
+	if strings.TrimSpace(args.Expr) == "" &&
+		strings.TrimSpace(args.File) == "" &&
+		strings.TrimSpace(args.Installable) == "" &&
+		len(args.DrvPaths) == 0 &&
+		strings.TrimSpace(args.DumpDir) == "" {
+		return "", fmt.Errorf("build_plan_audit requires one of `expr`, `file`, `installable`, `drv_paths`, or `dump_dir`")
+	}
+
+	evalKind := strings.ToLower(strings.TrimSpace(args.Evaluator))
+	if evalKind == "" {
+		evalKind = "nix"
+	}
+	if evalKind != "nix" && evalKind != "iets" {
+		return "", fmt.Errorf("invalid evaluator %q (expected nix or iets)", args.Evaluator)
+	}
+	if args.Top < 0 {
+		return "", fmt.Errorf("top must be non-negative (got %d)", args.Top)
+	}
+	topN := args.Top
+	if topN == 0 {
+		topN = 30
+	}
+
+	fmtMode := normalizeFormat(args.Format, "llm")
+	if fmtMode != "llm" && fmtMode != "json" {
+		return "", fmt.Errorf("invalid format %q (expected llm or json)", args.Format)
+	}
+
+	workspace := strings.TrimSpace(args.Workspace)
+	if workspace == "" {
+		workspace = "."
+	}
+	workDir := ""
+	if workspace != "." {
+		workDir = workspace
+	}
+
+	closureRep, err := closure.Inspect(ctx, closure.Options{
+		Evaluator:   evalKind,
+		Expr:        args.Expr,
+		File:        args.File,
+		Attr:        args.Attr,
+		Installable: args.Installable,
+		DrvPaths:    args.DrvPaths,
+		DumpDir:     args.DumpDir,
+		WorkDir:     workDir,
+		Impure:      args.Impure,
+		TopN:        topN,
+	})
+	if err != nil {
+		return "", err
+	}
+
+	// Audit ALL findings and apply topN only after trace-back so local user/overlay
+	// findings are prioritized ahead of high-impact upstream nixpkgs drvs.
+	auditRep := closure.AuditPlan(closureRep.Graph, closure.PlanAuditOptions{
+		TopN:         topN,
+		InspectStore: true,
+		IncludeInfo:  true,
+		NoTruncate:   true,
+	})
+
+	probe := true
+	if args.Probe != nil {
+		probe = *args.Probe
+	}
+	var probeOpts *buildfix.ProbeOptions
+	hasLiveTarget := strings.TrimSpace(args.Expr) != "" ||
+		strings.TrimSpace(args.File) != "" ||
+		strings.TrimSpace(args.Installable) != ""
+	if probe && hasLiveTarget {
+		probeOpts = &buildfix.ProbeOptions{
+			Installable: args.Installable,
+			File:        args.File,
+			Attr:        args.Attr,
+			Expr:        args.Expr,
+			WorkDir:     workDir,
+			Impure:      args.Impure,
+		}
+	}
+
+	traceRep, err := buildfix.TraceFindings(ctx, buildfix.TraceOptions{
+		WorkspaceRoot: workspace,
+		Probe:         probeOpts,
+	}, closureRep.Graph, auditRep.Findings)
+	if err != nil {
+		return "", err
+	}
+	auditRep.Findings = buildfix.PrioritizeTraced(traceRep, topN)
+
+	fixDryRun := true
+	if args.FixDryRun != nil {
+		fixDryRun = *args.FixDryRun
+	}
+	var fixPlan *buildfix.FixPlan
+	if fixDryRun {
+		// Strictly dry-run: NEVER write files on disk from MCP!
+		fixPlan, err = buildfix.PlanFixes(traceRep.Traced)
+		if err != nil {
+			return "", err
+		}
+	}
+
+	if fmtMode == "json" {
+		payload := struct {
+			Audit   *closure.PlanAuditReport `json:"audit"`
+			Trace   *buildfix.TraceReport    `json:"trace,omitempty"`
+			FixPlan *buildfix.FixPlan        `json:"fix_plan,omitempty"`
+		}{
+			Audit:   auditRep,
+			Trace:   traceRep,
+			FixPlan: fixPlan,
+		}
+		return report.MarshalJSON(payload)
+	}
+
+	var b strings.Builder
+	b.WriteString(closure.FormatPlanAuditLLM(auditRep))
+	b.WriteByte('\n')
+	b.WriteString(buildfix.FormatTraceLLM(traceRep))
+	if fixPlan != nil {
+		b.WriteByte('\n')
+		b.WriteString(buildfix.FormatLLM(fixPlan))
+	}
+	return b.String(), nil
+}
+
+// --- Tool 13: build_profile ---
+
+type buildProfileArgs struct {
+	Installable string `json:"installable"`
+	File        string `json:"file"`
+	Attr        string `json:"attr"`
+	Expr        string `json:"expr"`
+	FromLog     string `json:"from_log"`
+	WorkDir     string `json:"work_dir"`
+	MaxJobs     int    `json:"max_jobs"`
+	Cores       int    `json:"cores"`
+	Impure      bool   `json:"impure"`
+	Format      string `json:"format"`
+}
+
+func handleBuildProfile(ctx context.Context, raw json.RawMessage) (string, error) {
+	var args buildProfileArgs
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return "", fmt.Errorf("invalid build_profile arguments: %w", err)
+	}
+	if strings.TrimSpace(args.Installable) == "" &&
+		strings.TrimSpace(args.File) == "" &&
+		strings.TrimSpace(args.Expr) == "" &&
+		strings.TrimSpace(args.FromLog) == "" {
+		return "", fmt.Errorf("build_profile requires one of `installable`, `file`, `expr`, or `from_log`")
+	}
+	if args.MaxJobs < 0 {
+		return "", fmt.Errorf("max_jobs must be non-negative (got %d)", args.MaxJobs)
+	}
+	if args.Cores < 0 {
+		return "", fmt.Errorf("cores must be non-negative (got %d)", args.Cores)
+	}
+
+	fmtMode := normalizeFormat(args.Format, "llm")
+	if fmtMode != "llm" && fmtMode != "json" && fmtMode != "trace" && fmtMode != "chrome-trace" {
+		return "", fmt.Errorf("invalid format %q (expected llm, json, or trace)", args.Format)
+	}
+
+	prof, err := buildprof.Run(ctx, buildprof.Options{
+		Installable: args.Installable,
+		File:        args.File,
+		Attr:        args.Attr,
+		Expr:        args.Expr,
+		FromLog:     args.FromLog,
+		WorkDir:     args.WorkDir,
+		MaxJobs:     args.MaxJobs,
+		Cores:       args.Cores,
+		Impure:      args.Impure,
+	})
+	if err != nil {
+		return "", err
+	}
+
+	switch fmtMode {
+	case "llm":
+		return buildprof.FormatLLM(prof), nil
+	case "json":
+		return buildprof.FormatJSON(prof)
+	case "trace", "chrome-trace":
+		return buildprof.FormatChromeTrace(prof)
+	default:
+		return "", fmt.Errorf("invalid format %q (expected llm, json, or trace)", args.Format)
 	}
 }
 

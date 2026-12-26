@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ryantm/nixperf/internal/buildprof"
+	"github.com/ryantm/nixperf/internal/closure"
 	"github.com/ryantm/nixperf/internal/nixparse"
 )
 
@@ -84,6 +86,62 @@ func TestDocsCoverAllRulesAndAnomalies(t *testing.T) {
 		}
 		if !strings.Contains(string(body), "{#"+code+"}") {
 			t.Errorf("docs page %s missing mmdoc anchor {#%s}", pagePath, code)
+		}
+	}
+
+	// Build Performance guide
+	if !strings.Contains(toc, "(#build-performance)") {
+		t.Errorf("docs/toc.md missing entry for #build-performance")
+	}
+	if body, err := os.ReadFile(filepath.Join(docsDir, "build-performance.md")); err != nil {
+		t.Errorf("missing docs/build-performance.md: %v", err)
+	} else if !strings.Contains(string(body), "{#build-performance}") {
+		t.Errorf("docs/build-performance.md missing mmdoc anchor {#build-performance}")
+	}
+
+	// Build-Plan Rules (BLD001-BLD014)
+	bldRules := closure.CatalogBuildRules()
+	if len(bldRules) == 0 {
+		t.Errorf("closure.CatalogBuildRules() returned empty catalog")
+	}
+	for _, r := range bldRules {
+		slug := strings.ToLower(r.ID)
+		if !strings.Contains(toc, "(#"+slug+")") {
+			t.Errorf("docs/toc.md missing entry for %s (#%s)", r.ID, slug)
+		}
+		pagePath := filepath.Join(docsDir, "rules", slug+".md")
+		body, err := os.ReadFile(pagePath)
+		if err != nil {
+			t.Errorf("missing docs page for %s at %s: %v", r.ID, pagePath, err)
+			continue
+		}
+		if !strings.Contains(string(body), "{#"+slug+"}") {
+			t.Errorf("docs page %s missing mmdoc anchor {#%s}", pagePath, slug)
+		}
+	}
+
+	// Build Runtime Anomalies (BRT001-BRT008)
+	brtAnomalies := buildprof.CatalogAnomalies()
+	if len(brtAnomalies) == 0 {
+		t.Errorf("buildprof.CatalogAnomalies() returned empty catalog")
+	}
+	for _, a := range brtAnomalies {
+		slug := strings.ToLower(a.Code)
+		wantURL := buildprof.DocsBaseURL + "/anomalies/" + slug + "/"
+		if a.DocsURL != wantURL {
+			t.Errorf("build anomaly %s: expected DocsURL %q, got %q", a.Code, wantURL, a.DocsURL)
+		}
+		if !strings.Contains(toc, "(#"+slug+")") {
+			t.Errorf("docs/toc.md missing entry for %s (#%s)", a.Code, slug)
+		}
+		pagePath := filepath.Join(docsDir, "anomalies", slug+".md")
+		body, err := os.ReadFile(pagePath)
+		if err != nil {
+			t.Errorf("missing docs page for %s at %s: %v", a.Code, pagePath, err)
+			continue
+		}
+		if !strings.Contains(string(body), "{#"+slug+"}") {
+			t.Errorf("docs page %s missing mmdoc anchor {#%s}", pagePath, slug)
 		}
 	}
 }

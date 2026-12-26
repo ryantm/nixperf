@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -384,6 +385,7 @@ func cmdClosure(args []string) int {
 	dumpDir := fs.String("dump-dir", "", "Pre-existing directory of dumped .drv files (skips eval)")
 	blastRadius := fs.String("blast-radius", "", "Comma-separated inputSrc patterns to simulate rebuild blast radius")
 	bloatKB := fs.Int("bloat-kb", 32, "Oversized drv.env threshold in KiB")
+	audit := fs.Bool("audit", false, "Run static .drv build-plan audit (BLD001-BLD014) alongside closure analysis")
 	topN := fs.Int("top", 15, "Maximum number of top items per ranked table")
 	maxNodes := fs.Int("max-nodes", 40, "Maximum derivation nodes to render in mermaid output")
 	impure := fs.Bool("impure", false, "Pass --impure to evaluator")
@@ -462,15 +464,43 @@ func cmdClosure(args []string) int {
 		rep.Simulation = closure.SimulateBlastRadius(rep.Graph, changedSources)
 	}
 
+	var auditRep *closure.PlanAuditReport
+	if *audit && rep.Graph != nil {
+		auditRep = closure.AuditPlan(rep.Graph, closure.PlanAuditOptions{
+			TopN:         *topN,
+			InspectStore: true,
+			IncludeInfo:  true,
+		})
+	}
+
 	var output string
 	switch strings.ToLower(*format) {
 	case "llm", "md", "markdown":
 		output = closure.FormatLLM(rep)
+		if auditRep != nil {
+			output += "\n" + closure.FormatPlanAuditLLM(auditRep)
+		}
 	case "json":
-		output, err = closure.FormatJSON(rep)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "nixperf closure: %v\n", err)
-			return 2
+		if auditRep != nil {
+			combined := struct {
+				*closure.Report
+				PlanAudit *closure.PlanAuditReport `json:"plan_audit,omitempty"`
+			}{
+				Report:    rep,
+				PlanAudit: auditRep,
+			}
+			raw, mErr := json.MarshalIndent(combined, "", "  ")
+			if mErr != nil {
+				fmt.Fprintf(os.Stderr, "nixperf closure: %v\n", mErr)
+				return 2
+			}
+			output = string(raw) + "\n"
+		} else {
+			output, err = closure.FormatJSON(rep)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "nixperf closure: %v\n", err)
+				return 2
+			}
 		}
 	case "mermaid", "mmd":
 		output = closure.FormatMermaid(rep, *maxNodes)

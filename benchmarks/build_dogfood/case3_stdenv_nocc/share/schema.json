@@ -1,0 +1,6 @@
+{
+  "service": "nixperf-asset-bundle",
+  "version": "1.0.0",
+  "rules": ["BLD001", "BLD005", "BLD006"],
+  "require_cc": false
+}
