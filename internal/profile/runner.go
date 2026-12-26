@@ -76,11 +76,14 @@ type ProfileResult struct {
 	NixStats      *NixStats          `json:"nix_stats,omitempty"`
 	IetsStats     *IetsStats         `json:"iets_stats,omitempty"`
 	Derived       DerivedStats       `json:"derived"`
-	Flamegraph    *FlamegraphSummary `json:"flamegraph,omitempty"`
-	CallTrace     *CallTraceSummary  `json:"call_trace,omitempty"`
-	Anomalies      []Anomaly          `json:"anomalies"`
-	MemoCandidates []MemoCandidate    `json:"memo_candidates,omitempty"`
-	MultiRun       *MultiRunStats     `json:"multi_run,omitempty"`
+	Flamegraph     *FlamegraphSummary  `json:"flamegraph,omitempty"`
+	CallTrace      *CallTraceSummary   `json:"call_trace,omitempty"`
+	NixOSModules   *NixOSModuleSummary `json:"nixos_modules,omitempty"`
+	MemoryTimeline []MemSample         `json:"memory_timeline,omitempty"`
+	OOMKilled      bool                `json:"oom_killed,omitempty"`
+	Anomalies      []Anomaly           `json:"anomalies"`
+	MemoCandidates []MemoCandidate     `json:"memo_candidates,omitempty"`
+	MultiRun       *MultiRunStats      `json:"multi_run,omitempty"`
 	StdoutPreview string             `json:"stdout_preview,omitempty"`
 	StdoutHash    string             `json:"stdout_hash,omitempty"`
 	StderrPreview string             `json:"stderr_preview,omitempty"`
@@ -201,6 +204,7 @@ func Run(ctx context.Context, opts Options) (*ProfileResult, error) {
 		}
 	}
 
+	chosen.NixOSModules = DetectNixOSModules(chosen, opts.TopN)
 	chosen.Anomalies = DetectAnomalies(chosen)
 	chosen.MemoCandidates = ComputeMemoizationCandidates(chosen, opts.TopN)
 	return chosen, nil
@@ -288,7 +292,12 @@ func runSingle(ctx context.Context, opts Options, freq int, saveRaw bool) (*Prof
 	cmd.Stderr = &stderrBuf
 
 	start := time.Now()
-	runErr := cmd.Run()
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("failed to execute %s: %w", bin, err)
+	}
+	sampler := startMemSampler(cmd.Process.Pid, start, defaultMemSampleInterval)
+	runErr := cmd.Wait()
+	timeline, sampledPeakRSS := sampler.Stop()
 	wall := time.Since(start)
 
 	exitCode := 0
@@ -301,18 +310,25 @@ func runSingle(ctx context.Context, opts Options, freq int, saveRaw bool) (*Prof
 	}
 
 	pm := extractProcessMetrics(cmd.ProcessState)
+	if sampledPeakRSS > pm.PeakRSSBytes {
+		pm.PeakRSSBytes = sampledPeakRSS
+	}
+	stderrStr := stderrBuf.String()
+	oomKilled, exitCode := detectOOMKilled(ctx, exitCode, cmd.ProcessState, stderrStr, timeline, pm.PeakRSSBytes)
 
 	res := &ProfileResult{
-		SchemaVersion: "1",
-		Timestamp:     time.Now().UTC().Format(time.RFC3339),
-		Command:       append([]string{bin}, args...),
-		WorkDir:       opts.WorkDir,
-		ExitCode:      exitCode,
-		WallMs:        float64(wall.Microseconds()) / 1000.0,
-		Process:       pm,
-		StdoutPreview: truncatePreview(stdoutBuf.String(), 300),
-		StdoutHash:    hashNormalizedOutput(stdoutBuf.Bytes()),
-		StderrPreview: truncatePreview(filterNonTraceStderr(stderrBuf.String()), 600),
+		SchemaVersion:  "1",
+		Timestamp:      time.Now().UTC().Format(time.RFC3339),
+		Command:        append([]string{bin}, args...),
+		WorkDir:        opts.WorkDir,
+		ExitCode:       exitCode,
+		WallMs:         float64(wall.Microseconds()) / 1000.0,
+		Process:        pm,
+		MemoryTimeline: timeline,
+		OOMKilled:      oomKilled,
+		StdoutPreview:  truncatePreview(stdoutBuf.String(), 300),
+		StdoutHash:     hashNormalizedOutput(stdoutBuf.Bytes()),
+		StderrPreview:  truncatePreview(filterNonTraceStderr(stderrStr), 600),
 	}
 
 	// Parse Nix stats JSON

@@ -155,16 +155,33 @@ nixperf autotune -file ./lib/transform.nix -eval-file ./bench.nix -evaluator iet
 
 ---
 
-## Interactive HTML Flamegraphs (`nixperf profile -format html`)
+## Flamegraph Reports, NixOS Modules & OOM-Surviving RSS Timelines (`nixperf profile`)
 
-`nixperf profile -format html -out report.html <target>` generates a single, self-contained HTML report (zero external CDN dependencies) combining:
+`nixperf profile` automatically samples `/proc/<pid>/status` RSS at high frequency (surviving OOM-kills with partial flamegraphs and peak-RSS diagnostics), auto-detects NixOS `evalModules` evaluations to attribute cost per NixOS module, and exports to multiple interactive viewers:
 
-- Interactive zoomable & searchable flamegraph (supports both C++ Nix time sampling and `iets` `-profile-mode eval|alloc` flamegraphs).
-- Headline wall/CPU/RSS/GC/bump-arena telemetry cards.
-- Call-Graph Dominator choke-point table and runtime anomaly badges (`RT001`–`RT031`).
+- **`-format html`**: Self-contained single-file HTML report (zero CDN dependencies) with interactive zoomable/searchable icicle SVG flamegraph, sandwich caller/callee view, `/proc` RSS timeline sparkline, NixOS modules panel, IFD/store-copy summary, Call-Graph Dominators, OOM banner, and `RT001`–`RT031` badges.
+- **`-format speedscope`**: [Speedscope](https://www.speedscope.app/) JSON profile (`fileFormatVersion: 0.0.1`).
+- **`-format firefox`**: [Firefox Profiler](https://profiler.firefox.com/) JSON profile.
 
 ```sh
 nixperf profile -evaluator iets -profile-mode alloc -format html -out alloc-flamegraph.html .#packages.x86_64-linux.default
+nixperf profile -format speedscope -out profile.speedscope.json .#nixosConfigurations.myhost.config.system.build.toplevel
+nixperf profile -format firefox -out profile.firefox.json .#packages.x86_64-linux.default
+```
+
+---
+
+## Statistical Profile Diffing & Red/Blue Diff HTML (`nixperf compare`)
+
+`nixperf compare` diffs two profile JSON snapshots (`baseline.json` and `candidate.json`) using `benchstat`-grade statistics across multi-run samples (Welch's t-test, Mann-Whitney U, bootstrap 95% confidence intervals, geometric mean) and supports CI regression gates (`-max-time-regression`, `-max-rss-regression`, `-max-alloc-regression`):
+
+- **`-format llm`** (default): Markdown summary with statistical significance markers (`p < 0.05`) and function/primop/dominator deltas.
+- **`-format json`**: Machine-readable diff payload.
+- **`-format html`**: Self-contained interactive **Red/Blue Differential Flamegraph** HTML report highlighting regressions in red and speedups in blue.
+
+```sh
+nixperf compare -max-time-regression 10 -max-rss-regression 10 before.json after.json
+nixperf compare -format html before.json after.json > diff.html
 ```
 
 ---

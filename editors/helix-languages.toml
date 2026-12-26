@@ -1,0 +1,14 @@
+# Helix languages.toml (~/.config/helix/languages.toml)
+# Runs `nixperf lsp` alongside `nixd` (or `nil`) for live performance
+# diagnostics, hover explanations, and quickfix / E-Graph code actions.
+
+[language-server.nixperf]
+command = "nixperf"
+args = ["lsp"]
+# For iets or dual-evaluator cost models:
+# args = ["lsp", "-target", "both"]
+
+[[language]]
+name = "nix"
+# Swap "nixd" for "nil" if you use nil as your primary Nix LSP.
+language-servers = ["nixd", "nixperf"]

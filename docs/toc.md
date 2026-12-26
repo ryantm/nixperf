@@ -3,6 +3,7 @@
 * [](#overview)
 * [](#llm-workflow)
 * [](#cli-engines)
+* [](#integrations)
 * [](#research)
 * [](#rules)
   * [](#perf001)

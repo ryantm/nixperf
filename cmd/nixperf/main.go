@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/ryantm/nixperf/internal/autotune"
 	"github.com/ryantm/nixperf/internal/compare"
 	"github.com/ryantm/nixperf/internal/complexity"
+	"github.com/ryantm/nixperf/internal/config"
 	"github.com/ryantm/nixperf/internal/graph"
 	"github.com/ryantm/nixperf/internal/lint"
 	"github.com/ryantm/nixperf/internal/lsp"
@@ -83,8 +85,8 @@ Usage:
   nixperf <command> [flags] [args...]
 
 Commands:
-  lint       Ultra-fast static linter & deterministic auto-fixer for pathological Nix patterns (CI-ready)
-  profile    Profile Nix evaluation (time, CPU, peak RSS, GC, flamegraph, dominators, call trace) with LLM/JSON/HTML output
+  lint       Ultra-fast static linter & auto-fixer (nixperf.toml, presets, -diff-only, -profile PGO, rich/SARIF/GitHub output)
+  profile    Profile Nix/iets eval (time, CPU, RSS timeline, GC/arena, NixOS modules, flamegraph: LLM/JSON/HTML/Speedscope/Firefox)
   optimize   Combined profile + static lint + profile-guided E-Graph superopt (-superopt) for LLMs
   autotune   Closed-loop autonomous speculative optimizer with differential parity verification & tournament benchmarking
   superopt   E-Graph equality-saturation superoptimizer with calibrated Nix/iets cost models & live verification
@@ -93,7 +95,7 @@ Commands:
   scale      Multi-worker iets parallel scaling & scheduler contention sweep
   duel       Head-to-head differential benchmark comparing nix vs iets on the same evaluation
   graph      Whole-program static Nix dependency graph, blame chains, diamonds & Mermaid export
-  compare    Diff two profile JSON snapshots (metrics, function/primop deltas, dominators) with CI regression gates
+  compare    Diff two profile JSON snapshots (benchstat-grade stats, deltas, red/blue diff HTML) with CI regression gates
   mcp        Start Model Context Protocol (MCP) JSON-RPC 2.0 stdio server for AI coding agents
   lsp        Start Nix Performance Language Server (LSP 3.17) over stdio with diagnostics, hover & quickfix/E-Graph actions
   rules      List and document all pathological Nix lint rules
@@ -113,7 +115,15 @@ func (m *multiFlag) Set(v string) error {
 
 func cmdLint(args []string) int {
 	fs := flag.NewFlagSet("lint", flag.ContinueOnError)
-	format := fs.String("format", "text", "Output format: text, llm, json, sarif, github")
+	format := fs.String("format", "text", "Output format: text, rich, llm, json, sarif, github")
+	colorMode := fs.String("color", "auto", "ANSI color mode for -format rich: auto, always, never")
+	configPath := fs.String("config", "", "Path to nixperf.toml configuration file")
+	noConfig := fs.Bool("no-config", false, "Disable automatic nixperf.toml discovery")
+	preset := fs.String("preset", "", "Rule preset: strict, recommended, minimal, iets, nixos")
+	diffOnly := fs.Bool("diff-only", false, "Filter diagnostics to lines changed in git working tree (or since -new-from-rev)")
+	newFromRev := fs.String("new-from-rev", "", "Filter diagnostics to lines changed since git revision (e.g. main, HEAD~1)")
+	profilePath := fs.String("profile", "", "Path to profile JSON for profile-guided lint heat prioritization")
+	suppressColdInfo := fs.Bool("suppress-cold-info", true, "Suppress info diagnostics in 0%-heat files when -profile is used")
 	fix := fs.Bool("fix", false, "Apply safe deterministic fixes in place")
 	fixUnsafe := fs.Bool("fix-unsafe", false, "Also apply advisory (non-provably-safe) fixes when -fix is set")
 	fixDryRun := fs.Bool("fix-dry-run", false, "Preview deterministic fixes as unified diffs without writing")
@@ -138,14 +148,75 @@ func cmdLint(args []string) int {
 		return 2
 	}
 
+	setFlags := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		setFlags[f.Name] = true
+	})
+
+	paths := fs.Args()
+	if !*useStdin && len(paths) == 0 {
+		paths = []string{"."}
+	}
+
+	// Load nixperf.toml configuration (explicit -config or auto-discovered unless -no-config / -stdin).
+	var cfg *config.Config
+	resolvedConfigPath := *configPath
+	if resolvedConfigPath == "" && !*noConfig && !*useStdin {
+		startDir := "."
+		if len(paths) > 0 {
+			startDir = paths[0]
+		}
+		resolvedConfigPath = config.Discover(startDir)
+	}
+	if resolvedConfigPath != "" {
+		loaded, err := config.Load(resolvedConfigPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "nixperf lint: %v\n", err)
+			return 2
+		}
+		cfg = loaded
+	}
+
+	// Precedence: built-in defaults < nixperf.toml < explicit CLI flags.
+	effectivePreset := *preset
+	effectiveMinSev := *minSev
+	effectiveFailOn := *failOn
+	effectiveColor := *colorMode
+	var effectiveExcludes []string
+	if cfg != nil {
+		if !setFlags["preset"] && cfg.Preset != "" {
+			effectivePreset = cfg.Preset
+		}
+		if !setFlags["min-severity"] && cfg.MinSeverity != "" {
+			effectiveMinSev = cfg.MinSeverity
+		}
+		if !setFlags["fail-on"] && cfg.FailOn != "" {
+			effectiveFailOn = cfg.FailOn
+		}
+		if !setFlags["color"] && cfg.Color != "" {
+			effectiveColor = cfg.Color
+		}
+		effectiveExcludes = append(effectiveExcludes, cfg.Exclude...)
+	}
+	effectiveExcludes = append(effectiveExcludes, excludes...)
+
 	lintOpts := lint.Options{}
-	if sev, ok := lint.ParseSeverity(*minSev); ok {
+	if sev, ok := lint.ParseSeverity(effectiveMinSev); ok {
 		lintOpts.MinSeverity = sev
 	} else {
-		fmt.Fprintf(os.Stderr, "nixperf lint: invalid -min-severity %q\n", *minSev)
+		fmt.Fprintf(os.Stderr, "nixperf lint: invalid -min-severity %q\n", effectiveMinSev)
 		return 2
 	}
-	if *enable != "" {
+
+	// Apply preset before explicit -enable/-disable overrides.
+	if effectivePreset != "" {
+		if err := lint.ApplyPreset(effectivePreset, &lintOpts); err != nil {
+			fmt.Fprintf(os.Stderr, "nixperf lint: %v\n", err)
+			return 2
+		}
+	}
+
+	if setFlags["enable"] {
 		lintOpts.EnabledRules = make(map[string]bool)
 		for _, tok := range strings.Split(*enable, ",") {
 			if r, ok := lint.LookupRule(tok); ok {
@@ -155,9 +226,42 @@ func cmdLint(args []string) int {
 				return 2
 			}
 		}
+	} else if cfg != nil && len(cfg.Enable) > 0 {
+		if lintOpts.EnabledRules == nil && strings.TrimSpace(effectivePreset) == "" {
+			lintOpts.EnabledRules = make(map[string]bool, len(cfg.Enable))
+		}
+		for _, tok := range cfg.Enable {
+			r, ok := lint.LookupRule(tok)
+			if !ok {
+				fmt.Fprintf(os.Stderr, "nixperf lint: unknown rule %q in config enable\n", tok)
+				return 2
+			}
+			if lintOpts.EnabledRules != nil {
+				lintOpts.EnabledRules[r.ID] = true
+			}
+			if lintOpts.DisabledRules != nil {
+				delete(lintOpts.DisabledRules, r.ID)
+			}
+		}
+	}
+
+	if cfg != nil && len(cfg.Disable) > 0 {
+		if lintOpts.DisabledRules == nil {
+			lintOpts.DisabledRules = make(map[string]bool)
+		}
+		for _, tok := range cfg.Disable {
+			r, ok := lint.LookupRule(tok)
+			if !ok {
+				fmt.Fprintf(os.Stderr, "nixperf lint: unknown rule %q in config disable\n", tok)
+				return 2
+			}
+			lintOpts.DisabledRules[r.ID] = true
+		}
 	}
 	if *disable != "" {
-		lintOpts.DisabledRules = make(map[string]bool)
+		if lintOpts.DisabledRules == nil {
+			lintOpts.DisabledRules = make(map[string]bool)
+		}
 		for _, tok := range strings.Split(*disable, ",") {
 			if r, ok := lint.LookupRule(tok); ok {
 				lintOpts.DisabledRules[r.ID] = true
@@ -165,6 +269,26 @@ func cmdLint(args []string) int {
 				fmt.Fprintf(os.Stderr, "nixperf lint: unknown rule %q\n", tok)
 				return 2
 			}
+		}
+	}
+
+	var pathOverrides []lint.PathOverride
+	if cfg != nil && len(cfg.Overrides) > 0 {
+		var err error
+		pathOverrides, err = lint.PathOverridesFromConfig(cfg)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "nixperf lint: %v\n", err)
+			return 2
+		}
+	}
+
+	var prof *profile.ProfileResult
+	if *profilePath != "" {
+		var err error
+		prof, err = profile.LoadProfileJSON(*profilePath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "nixperf lint: load -profile: %v\n", err)
+			return 2
 		}
 	}
 
@@ -198,14 +322,10 @@ func cmdLint(args []string) int {
 			}
 		}
 	} else {
-		paths := fs.Args()
-		if len(paths) == 0 {
-			paths = []string{"."}
-		}
 		var err error
 		res, err = lint.RunPaths(paths, lint.RunOptions{
 			Lint:      lintOpts,
-			Excludes:  excludes,
+			Excludes:  effectiveExcludes,
 			Workers:   *workers,
 			Fix:       *fix,
 			FixUnsafe: *fixUnsafe,
@@ -218,9 +338,41 @@ func cmdLint(args []string) int {
 		}
 	}
 
+	if len(pathOverrides) > 0 {
+		res.Diagnostics = lint.ApplyPathOverrides(res.Diagnostics, pathOverrides)
+	}
+	if strings.EqualFold(strings.TrimSpace(effectivePreset), "iets") {
+		res.Diagnostics = lint.AnnotateIetsPriority(res.Diagnostics)
+	}
+	if *diffOnly || *newFromRev != "" {
+		repoDir := "."
+		if !*useStdin && len(paths) > 0 {
+			if fi, err := os.Stat(paths[0]); err == nil && !fi.IsDir() {
+				repoDir = filepath.Dir(paths[0])
+			} else {
+				repoDir = paths[0]
+			}
+		}
+		filtered, err := lint.FilterByGitDiff(repoDir, *newFromRev, res.Diagnostics)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "nixperf lint: %v\n", err)
+			return 2
+		}
+		res.Diagnostics = filtered
+	}
+	if prof != nil {
+		res.Diagnostics = lint.ApplyProfileHeat(res.Diagnostics, prof, *suppressColdInfo)
+	}
+
 	switch strings.ToLower(*format) {
 	case "text":
 		fmt.Print(lint.FormatText(res))
+	case "rich":
+		isTTY := false
+		if fi, err := os.Stdout.Stat(); err == nil && (fi.Mode()&os.ModeCharDevice) != 0 {
+			isTTY = true
+		}
+		fmt.Print(lint.FormatRich(res, lint.ShouldUseColor(effectiveColor, isTTY)))
 	case "llm", "md", "markdown":
 		fmt.Print(lint.FormatLLM(res))
 	case "json":
@@ -244,12 +396,12 @@ func cmdLint(args []string) int {
 		return 2
 	}
 
-	if strings.ToLower(*failOn) == "none" {
+	if strings.ToLower(effectiveFailOn) == "none" {
 		return 0
 	}
-	failSev, ok := lint.ParseSeverity(*failOn)
+	failSev, ok := lint.ParseSeverity(effectiveFailOn)
 	if !ok {
-		fmt.Fprintf(os.Stderr, "nixperf lint: invalid -fail-on %q\n", *failOn)
+		fmt.Fprintf(os.Stderr, "nixperf lint: invalid -fail-on %q\n", effectiveFailOn)
 		return 2
 	}
 	for _, d := range res.Diagnostics {
@@ -276,7 +428,7 @@ func cmdProfile(args []string) int {
 	file := fs.String("file", "", "Nix file to evaluate")
 	evaluator := fs.String("evaluator", "nix", "Nix evaluator backend: nix or iets")
 	profileMode := fs.String("profile-mode", "eval", "iets flamegraph mode: eval (time) or alloc (arena bytes)")
-	format := fs.String("format", "llm", "Output format: llm, json, html")
+	format := fs.String("format", "llm", "Output format: llm, json, html, speedscope, firefox")
 	outPath := fs.String("out", "", "Write primary report to file instead of stdout")
 	jsonOut := fs.String("json-out", "", "Also write machine-readable profile JSON to this path")
 	freq := fs.Int("freq", 99, "Flamegraph sampling frequency in Hz (0 = every call)")
@@ -368,6 +520,20 @@ func cmdProfile(args []string) int {
 		}
 	case "html":
 		output = profile.FormatHTML(res)
+	case "speedscope":
+		var err error
+		output, err = profile.FormatSpeedscope(res)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "nixperf profile: %v\n", err)
+			return 2
+		}
+	case "firefox", "firefox-profiler":
+		var err error
+		output, err = profile.FormatFirefoxProfiler(res)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "nixperf profile: %v\n", err)
+			return 2
+		}
 	default:
 		fmt.Fprintf(os.Stderr, "nixperf profile: unknown format %q\n", *format)
 		return 2
@@ -390,7 +556,7 @@ func cmdProfile(args []string) int {
 
 func cmdCompare(args []string) int {
 	fs := flag.NewFlagSet("compare", flag.ContinueOnError)
-	format := fs.String("format", "llm", "Output format: llm, json")
+	format := fs.String("format", "llm", "Output format: llm, json, html")
 	maxTimeReg := fs.Float64("max-time-regression", 0, "Fail (exit 1) if wall time regresses more than this % (e.g. 10)")
 	maxRSSReg := fs.Float64("max-rss-regression", 0, "Fail (exit 1) if peak RSS regresses more than this %")
 	maxAllocReg := fs.Float64("max-alloc-regression", 0, "Fail (exit 1) if GC allocated bytes regress more than this %")
@@ -437,6 +603,8 @@ func cmdCompare(args []string) int {
 			return 2
 		}
 		fmt.Print(out)
+	case "html":
+		fmt.Print(compare.FormatDiffHTML(base, cand, res))
 	default:
 		fmt.Fprintf(os.Stderr, "nixperf compare: unknown format %q\n", *format)
 		return 2

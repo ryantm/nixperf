@@ -60,19 +60,31 @@ type CallPathEntry struct {
 	Pct     float64 `json:"pct"`
 }
 
+// FoldedStackEntry represents a normalized multi-frame call stack and its sample weight.
+// Preserving the top folded stacks enables Speedscope/Firefox exports, zoomable SVG icicle
+// flamegraphs, sandwich views, differential flamegraphs, and NixOS module attribution.
+type FoldedStackEntry struct {
+	Frames  []string `json:"frames"`
+	Samples int64    `json:"samples"`
+}
+
+const maxFoldedStacks = 500
+const maxFoldedStackDepth = 256
+
 // FlamegraphSummary is the LLM-friendly aggregated view of a folded Nix profile.
 type FlamegraphSummary struct {
-	TotalSamples    int64           `json:"total_samples"`
-	UniqueStacks    int             `json:"unique_stacks"`
-	Frequency       int             `json:"frequency"`
-	ResampledExact  bool            `json:"resampled_exact,omitempty"`
-	TopSelf         []HotspotEntry  `json:"top_self"`
-	TopInclusive    []HotspotEntry  `json:"top_inclusive"`
-	UserHotspots    []HotspotEntry  `json:"user_hotspots"`
-	TopFiles        []FileHotspot         `json:"top_files"`
-	TopCallPaths    []CallPathEntry       `json:"top_call_paths"`
-	Dominators      []DominatorChokePoint `json:"dominators,omitempty"`
-	TopCallEdges    []CallEdgeEntry       `json:"top_call_edges,omitempty"`
+	TotalSamples   int64                 `json:"total_samples"`
+	UniqueStacks   int                   `json:"unique_stacks"`
+	Frequency      int                   `json:"frequency"`
+	ResampledExact bool                  `json:"resampled_exact,omitempty"`
+	TopSelf        []HotspotEntry        `json:"top_self"`
+	TopInclusive   []HotspotEntry        `json:"top_inclusive"`
+	UserHotspots   []HotspotEntry        `json:"user_hotspots"`
+	TopFiles       []FileHotspot         `json:"top_files"`
+	TopCallPaths   []CallPathEntry       `json:"top_call_paths"`
+	FoldedStacks   []FoldedStackEntry    `json:"folded_stacks,omitempty"`
+	Dominators     []DominatorChokePoint `json:"dominators,omitempty"`
+	TopCallEdges   []CallEdgeEntry       `json:"top_call_edges,omitempty"`
 }
 
 // ParseFlamegraph aggregates Nix's folded stack output into an LLM-digestible summary.
@@ -103,6 +115,7 @@ func ParseFlamegraph(raw []byte, workDir string, freq int, topN int) *Flamegraph
 	frames := make(map[string]*frameAgg)
 	files := make(map[string]*fileAgg)
 	paths := make(map[string]int64)
+	foldedMap := make(map[string]*FoldedStackEntry)
 	frameCache := make(map[string]FrameInfo)
 	cg := newCGBuilder()
 
@@ -218,6 +231,31 @@ func ParseFlamegraph(raw []byte, workDir string, freq int, topN int) *Flamegraph
 		collapsedPath := collapseStackForLLM(parsed)
 		paths[collapsedPath] += count
 		cg.addStack(parsed, count)
+
+		// Preserve full normalized multi-frame stack (capped in depth only on extreme recursion).
+		dispFrames := make([]string, 0, min(len(parsed), maxFoldedStackDepth))
+		if len(parsed) <= maxFoldedStackDepth {
+			for _, f := range parsed {
+				dispFrames = append(dispFrames, f.Display)
+			}
+		} else {
+			half := maxFoldedStackDepth / 2
+			for _, f := range parsed[:half] {
+				dispFrames = append(dispFrames, f.Display)
+			}
+			for _, f := range parsed[len(parsed)-(maxFoldedStackDepth-half):] {
+				dispFrames = append(dispFrames, f.Display)
+			}
+		}
+		foldedKey := strings.Join(dispFrames, "\x00")
+		if existing, ok := foldedMap[foldedKey]; ok {
+			existing.Samples += count
+		} else {
+			foldedMap[foldedKey] = &FoldedStackEntry{
+				Frames:  dispFrames,
+				Samples: count,
+			}
+		}
 	}
 
 	if summary.TotalSamples == 0 {
@@ -357,6 +395,32 @@ func ParseFlamegraph(raw []byte, workDir string, freq int, topN int) *Flamegraph
 	}
 	summary.TopCallPaths = pathList
 	summary.Dominators, summary.TopCallEdges = cg.computeDominators(min(12, topN))
+
+	// Compact folded stacks sorted by sample weight descending, capped at top 500.
+	if len(foldedMap) > 0 {
+		type keyedStack struct {
+			key   string
+			entry FoldedStackEntry
+		}
+		klist := make([]keyedStack, 0, len(foldedMap))
+		for k, v := range foldedMap {
+			klist = append(klist, keyedStack{key: k, entry: *v})
+		}
+		sort.Slice(klist, func(i, j int) bool {
+			if klist[i].entry.Samples != klist[j].entry.Samples {
+				return klist[i].entry.Samples > klist[j].entry.Samples
+			}
+			return klist[i].key < klist[j].key
+		})
+		if len(klist) > maxFoldedStacks {
+			klist = klist[:maxFoldedStacks]
+		}
+		folded := make([]FoldedStackEntry, len(klist))
+		for i, ks := range klist {
+			folded[i] = ks.entry
+		}
+		summary.FoldedStacks = folded
+	}
 
 	return summary
 }

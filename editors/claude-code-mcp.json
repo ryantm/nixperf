@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "nixperf": {
+      "command": "nixperf",
+      "args": ["mcp"],
+      "env": {}
+    }
+  }
+}

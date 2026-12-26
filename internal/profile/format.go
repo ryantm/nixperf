@@ -20,7 +20,15 @@ func FormatLLM(r *ProfileResult) string {
 	var b strings.Builder
 	b.WriteString("# Nix Evaluation Performance Trace\n\n")
 
-	if r.ExitCode != 0 {
+	if r.OOMKilled {
+		fmt.Fprintf(&b, "> **OOM KILLED (Exit %d)**: Evaluation process was terminated due to memory exhaustion.\n", r.ExitCode)
+		fmt.Fprintf(&b, "> - **Observed Peak RSS**: %.1f MiB over %.1f ms", bytesToMiB(r.Process.PeakRSSBytes), r.WallMs)
+		if len(r.MemoryTimeline) >= 2 {
+			rate := memoryGrowthRateMiBPerSec(r.MemoryTimeline)
+			fmt.Fprintf(&b, " (%d live `/proc` RSS samples, avg growth %+.1f MiB/s)", len(r.MemoryTimeline), rate)
+		}
+		b.WriteString("\n> - **Partial telemetry preserved**: Check live RSS timeline, partial flamegraph (if flushed), and run `nixperf lint` to find quadratic `//` / `++` loops, infinite recursion, repeated `import nixpkgs`, or unfiltered `./.` store copies.\n\n")
+	} else if r.ExitCode != 0 {
 		fmt.Fprintf(&b, "> **Warning**: Nix evaluation exited with code `%d`.\n", r.ExitCode)
 		if r.StderrPreview != "" {
 			fmt.Fprintf(&b, "> ```\n> %s\n> ```\n\n", strings.ReplaceAll(r.StderrPreview, "\n", "\n> "))
@@ -46,8 +54,16 @@ func FormatLLM(r *ProfileResult) string {
 	b.WriteString("| --- | ---: | --- |\n")
 	fmt.Fprintf(&b, "| Wall Time | %.1f ms | User CPU %.1f ms, Sys CPU %.1f ms |\n",
 		r.WallMs, r.Process.UserCPUMs, r.Process.SysCPUMs)
-	fmt.Fprintf(&b, "| Peak RSS | %.1f MiB | Live OS resident memory high-water mark |\n",
-		bytesToMiB(r.Process.PeakRSSBytes))
+	rssNote := "Live OS resident memory high-water mark"
+	if len(r.MemoryTimeline) >= 2 {
+		rssNote = fmt.Sprintf("Live OS high-water mark (%d `/proc` samples, avg %+.1f MiB/s)",
+			len(r.MemoryTimeline), memoryGrowthRateMiBPerSec(r.MemoryTimeline))
+	}
+	if r.OOMKilled {
+		rssNote += " — **OOM KILLED**"
+	}
+	fmt.Fprintf(&b, "| Peak RSS | %.1f MiB | %s |\n",
+		bytesToMiB(r.Process.PeakRSSBytes), rssNote)
 	if r.NixStats != nil {
 		s := r.NixStats
 		d := r.Derived
@@ -204,6 +220,49 @@ func FormatLLM(r *ProfileResult) string {
 			b.WriteString("| --- | --- | ---: | ---: |\n")
 			for _, f := range fg.TopFiles[:min(10, len(fg.TopFiles))] {
 				fmt.Fprintf(&b, "| `%s` | %s | %.1f%% | %.1f%% |\n", f.NormFile, f.Scope, f.InclPct, f.SelfPct)
+			}
+			b.WriteString("\n")
+		}
+	}
+
+	// 4b. Auto-Detected NixOS / evalModules Module & Phase Attribution
+	if r.NixOSModules != nil && r.NixOSModules.Detected {
+		nm := r.NixOSModules
+		b.WriteString("## 4b. NixOS / `evalModules` Module & Phase Attribution\n\n")
+		fmt.Fprintf(&b, "- **Detected via**: %s\n", nm.DetectionReason)
+		if nm.TotalModuleSamples > 0 {
+			fmt.Fprintf(&b, "- **Module-system share**: **%.1f%%** (%s samples)\n", nm.ModuleSharePct, fmtInt(nm.TotalModuleSamples))
+		}
+		b.WriteString("\n")
+
+		if len(nm.PhaseBreakdown) > 0 {
+			b.WriteString("### `evalModules` Phase Breakdown\n\n")
+			b.WriteString("| Phase | Description | Samples | Eval % | Module % |\n")
+			b.WriteString("| --- | --- | ---: | ---: | ---: |\n")
+			for _, ph := range nm.PhaseBreakdown {
+				fmt.Fprintf(&b, "| `%s` | %s | %s | %.1f%% | %.1f%% |\n",
+					ph.Phase, ph.Label, fmtInt(ph.Samples), ph.Pct, ph.ModulePct)
+			}
+			b.WriteString("\n")
+		}
+
+		if len(nm.TopModules) > 0 {
+			b.WriteString("### Most Expensive Modules\n\n")
+			b.WriteString("| Module | Scope | Samples | Eval % | Dominant Phase |\n")
+			b.WriteString("| --- | --- | ---: | ---: | --- |\n")
+			for _, m := range nm.TopModules[:min(12, len(nm.TopModules))] {
+				fmt.Fprintf(&b, "| `%s` | %s | %s | %.1f%% | `%s` |\n",
+					m.Module, m.Scope, fmtInt(m.Samples), m.Pct, m.TopPhase)
+			}
+			b.WriteString("\n")
+		}
+
+		if len(nm.MergeHotspots) > 0 {
+			b.WriteString("### Top Module-System & Merge Hotspots\n\n")
+			b.WriteString("| Frame | Incl % | Self % |\n")
+			b.WriteString("| --- | ---: | ---: |\n")
+			for _, h := range nm.MergeHotspots[:min(8, len(nm.MergeHotspots))] {
+				fmt.Fprintf(&b, "| `%s` | %.1f%% | %.1f%% |\n", h.Display, h.InclPct, h.SelfPct)
 			}
 			b.WriteString("\n")
 		}

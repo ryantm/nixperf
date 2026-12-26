@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ryantm/nixperf/internal/profile"
+	"github.com/ryantm/nixperf/internal/stats"
 )
 
 // DuelOptions configures a head-to-head differential benchmark of the same Nix evaluation
@@ -64,6 +65,8 @@ type DuelResult struct {
 	ThunkCallDiff    ThunkCallComparison    `json:"thunk_call_diff"`
 	OutputEquivalent bool                   `json:"output_equivalent"`
 	OutputNote       string                 `json:"output_note"`
+	WallStats        *stats.StatDiff        `json:"wall_stats,omitempty"`
+	RSSStats         *stats.StatDiff        `json:"rss_stats,omitempty"`
 	NixProfile       *profile.ProfileResult `json:"nix_profile"`
 	IetsProfile      *profile.ProfileResult `json:"iets_profile"`
 	Comparison       *Result                `json:"comparison"`
@@ -213,6 +216,28 @@ func BuildDuelResult(target string, runs int, nixRes, ietsRes *profile.ProfileRe
 		winner = "nix"
 	}
 
+	var wallStats, rssStats *stats.StatDiff
+	if runs >= 2 && nixRes != nil && ietsRes != nil &&
+		nixRes.MultiRun != nil && ietsRes.MultiRun != nil &&
+		len(nixRes.MultiRun.IndividualRuns) >= 2 && len(ietsRes.MultiRun.IndividualRuns) >= 2 {
+		nixWalls := make([]float64, len(nixRes.MultiRun.IndividualRuns))
+		nixRSS := make([]float64, len(nixRes.MultiRun.IndividualRuns))
+		for i, r := range nixRes.MultiRun.IndividualRuns {
+			nixWalls[i] = r.WallMs
+			nixRSS[i] = float64(r.PeakRSSBytes) / (1024.0 * 1024.0)
+		}
+		ietsWalls := make([]float64, len(ietsRes.MultiRun.IndividualRuns))
+		ietsRSS := make([]float64, len(ietsRes.MultiRun.IndividualRuns))
+		for i, r := range ietsRes.MultiRun.IndividualRuns {
+			ietsWalls[i] = r.WallMs
+			ietsRSS[i] = float64(r.PeakRSSBytes) / (1024.0 * 1024.0)
+		}
+		ws := stats.CompareSamples(nixWalls, ietsWalls)
+		rs := stats.CompareSamples(nixRSS, ietsRSS)
+		wallStats = &ws
+		rssStats = &rs
+	}
+
 	return &DuelResult{
 		SchemaVersion:    "1",
 		Timestamp:        time.Now().UTC().Format(time.RFC3339),
@@ -227,6 +252,8 @@ func BuildDuelResult(target string, runs int, nixRes, ietsRes *profile.ProfileRe
 		ThunkCallDiff:    tc,
 		OutputEquivalent: equiv,
 		OutputNote:       outNote,
+		WallStats:        wallStats,
+		RSSStats:         rssStats,
 		NixProfile:       nixRes,
 		IetsProfile:      ietsRes,
 		Comparison:       comp,
@@ -296,12 +323,20 @@ func FormatDuelLLM(d *DuelResult) string {
 		ietsRSS = float64(d.IetsProfile.Process.PeakRSSBytes) / (1024.0 * 1024.0)
 		ietsCPU = d.IetsProfile.Derived.EvalCPUMs
 	}
-	fmt.Fprintf(&b, "| Wall Time | %.1f ms | %.1f ms | %+.1f ms (**%.2fx** speedup) |\n",
-		nixWall, ietsWall, d.WallDeltaMs, d.SpeedupFactor)
+	wallExtra := ""
+	if d.WallStats != nil {
+		wallExtra = " · " + d.WallStats.FormatBenchstat()
+	}
+	fmt.Fprintf(&b, "| Wall Time | %.1f ms | %.1f ms | %+.1f ms (**%.2fx** speedup)%s |\n",
+		nixWall, ietsWall, d.WallDeltaMs, d.SpeedupFactor, wallExtra)
 	fmt.Fprintf(&b, "| Eval CPU Time | %.1f ms | %.1f ms | %+.1f ms |\n",
 		nixCPU, ietsCPU, ietsCPU-nixCPU)
-	fmt.Fprintf(&b, "| Peak RSS | %.1f MiB | %.1f MiB | %+.1f MiB (%.2fx) |\n",
-		nixRSS, ietsRSS, d.RSSDeltaMiB, d.RSSRatio)
+	rssExtra := ""
+	if d.RSSStats != nil {
+		rssExtra = " · " + d.RSSStats.FormatBenchstat()
+	}
+	fmt.Fprintf(&b, "| Peak RSS | %.1f MiB | %.1f MiB | %+.1f MiB (%.2fx)%s |\n",
+		nixRSS, ietsRSS, d.RSSDeltaMiB, d.RSSRatio, rssExtra)
 	fmt.Fprintf(&b, "| Allocations (GC vs Bump Arena) | %.2f MiB (Boehm GC) | %.2f MiB (bump arena) | %.2fx |\n",
 		float64(d.ArenaVsGC.NixGCTotalBytes)/(1024.0*1024.0),
 		float64(d.ArenaVsGC.IetsArenaBytes)/(1024.0*1024.0),
@@ -311,6 +346,27 @@ func FormatDuelLLM(d *DuelResult) string {
 	fmt.Fprintf(&b, "| Function Calls | %d | %d | %.2fx |\n",
 		d.ThunkCallDiff.NixFunctionCalls, d.ThunkCallDiff.IetsFunctionCalls, d.ThunkCallDiff.CallRatio)
 	b.WriteString("\n")
+
+	if d.WallStats != nil || d.RSSStats != nil {
+		b.WriteString("### Statistical Confidence\n\n")
+		if d.WallStats != nil {
+			sig := "not significant"
+			if d.WallStats.Significant {
+				sig = "statistically significant"
+			}
+			fmt.Fprintf(&b, "- **Wall Time**: %s · 95%% CI `[%+.1f%%, %+.1f%%]` (%s, %s)\n",
+				d.WallStats.FormatBenchstat(), d.WallStats.CILowPct, d.WallStats.CIHighPct, d.WallStats.Test, sig)
+		}
+		if d.RSSStats != nil {
+			sig := "not significant"
+			if d.RSSStats.Significant {
+				sig = "statistically significant"
+			}
+			fmt.Fprintf(&b, "- **Peak RSS**: %s · 95%% CI `[%+.1f%%, %+.1f%%]` (%s, %s)\n",
+				d.RSSStats.FormatBenchstat(), d.RSSStats.CILowPct, d.RSSStats.CIHighPct, d.RSSStats.Test, sig)
+		}
+		b.WriteString("\n")
+	}
 
 	// 2. Allocator & Execution Model Breakdown
 	b.WriteString("## 2. Boehm GC (`nix`) vs Bump Arena (`iets`)\n\n")

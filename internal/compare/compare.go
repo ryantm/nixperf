@@ -8,17 +8,20 @@ import (
 	"strings"
 
 	"github.com/ryantm/nixperf/internal/profile"
+	"github.com/ryantm/nixperf/internal/stats"
 )
 
 // MetricDelta captures before/after values and percentage change for one metric.
 type MetricDelta struct {
-	Name      string  `json:"name"`
-	Unit      string  `json:"unit"`
-	Before    float64 `json:"before"`
-	After     float64 `json:"after"`
-	Delta     float64 `json:"delta"`
-	DeltaPct  float64 `json:"delta_pct"`
-	LowerGood bool    `json:"lower_good"`
+	Name          string          `json:"name"`
+	Unit          string          `json:"unit"`
+	Before        float64         `json:"before"`
+	After         float64         `json:"after"`
+	Delta         float64         `json:"delta"`
+	DeltaPct      float64         `json:"delta_pct"`
+	LowerGood     bool            `json:"lower_good"`
+	Deterministic bool            `json:"deterministic"`
+	Stats         *stats.StatDiff `json:"stats,omitempty"`
 }
 
 // HotspotDelta captures how a frame's sample share changed between baseline and candidate.
@@ -48,6 +51,7 @@ type Thresholds struct {
 // Result holds the complete comparison between two profiles.
 type Result struct {
 	Verdict           string         `json:"verdict"` // "IMPROVED", "REGRESSED", "NEUTRAL"
+	HasMultiRunStats  bool           `json:"has_multi_run_stats,omitempty"`
 	GateFailed        bool           `json:"gate_failed"`
 	GateFailures      []string       `json:"gate_failures,omitempty"`
 	Metrics           []MetricDelta  `json:"metrics"`
@@ -63,7 +67,68 @@ type Result struct {
 func Compare(base, cand *profile.ProfileResult, th Thresholds) *Result {
 	res := &Result{}
 
-	addMetric := func(name, unit string, before, after float64) MetricDelta {
+	hasMultiRun := base.MultiRun != nil && cand.MultiRun != nil &&
+		len(base.MultiRun.IndividualRuns) >= 2 && len(cand.MultiRun.IndividualRuns) >= 2
+	res.HasMultiRunStats = hasMultiRun
+
+	var wallStats, cpuStats, rssStats, allocStats *stats.StatDiff
+	if hasMultiRun {
+		bRuns := base.MultiRun.IndividualRuns
+		cRuns := cand.MultiRun.IndividualRuns
+
+		extract := func(runs []profile.RunSummary, fn func(profile.RunSummary) float64) []float64 {
+			out := make([]float64, len(runs))
+			for i, r := range runs {
+				out[i] = fn(r)
+			}
+			return out
+		}
+		maybeCompare := func(bv, cv []float64, topBefore, topAfter float64) *stats.StatDiff {
+			nonZero := false
+			for _, v := range bv {
+				if v != 0 {
+					nonZero = true
+					break
+				}
+			}
+			if !nonZero {
+				for _, v := range cv {
+					if v != 0 {
+						nonZero = true
+						break
+					}
+				}
+			}
+			if !nonZero && (topBefore != 0 || topAfter != 0) {
+				return nil
+			}
+			sd := stats.CompareSamples(bv, cv)
+			return &sd
+		}
+
+		wallStats = maybeCompare(
+			extract(bRuns, func(r profile.RunSummary) float64 { return r.WallMs }),
+			extract(cRuns, func(r profile.RunSummary) float64 { return r.WallMs }),
+			base.WallMs, cand.WallMs,
+		)
+		cpuStats = maybeCompare(
+			extract(bRuns, func(r profile.RunSummary) float64 { return r.EvalCPUMs }),
+			extract(cRuns, func(r profile.RunSummary) float64 { return r.EvalCPUMs }),
+			base.Derived.EvalCPUMs, cand.Derived.EvalCPUMs,
+		)
+		rssStats = maybeCompare(
+			extract(bRuns, func(r profile.RunSummary) float64 { return float64(r.PeakRSSBytes) / (1024 * 1024) }),
+			extract(cRuns, func(r profile.RunSummary) float64 { return float64(r.PeakRSSBytes) / (1024 * 1024) }),
+			float64(base.Process.PeakRSSBytes)/(1024*1024), float64(cand.Process.PeakRSSBytes)/(1024*1024),
+		)
+		allocStats = maybeCompare(
+			extract(bRuns, func(r profile.RunSummary) float64 { return float64(r.GCTotalBytes) / (1024 * 1024) }),
+			extract(cRuns, func(r profile.RunSummary) float64 { return float64(r.GCTotalBytes) / (1024 * 1024) }),
+			float64(base.Derived.GCTotalBytes)/(1024*1024), float64(cand.Derived.GCTotalBytes)/(1024*1024),
+		)
+	}
+
+	addMetric := func(name, unit string, before, after float64, deterministic bool, st *stats.StatDiff) MetricDelta {
 		delta := after - before
 		pct := 0.0
 		if before != 0 {
@@ -72,30 +137,32 @@ func Compare(base, cand *profile.ProfileResult, th Thresholds) *Result {
 			pct = 100.0
 		}
 		m := MetricDelta{
-			Name:      name,
-			Unit:      unit,
-			Before:    before,
-			After:     after,
-			Delta:     delta,
-			DeltaPct:  pct,
-			LowerGood: true,
+			Name:          name,
+			Unit:          unit,
+			Before:        before,
+			After:         after,
+			Delta:         delta,
+			DeltaPct:      pct,
+			LowerGood:     true,
+			Deterministic: deterministic,
+			Stats:         st,
 		}
 		res.Metrics = append(res.Metrics, m)
 		return m
 	}
 
-	wallM := addMetric("Wall Time", "ms", base.WallMs, cand.WallMs)
-	cpuM := addMetric("Eval CPU Time", "ms", base.Derived.EvalCPUMs, cand.Derived.EvalCPUMs)
-	addMetric("GC Time", "ms", base.Derived.GCTimeMs, cand.Derived.GCTimeMs)
-	rssM := addMetric("Peak RSS", "MiB", float64(base.Process.PeakRSSBytes)/(1024*1024), float64(cand.Process.PeakRSSBytes)/(1024*1024))
-	allocM := addMetric("GC Total Allocated", "MiB", float64(base.Derived.GCTotalBytes)/(1024*1024), float64(cand.Derived.GCTotalBytes)/(1024*1024))
+	wallM := addMetric("Wall Time", "ms", base.WallMs, cand.WallMs, false, wallStats)
+	cpuM := addMetric("Eval CPU Time", "ms", base.Derived.EvalCPUMs, cand.Derived.EvalCPUMs, false, cpuStats)
+	addMetric("GC Time", "ms", base.Derived.GCTimeMs, cand.Derived.GCTimeMs, false, nil)
+	rssM := addMetric("Peak RSS", "MiB", float64(base.Process.PeakRSSBytes)/(1024*1024), float64(cand.Process.PeakRSSBytes)/(1024*1024), false, rssStats)
+	allocM := addMetric("GC Total Allocated", "MiB", float64(base.Derived.GCTotalBytes)/(1024*1024), float64(cand.Derived.GCTotalBytes)/(1024*1024), true, allocStats)
 
 	if base.NixStats != nil && cand.NixStats != nil {
-		addMetric("Thunks Created", "count", float64(base.NixStats.NrThunks), float64(cand.NixStats.NrThunks))
-		addMetric("Function Calls", "count", float64(base.NixStats.NrFunctionCalls), float64(cand.NixStats.NrFunctionCalls))
-		addMetric("PrimOp Calls", "count", float64(base.NixStats.NrPrimOpCalls), float64(cand.NixStats.NrPrimOpCalls))
-		addMetric("AttrSet // Copies", "count", float64(base.NixStats.NrOpUpdateValuesCopied), float64(cand.NixStats.NrOpUpdateValuesCopied))
-		addMetric("List ++ Concats", "count", float64(base.NixStats.List.Concats), float64(cand.NixStats.List.Concats))
+		addMetric("Thunks Created", "count", float64(base.NixStats.NrThunks), float64(cand.NixStats.NrThunks), true, nil)
+		addMetric("Function Calls", "count", float64(base.NixStats.NrFunctionCalls), float64(cand.NixStats.NrFunctionCalls), true, nil)
+		addMetric("PrimOp Calls", "count", float64(base.NixStats.NrPrimOpCalls), float64(cand.NixStats.NrPrimOpCalls), true, nil)
+		addMetric("AttrSet // Copies", "count", float64(base.NixStats.NrOpUpdateValuesCopied), float64(cand.NixStats.NrOpUpdateValuesCopied), true, nil)
+		addMetric("List ++ Concats", "count", float64(base.NixStats.List.Concats), float64(cand.NixStats.List.Concats), true, nil)
 	}
 
 	// Regression gates
@@ -118,11 +185,45 @@ func Compare(base, cand *profile.ProfileResult, th Thresholds) *Result {
 	// Overall verdict
 	improvedScore := 0
 	regressedScore := 0
-	for _, m := range []MetricDelta{wallM, cpuM, rssM, allocM} {
-		if m.DeltaPct <= -5.0 {
-			improvedScore++
-		} else if m.DeltaPct >= 5.0 {
-			regressedScore++
+	if hasMultiRun {
+		// Require statistical significance (p < 0.05 & 95% CI excludes 0) on noisy metrics,
+		// or any >= 5% change on deterministic 0%-noise counters.
+		for _, m := range res.Metrics {
+			if m.Deterministic {
+				if m.DeltaPct <= -5.0 {
+					improvedScore++
+				} else if m.DeltaPct >= 5.0 {
+					regressedScore++
+				}
+				continue
+			}
+			if m.Stats != nil && m.Stats.Significant && m.Stats.PValue < 0.05 {
+				if m.DeltaPct <= -1.0 {
+					improvedScore++
+				} else if m.DeltaPct >= 1.0 {
+					regressedScore++
+				}
+			}
+		}
+	} else {
+		for _, m := range []MetricDelta{wallM, cpuM, rssM, allocM} {
+			if m.DeltaPct <= -5.0 {
+				improvedScore++
+			} else if m.DeltaPct >= 5.0 {
+				regressedScore++
+			}
+		}
+		if improvedScore == 0 && regressedScore == 0 {
+			for _, m := range res.Metrics {
+				if !m.Deterministic {
+					continue
+				}
+				if m.DeltaPct <= -5.0 {
+					improvedScore++
+				} else if m.DeltaPct >= 5.0 {
+					regressedScore++
+				}
+			}
 		}
 	}
 	switch {
@@ -309,8 +410,8 @@ func FormatLLM(res *Result) string {
 	}
 
 	b.WriteString("## Metric Deltas\n\n")
-	b.WriteString("| Metric | Baseline | Candidate | Delta | Change |\n")
-	b.WriteString("| --- | ---: | ---: | ---: | ---: |\n")
+	b.WriteString("| Metric | Kind | Baseline | Candidate | Delta | Change | Confidence |\n")
+	b.WriteString("| --- | --- | ---: | ---: | ---: | ---: | --- |\n")
 	for _, m := range res.Metrics {
 		fmtVal := func(v float64) string {
 			if m.Unit == "count" {
@@ -322,14 +423,29 @@ func FormatLLM(res *Result) string {
 		if m.Delta > 0 {
 			sign = "+"
 		}
-		tag := ""
-		if m.DeltaPct <= -5.0 {
-			tag = " (better)"
-		} else if m.DeltaPct >= 5.0 {
-			tag = " (worse)"
+		kind := "noisy"
+		if m.Deterministic {
+			kind = "deterministic"
 		}
-		fmt.Fprintf(&b, "| %s | %s | %s | %s%s | %s%.1f%%%s |\n",
-			m.Name, fmtVal(m.Before), fmtVal(m.After), sign, fmtVal(m.Delta), sign, m.DeltaPct, tag)
+		tag := ""
+		if m.Stats != nil && !m.Deterministic {
+			if m.Stats.Significant && m.DeltaPct <= -1.0 {
+				tag = " (better)"
+			} else if m.Stats.Significant && m.DeltaPct >= 1.0 {
+				tag = " (worse)"
+			} else if math.Abs(m.DeltaPct) >= 5.0 {
+				tag = " (noise)"
+			}
+		} else {
+			if m.DeltaPct <= -5.0 {
+				tag = " (better)"
+			} else if m.DeltaPct >= 5.0 {
+				tag = " (worse)"
+			}
+		}
+		conf := formatMetricConfidence(m)
+		fmt.Fprintf(&b, "| %s | %s | %s | %s | %s%s | %s%.1f%%%s | %s |\n",
+			m.Name, kind, fmtVal(m.Before), fmtVal(m.After), sign, fmtVal(m.Delta), sign, m.DeltaPct, tag, conf)
 	}
 	b.WriteString("\n")
 
@@ -398,4 +514,41 @@ func FormatJSON(res *Result) (string, error) {
 		return "", err
 	}
 	return string(raw) + "\n", nil
+}
+
+func formatMetricConfidence(m MetricDelta) string {
+	if m.Stats == nil {
+		if m.Deterministic {
+			return "0% noise"
+		}
+		return "single run"
+	}
+	s := m.Stats
+	var pStr string
+	if s.PValue < 0.001 {
+		pStr = "p<0.001"
+	} else {
+		pStr = fmt.Sprintf("p=%.3f", s.PValue)
+	}
+	var nStr string
+	if s.BaseN == s.CandN {
+		nStr = fmt.Sprintf("n=%d", s.BaseN)
+	} else {
+		nStr = fmt.Sprintf("n=%d+%d", s.BaseN, s.CandN)
+	}
+	sigTag := "not sig"
+	if s.Significant {
+		sigTag = "sig"
+	}
+	prefix := ""
+	if m.Deterministic {
+		prefix = "0% noise · "
+	}
+	out := fmt.Sprintf("%s95%% CI [%+.1f%%, %+.1f%%], %s, %s (%s)",
+		prefix, s.CILowPct, s.CIHighPct, pStr, nStr, sigTag)
+	outliers := len(s.OutliersBase) + len(s.OutliersCand)
+	if outliers > 0 {
+		out += fmt.Sprintf(" · %d outlier(s)", outliers)
+	}
+	return out
 }

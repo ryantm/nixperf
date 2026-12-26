@@ -1,0 +1,35 @@
+# pre-commit / git-hooks.nix hook definitions for nixperf
+#
+# Usage with pre-commit (.pre-commit-config.yaml):
+#   repos:
+#     - repo: local
+#       hooks:
+#         - id: nixperf-lint
+#           name: nixperf lint
+#           entry: nixperf lint -fail-on warning
+#           language: system
+#           types: [nix]
+#
+# Usage with git-hooks.nix / pre-commit-hooks.nix:
+#   hooks.nixperf-lint = {
+#     enable = true;
+#     name = "nixperf lint";
+#     entry = "${nixperf}/bin/nixperf lint -fail-on warning";
+#     types = [ "nix" ];
+#   };
+
+- id: nixperf-lint
+  name: nixperf lint
+  description: Check Nix files for pathological evaluation performance patterns
+  entry: nixperf lint -fail-on warning
+  language: system
+  types: [nix]
+  pass_filenames: true
+
+- id: nixperf-lint-fix
+  name: nixperf lint (auto-fix)
+  description: Automatically fix safe pathological Nix performance patterns in place
+  entry: nixperf lint -fix -fail-on warning
+  language: system
+  types: [nix]
+  pass_filenames: true

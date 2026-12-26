@@ -1,0 +1,354 @@
+name: nixperf
+description: Ultra-fast Nix performance linter, evaluation regression gate, and empirical Big-O complexity profiler
+author: ryantm
+branding:
+  icon: zap
+  color: blue
+
+inputs:
+  mode:
+    description: "Execution mode: lint, compare, or complexity"
+    required: false
+    default: "lint"
+  paths:
+    description: "Space-separated paths to lint (used when mode is lint)"
+    required: false
+    default: "."
+  preset:
+    description: "Lint rule preset: recommended, minimal, strict, iets, or nixos"
+    required: false
+    default: "recommended"
+  diff-only:
+    description: "Only report lint findings on lines changed relative to base-ref (true/false)"
+    required: false
+    default: "true"
+  base-ref:
+    description: "Git base ref for diff-only ratcheting"
+    required: false
+    default: "${{ github.event.pull_request.base.sha || 'HEAD~1' }}"
+  fail-on:
+    description: "Fail CI on lint findings at or above severity: error, warning, info, or none"
+    required: false
+    default: "warning"
+  sarif-file:
+    description: "Optional path to write SARIF 2.1.0 output in lint mode (e.g. nixperf.sarif)"
+    required: false
+    default: ""
+  baseline-json:
+    description: "Baseline profile JSON path (required when mode is compare)"
+    required: false
+    default: ""
+  candidate-json:
+    description: "Candidate profile JSON path (required when mode is compare)"
+    required: false
+    default: ""
+  max-time-regression:
+    description: "Maximum allowed wall-time regression percentage in compare mode (e.g. 10)"
+    required: false
+    default: ""
+  max-rss-regression:
+    description: "Maximum allowed peak-RSS regression percentage in compare mode (e.g. 15)"
+    required: false
+    default: ""
+  complexity-file:
+    description: "Nix file to analyze in complexity mode"
+    required: false
+    default: ""
+  complexity-expr:
+    description: "Nix function expression (n: ...) to analyze in complexity mode"
+    required: false
+    default: ""
+  complexity-hunt:
+    description: "Run autonomous library complexity hunt (-hunt) in complexity mode (true/false)"
+    required: false
+    default: "false"
+  complexity-fail-superlinear:
+    description: "Fail if superlinear O(N^2)+ scaling is detected in complexity mode (true/false)"
+    required: false
+    default: "true"
+  comment-pr:
+    description: "Post or update a sticky PR comment with the nixperf report (true/false)"
+    required: false
+    default: "false"
+  github-token:
+    description: "GitHub token used to post sticky PR comments when comment-pr is true"
+    required: false
+    default: "${{ github.token }}"
+  install-method:
+    description: "How to obtain nixperf: auto, path, nix, or go"
+    required: false
+    default: "auto"
+
+outputs:
+  exit-code:
+    description: "Exit code returned by nixperf"
+    value: ${{ steps.run.outputs.exit-code }}
+  sarif-file:
+    description: "Path to generated SARIF file (empty if not requested)"
+    value: ${{ steps.run.outputs.sarif-file }}
+  report-file:
+    description: "Path to generated Markdown/LLM report file"
+    value: ${{ steps.run.outputs.report-file }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install or locate nixperf
+      id: install
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INSTALL_METHOD: ${{ inputs.install-method }}
+      run: |
+        set -euo pipefail
+        BIN_DIR="${RUNNER_TEMP}/nixperf-bin"
+        mkdir -p "$BIN_DIR"
+
+        resolve_bin() {
+          case "$INSTALL_METHOD" in
+            path)
+              command -v nixperf >/dev/null 2>&1 || {
+                echo "::error::nixperf not found on PATH (install-method=path)"
+                exit 1
+              }
+              return 0
+              ;;
+            nix)
+              nix build "${ACTION_PATH}#nixperf" -o "${BIN_DIR}/result"
+              cp "${BIN_DIR}/result/bin/nixperf" "${BIN_DIR}/nixperf"
+              ;;
+            go)
+              (cd "$ACTION_PATH" && go build -trimpath -ldflags="-s -w" -o "${BIN_DIR}/nixperf" ./cmd/nixperf)
+              ;;
+            auto)
+              if command -v nixperf >/dev/null 2>&1; then
+                echo "Using existing nixperf on PATH: $(command -v nixperf)"
+                return 0
+              elif command -v go >/dev/null 2>&1 && [ -f "${ACTION_PATH}/go.mod" ]; then
+                echo "Building nixperf with Go from ${ACTION_PATH}"
+                (cd "$ACTION_PATH" && go build -trimpath -ldflags="-s -w" -o "${BIN_DIR}/nixperf" ./cmd/nixperf)
+              elif command -v nix >/dev/null 2>&1 && [ -f "${ACTION_PATH}/flake.nix" ]; then
+                echo "Building nixperf with Nix from ${ACTION_PATH}"
+                nix build "${ACTION_PATH}#nixperf" -o "${BIN_DIR}/result"
+                cp "${BIN_DIR}/result/bin/nixperf" "${BIN_DIR}/nixperf"
+              else
+                echo "::error::Could not locate or build nixperf (need nixperf on PATH, go, or nix)"
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error::Unsupported install-method: ${INSTALL_METHOD} (expected auto, path, nix, or go)"
+              exit 1
+              ;;
+          esac
+          chmod +x "${BIN_DIR}/nixperf"
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+        }
+
+        resolve_bin
+
+    - name: Run nixperf
+      id: run
+      shell: bash
+      env:
+        NIXPERF_MODE: ${{ inputs.mode }}
+        NIXPERF_PATHS: ${{ inputs.paths }}
+        NIXPERF_PRESET: ${{ inputs.preset }}
+        NIXPERF_DIFF_ONLY: ${{ inputs.diff-only }}
+        NIXPERF_BASE_REF: ${{ inputs.base-ref }}
+        NIXPERF_FAIL_ON: ${{ inputs.fail-on }}
+        NIXPERF_SARIF_FILE: ${{ inputs.sarif-file }}
+        NIXPERF_BASELINE_JSON: ${{ inputs.baseline-json }}
+        NIXPERF_CANDIDATE_JSON: ${{ inputs.candidate-json }}
+        NIXPERF_MAX_TIME_REGRESSION: ${{ inputs.max-time-regression }}
+        NIXPERF_MAX_RSS_REGRESSION: ${{ inputs.max-rss-regression }}
+        NIXPERF_COMPLEXITY_FILE: ${{ inputs.complexity-file }}
+        NIXPERF_COMPLEXITY_EXPR: ${{ inputs.complexity-expr }}
+        NIXPERF_COMPLEXITY_HUNT: ${{ inputs.complexity-hunt }}
+        NIXPERF_COMPLEXITY_FAIL_SUPERLINEAR: ${{ inputs.complexity-fail-superlinear }}
+      run: |
+        set -euo pipefail
+
+        REPORT_FILE="${RUNNER_TEMP}/nixperf-report.md"
+        : > "$REPORT_FILE"
+        EXIT_CODE=0
+
+        case "$NIXPERF_MODE" in
+          lint)
+            LINT_HELP="$(nixperf lint -h 2>&1 || true)"
+            COMMON_ARGS=()
+
+            if [ -n "$NIXPERF_PRESET" ] && printf '%s\n' "$LINT_HELP" | grep -q -- '-preset'; then
+              COMMON_ARGS+=(-preset "$NIXPERF_PRESET")
+            fi
+
+            if [ "$NIXPERF_DIFF_ONLY" = "true" ]; then
+              if printf '%s\n' "$LINT_HELP" | grep -q -- '-diff-only'; then
+                COMMON_ARGS+=(-diff-only)
+              fi
+              if [ -n "$NIXPERF_BASE_REF" ] && printf '%s\n' "$LINT_HELP" | grep -q -- '-new-from-rev'; then
+                COMMON_ARGS+=(-new-from-rev "$NIXPERF_BASE_REF")
+              fi
+            fi
+
+            # Split paths on whitespace without glob expansion.
+            set -f
+            read -r -a TARGET_PATHS <<< "$NIXPERF_PATHS"
+            set +f
+            if [ "${#TARGET_PATHS[@]}" -eq 0 ]; then
+              TARGET_PATHS=(".")
+            fi
+
+            # Emit GitHub workflow annotations and capture gate exit code.
+            set +e
+            nixperf lint -format github -fail-on "$NIXPERF_FAIL_ON" "${COMMON_ARGS[@]}" "${TARGET_PATHS[@]}"
+            EXIT_CODE=$?
+            set -e
+
+            # Generate readable Markdown/LLM report for job summary and optional PR comment.
+            nixperf lint -format llm -fail-on none "${COMMON_ARGS[@]}" "${TARGET_PATHS[@]}" > "$REPORT_FILE" || true
+
+            # Optionally emit SARIF 2.1.0 report.
+            if [ -n "$NIXPERF_SARIF_FILE" ]; then
+              mkdir -p "$(dirname "$NIXPERF_SARIF_FILE")"
+              nixperf lint -format sarif -fail-on none "${COMMON_ARGS[@]}" "${TARGET_PATHS[@]}" > "$NIXPERF_SARIF_FILE"
+            fi
+            ;;
+
+          compare)
+            if [ -z "$NIXPERF_BASELINE_JSON" ] || [ -z "$NIXPERF_CANDIDATE_JSON" ]; then
+              echo "::error::baseline-json and candidate-json are required when mode=compare"
+              exit 1
+            fi
+
+            COMPARE_ARGS=(-format llm)
+            if [ -n "$NIXPERF_MAX_TIME_REGRESSION" ]; then
+              COMPARE_ARGS+=(-max-time-regression "$NIXPERF_MAX_TIME_REGRESSION")
+            fi
+            if [ -n "$NIXPERF_MAX_RSS_REGRESSION" ]; then
+              COMPARE_ARGS+=(-max-rss-regression "$NIXPERF_MAX_RSS_REGRESSION")
+            fi
+
+            set +e
+            nixperf compare "${COMPARE_ARGS[@]}" "$NIXPERF_BASELINE_JSON" "$NIXPERF_CANDIDATE_JSON" | tee "$REPORT_FILE"
+            EXIT_CODE=${PIPESTATUS[0]}
+            set -e
+            ;;
+
+          complexity)
+            COMPLEXITY_ARGS=(-format llm)
+            if [ -n "$NIXPERF_COMPLEXITY_FILE" ]; then
+              COMPLEXITY_ARGS+=(-file "$NIXPERF_COMPLEXITY_FILE")
+            fi
+            if [ -n "$NIXPERF_COMPLEXITY_EXPR" ]; then
+              COMPLEXITY_ARGS+=(-expr "$NIXPERF_COMPLEXITY_EXPR")
+            fi
+            if [ "$NIXPERF_COMPLEXITY_HUNT" = "true" ]; then
+              COMPLEXITY_ARGS+=(-hunt)
+            fi
+            if [ "$NIXPERF_COMPLEXITY_FAIL_SUPERLINEAR" = "true" ]; then
+              COMPLEXITY_ARGS+=(-fail-superlinear)
+            fi
+
+            set +e
+            nixperf complexity "${COMPLEXITY_ARGS[@]}" | tee "$REPORT_FILE"
+            EXIT_CODE=${PIPESTATUS[0]}
+            set -e
+            ;;
+
+          *)
+            echo "::error::Unsupported mode: ${NIXPERF_MODE} (expected lint, compare, or complexity)"
+            exit 1
+            ;;
+        esac
+
+        if [ -s "$REPORT_FILE" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          {
+            echo "## nixperf (${NIXPERF_MODE})"
+            echo ""
+            cat "$REPORT_FILE"
+          } >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+        echo "exit-code=${EXIT_CODE}" >> "$GITHUB_OUTPUT"
+        echo "sarif-file=${NIXPERF_SARIF_FILE}" >> "$GITHUB_OUTPUT"
+        echo "report-file=${REPORT_FILE}" >> "$GITHUB_OUTPUT"
+
+    - name: Post or update sticky PR comment
+      if: >-
+        always() &&
+        inputs.comment-pr == 'true' &&
+        (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') &&
+        steps.run.outputs.report-file != ''
+      uses: actions/github-script@v7
+      env:
+        NIXPERF_MODE: ${{ inputs.mode }}
+        NIXPERF_EXIT_CODE: ${{ steps.run.outputs.exit-code }}
+        NIXPERF_REPORT_FILE: ${{ steps.run.outputs.report-file }}
+      with:
+        github-token: ${{ inputs.github-token }}
+        script: |
+          const fs = require('fs');
+          const marker = '<!-- nixperf-pr-comment -->';
+          const mode = process.env.NIXPERF_MODE || 'lint';
+          const exitCode = process.env.NIXPERF_EXIT_CODE || '0';
+          const reportPath = process.env.NIXPERF_REPORT_FILE;
+
+          let report = '';
+          if (reportPath && fs.existsSync(reportPath)) {
+            report = fs.readFileSync(reportPath, 'utf8').trim();
+          }
+          if (!report) {
+            report = 'No issues or regressions reported.';
+          }
+
+          const maxLen = 60000;
+          if (report.length > maxLen) {
+            report = report.slice(0, maxLen) + '\n\n...(truncated)';
+          }
+
+          const statusBadge = exitCode === '0' ? 'PASS' : 'FAIL';
+          const body = [
+            marker,
+            `### nixperf (${mode}) — ${statusBadge}`,
+            '',
+            report,
+          ].join('\n');
+
+          const { owner, repo } = context.repo;
+          const issueNumber = context.issue.number;
+
+          const comments = await github.paginate(github.rest.issues.listComments, {
+            owner,
+            repo,
+            issue_number: issueNumber,
+            per_page: 100,
+          });
+
+          const existing = comments.find(
+            (c) => c.body && c.body.includes(marker)
+          );
+
+          if (existing) {
+            await github.rest.issues.updateComment({
+              owner,
+              repo,
+              comment_id: existing.id,
+              body,
+            });
+          } else {
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number: issueNumber,
+              body,
+            });
+          }
+
+    - name: Enforce nixperf exit code
+      if: always()
+      shell: bash
+      env:
+        NIXPERF_EXIT_CODE: ${{ steps.run.outputs.exit-code }}
+      run: |
+        exit "${NIXPERF_EXIT_CODE:-1}"

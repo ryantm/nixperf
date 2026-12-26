@@ -117,7 +117,12 @@ func runSingleIets(ctx context.Context, opts Options, freq int, saveRaw bool) (*
 	cmd.Stderr = &stderrBuf
 
 	start := time.Now()
-	runErr := cmd.Run()
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("failed to execute %s: %w", bin, err)
+	}
+	sampler := startMemSampler(cmd.Process.Pid, start, defaultMemSampleInterval)
+	runErr := cmd.Wait()
+	timeline, sampledPeakRSS := sampler.Stop()
 	wall := time.Since(start)
 
 	exitCode := 0
@@ -130,6 +135,9 @@ func runSingleIets(ctx context.Context, opts Options, freq int, saveRaw bool) (*
 	}
 
 	pm := extractProcessMetrics(cmd.ProcessState)
+	if sampledPeakRSS > pm.PeakRSSBytes {
+		pm.PeakRSSBytes = sampledPeakRSS
+	}
 	ietsStats, synthNix := ParseIetsStats(stderrBuf.Bytes())
 	if ietsStats != nil {
 		ietsStats.ProfileMode = mode
@@ -151,21 +159,25 @@ func runSingleIets(ctx context.Context, opts Options, freq int, saveRaw bool) (*
 		synthNix.Time.CPU = (pm.UserCPUMs + pm.SysCPUMs) / 1000.0
 		synthNix.CPUTime = synthNix.Time.CPU
 	}
+	stderrStr := stderrBuf.String()
+	oomKilled, exitCode := detectOOMKilled(ctx, exitCode, cmd.ProcessState, stderrStr, timeline, pm.PeakRSSBytes)
 
 	res := &ProfileResult{
-		SchemaVersion: "1",
-		Timestamp:     time.Now().UTC().Format(time.RFC3339),
-		Evaluator:     "iets",
-		Command:       append([]string{bin}, args...),
-		WorkDir:       opts.WorkDir,
-		ExitCode:      exitCode,
-		WallMs:        float64(wall.Microseconds()) / 1000.0,
-		Process:       pm,
-		NixStats:      synthNix,
-		IetsStats:     ietsStats,
-		StdoutPreview: truncatePreview(stdoutBuf.String(), 300),
-		StdoutHash:    hashNormalizedOutput(stdoutBuf.Bytes()),
-		StderrPreview: truncatePreview(filterIetsNoiseStderr(stderrBuf.String()), 600),
+		SchemaVersion:  "1",
+		Timestamp:      time.Now().UTC().Format(time.RFC3339),
+		Evaluator:      "iets",
+		Command:        append([]string{bin}, args...),
+		WorkDir:        opts.WorkDir,
+		ExitCode:       exitCode,
+		WallMs:         float64(wall.Microseconds()) / 1000.0,
+		Process:        pm,
+		NixStats:       synthNix,
+		IetsStats:      ietsStats,
+		MemoryTimeline: timeline,
+		OOMKilled:      oomKilled,
+		StdoutPreview:  truncatePreview(stdoutBuf.String(), 300),
+		StdoutHash:     hashNormalizedOutput(stdoutBuf.Bytes()),
+		StderrPreview:  truncatePreview(filterIetsNoiseStderr(stderrStr), 600),
 	}
 	if synthNix != nil {
 		res.Derived = ComputeDerivedStats(synthNix, opts.WorkDir, opts.TopN)

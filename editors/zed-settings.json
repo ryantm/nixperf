@@ -1,0 +1,24 @@
+{
+  "lsp": {
+    "nixperf": {
+      "binary": {
+        "path": "nixperf",
+        "arguments": ["lsp"]
+      }
+    }
+  },
+  "languages": {
+    "Nix": {
+      "language_servers": ["nixd", "nixperf", "..."]
+    }
+  },
+  "context_servers": {
+    "nixperf": {
+      "command": {
+        "path": "nixperf",
+        "args": ["mcp"],
+        "env": {}
+      }
+    }
+  }
+}
