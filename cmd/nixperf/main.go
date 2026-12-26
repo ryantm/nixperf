@@ -249,6 +249,8 @@ func cmdProfile(args []string) int {
 	fs := flag.NewFlagSet("profile", flag.ContinueOnError)
 	expr := fs.String("expr", "", "Nix expression to evaluate")
 	file := fs.String("file", "", "Nix file to evaluate")
+	evaluator := fs.String("evaluator", "nix", "Nix evaluator backend: nix or iets")
+	profileMode := fs.String("profile-mode", "eval", "iets flamegraph mode: eval (time) or alloc (arena bytes)")
 	format := fs.String("format", "llm", "Output format: llm, json")
 	outPath := fs.String("out", "", "Write primary report to file instead of stdout")
 	jsonOut := fs.String("json-out", "", "Also write machine-readable profile JSON to this path")
@@ -294,6 +296,8 @@ func cmdProfile(args []string) int {
 		File:         *file,
 		Installable:  installable,
 		ExtraNixArgs: extraNix,
+		Evaluator:    *evaluator,
+		ProfileMode:  *profileMode,
 		Instantiate:  *instantiate,
 		UseEvalCache: *useCache,
 		Impure:       *impure,
@@ -422,6 +426,7 @@ func cmdOptimize(args []string) int {
 	fs := flag.NewFlagSet("optimize", flag.ContinueOnError)
 	expr := fs.String("expr", "", "Nix expression to evaluate and optimize")
 	file := fs.String("file", "", "Nix file to evaluate and optimize")
+	evaluator := fs.String("evaluator", "nix", "Nix evaluator backend: nix or iets")
 	format := fs.String("format", "llm", "Output format: llm, json")
 	saveBaseline := fs.String("save-baseline", "", "Save profile baseline JSON to this path for later `nixperf compare`")
 	freq := fs.Int("freq", 99, "Flamegraph sampling frequency in Hz (0 = every call)")
@@ -461,6 +466,7 @@ func cmdOptimize(args []string) int {
 			File:         *file,
 			Installable:  installable,
 			ExtraNixArgs: extraNix,
+			Evaluator:    *evaluator,
 			Impure:       *impure,
 			Freq:         *freq,
 			AutoResample: true,
@@ -636,6 +642,7 @@ func cmdComplexity(args []string) int {
 	expr := fs.String("expr", "", "Nix function of N to sweep, e.g. `n: ...`")
 	file := fs.String("file", "", "Nix file evaluating to a function of N")
 	attr := fs.String("attr", "", "Optional attribute inside -file")
+	evaluator := fs.String("evaluator", "nix", "Nix evaluator backend: nix or iets")
 	sizesStr := fs.String("sizes", "20,40,80,160", "Comma-separated input sizes N to sweep (at least 3)")
 	strict := fs.Bool("strict", true, "Pass --strict to nix-instantiate")
 	impure := fs.Bool("impure", false, "Pass --impure to nix eval")
@@ -683,6 +690,7 @@ func cmdComplexity(args []string) int {
 		File:        *file,
 		Attr:        *attr,
 		Installable: installable,
+		Evaluator:   *evaluator,
 		Sizes:       sizes,
 		Strict:      *strict,
 		Impure:      *impure,

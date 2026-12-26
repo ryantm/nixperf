@@ -15,7 +15,10 @@ Grounded in **Safe-for-Space Closure Representation** research (Shao & Appel, LF
 
 ## Why this is slow
 
-Because Nix's `Env` frame holds all sibling bindings of a `let` block together, Boehm GC cannot reclaim a large parsed JSON/TOML tree or `nixpkgs` set as long as any returned closure pointing to that `Env` remains reachable.
+Because C++ Nix's `Env` frame holds all sibling bindings of a `let` block together, Boehm GC cannot reclaim a large parsed JSON/TOML tree or `nixpkgs` set as long as any returned closure pointing to that `Env` remains reachable (measured **-69.1% eval CPU** on Nix 2.35 when narrowing the heavy binding out of the escaping closure's `let`).
+
+> [!NOTE]
+> **Evaluator note (`iets`):** Evaluators using bump-allocated arenas without mid-evaluation garbage collection (such as `iets 0.4.1`) are unaffected by closure `Env` retention (`+0.8%` time, `0.0%` arena bytes, `-0.1%` RSS). This rule primarily targets C++ Nix / Lix's Boehm GC.
 
 ## Bad
 

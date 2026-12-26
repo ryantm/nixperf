@@ -398,6 +398,7 @@ func parseFrame(raw string, workDir string) FrameInfo {
 }
 
 func buildFrameInfo(raw, file string, line, col int, name, workDir string) FrameInfo {
+	name = normalizeIetsFrameName(name)
 	normFile, scope := normalizeFilePath(file, workDir)
 	disp := fmt.Sprintf("%s:%d:%d", normFile, line, col)
 	if name != "" {

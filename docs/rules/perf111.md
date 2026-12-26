@@ -11,11 +11,14 @@
 
 ## Overview
 
-In both C++ Nix (`src/libexpr/eval.cc:ExprAttrs::eval`, marked `// FIXME: inefficient`) and Lix (`lix/libexpr/eval-expr.cc`), evaluating an attribute set literal with `S` static keys and `K` dynamic `${k}` keys calls `Bindings::sort()` (`std::sort` over the entire `S + i` bindings array) on **every** dynamic key after the first just to binary-search for duplicates.
+In legacy C++ Nix (`< 2.24`, `src/libexpr/eval.cc:ExprAttrs::eval`) and older Lix, evaluating an attribute set literal with `S` static keys and `K` dynamic `${k}` keys called `Bindings::sort()` over the growing bindings array on each dynamic key after the first.
 
-## Why this is slow
+> [!IMPORTANT]
+> **Evaluator note (Nix ≥ 2.24 & `iets`):** Modern Nix (Determinate Nix 2.35 / Nix ≥ 2.24) and `iets 0.4.1` no longer suffer per-dynamic-key re-sorting. Empirically, replacing `{ s0..s99; ${d0}..${d24}; }` with `{ s0..s99; } // builtins.listToAttrs [ ... ]` **increases allocations by +148.0% on Nix 2.35 and +95.8% on `iets 0.4.1`** with virtually no wall-time benefit (`-0.4%` / `-1.9%`). On modern Nix or `iets`, keep the literal (only hoist an invariant `staticBase` outside hot loops).
 
-Mixing multiple dynamic keys directly into a large static attrset literal turns attrset construction into $O(K \cdot (S + K) \log(S + K))$ sorting. Separating the static base and merging dynamic keys via `staticBase // builtins.listToAttrs [ ... ]` (which performs a single $O(K \log K)$ sort) reduces GC allocations by **14%–82%** in repeated evaluations.
+## Why this is slow (legacy Nix/Lix only)
+
+On legacy evaluators without deferred dynamic-attr sorting, mixing many dynamic keys directly into a large static attrset literal triggers repeated sorting. Separating a hoisted `staticBase` avoids re-sorting static bindings on every dynamic key.
 
 ## Bad
 

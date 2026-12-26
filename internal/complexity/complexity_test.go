@@ -88,3 +88,22 @@ func TestComplexityLiveNixQuadraticVsLinear(t *testing.T) {
 	}
 	t.Log("Fibonacci exponential report:\n" + FormatLLM(fibRep))
 }
+
+func TestComplexityLiveIetsBackend(t *testing.T) {
+	if _, err := exec.LookPath("iets"); err != nil {
+		t.Skip("iets not found on PATH")
+	}
+	quadRep, err := Run(context.Background(), Options{
+		Evaluator: "iets",
+		Expr:      `n: let xs = builtins.genList (i: i) n; in builtins.foldl' (acc: x: acc ++ [ x ]) [ ] xs`,
+		Sizes:     []int{25, 50, 100, 200},
+		Strict:    true,
+	})
+	if err != nil {
+		t.Fatalf("iets complexity failed: %v", err)
+	}
+	if quadRep.Evaluator != "iets" || !quadRep.HasSuperlinear || quadRep.OverallBigO != "O(N^2)" {
+		t.Fatalf("expected iets O(N^2) superlinear, got eval=%q BigO=%s super=%v\n%s",
+			quadRep.Evaluator, quadRep.OverallBigO, quadRep.HasSuperlinear, FormatLLM(quadRep))
+	}
+}

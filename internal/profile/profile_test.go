@@ -312,3 +312,64 @@ func TestCallGraphDominatorsAndMemoCandidates(t *testing.T) {
 		t.Fatalf("expected 1 memoization candidate with 5000 calls, got %+v", memos)
 	}
 }
+
+func TestParseIetsStatsAndStoreEvents(t *testing.T) {
+	sample := `warning: unknown setting 'eval-cores'
+files=2 thunks=1 calls=57313 drvs=0 store_adds=1 arena_bytes=926320 arena_mapped=33554432 rss_kb=23424 compile=159.464µs ir_size=32
+       thunk count=        2 bytes=         32 (0.0 MiB)
+   thunk_app count=     1000 bytes=      16000 (0.0 MiB)
+         env count=    57315 bytes=     917032 (0.9 MiB)
+ list_concat count=      200 bytes=      40000 (0.0 MiB)
+   attrs_upd count=       10 bytes=       1200 (0.0 MiB)
+`
+	ist, ns := ParseIetsStats([]byte(sample))
+	if ist == nil || ns == nil {
+		t.Fatalf("expected parsed iets stats and synthesized nix stats")
+	}
+	if ist.Calls != 57313 || ist.ArenaBytes != 926320 || ist.StoreAddCount != 1 {
+		t.Fatalf("unexpected iets header stats: %+v", ist)
+	}
+	if ns.NrFunctionCalls != 57313 || ns.List.Concats != 200 || ns.NrOpUpdates != 10 {
+		t.Fatalf("unexpected synthesized nix stats: %+v", ns)
+	}
+	if got := normalizeIetsFrameName("«__lessThan»"); got != "primop lessThan" {
+		t.Errorf("expected primop lessThan, got %q", got)
+	}
+	if got := normalizeIetsFrameName("r«thunk»"); got != "r" {
+		t.Errorf("expected r, got %q", got)
+	}
+
+	evRaw := `{"event":"store-add","path":"/nix/store/aaa-x","kind":"tree","size":4096,"from":"/repo/src","at":"default.nix:5:1"}
+{"event":"store-add","path":"/nix/store/bbb-y","kind":"text","size":128,"from":"text","at":"default.nix:9:1"}
+`
+	adds, total := ParseIetsStoreEvents([]byte(evRaw))
+	if len(adds) != 2 || total != 4224 || adds[0].Size != 4096 {
+		t.Fatalf("unexpected store events: len=%d total=%d adds=%+v", len(adds), total, adds)
+	}
+}
+
+func TestLiveProfileIetsBackend(t *testing.T) {
+	if _, err := exec.LookPath("iets"); err != nil {
+		t.Skip("iets not found on PATH")
+	}
+	res, err := Run(context.Background(), Options{
+		Evaluator:    "iets",
+		ProfileMode:  "alloc",
+		Freq:         1000,
+		Expr:         `let f = n: if n <= 1 then n else f (n - 1) + f (n - 2); in { r = f 20; p = builtins.toFile "nixperf-test" "hello"; }`,
+		ExtraNixArgs: []string{"--strict"},
+	})
+	if err != nil {
+		t.Fatalf("iets profile failed: %v", err)
+	}
+	if res.ExitCode != 0 || res.Evaluator != "iets" || res.IetsStats == nil {
+		t.Fatalf("unexpected iets profile result: exit=%d eval=%q iets=%+v", res.ExitCode, res.Evaluator, res.IetsStats)
+	}
+	if res.IetsStats.Calls < 10000 || res.IetsStats.ArenaBytes == 0 || len(res.IetsStats.StoreAdds) != 1 {
+		t.Fatalf("expected calls/arena/store-add telemetry, got %+v", res.IetsStats)
+	}
+	md := FormatLLM(res)
+	if !strings.Contains(md, "Bump-Arena & Store-Add Telemetry") || !strings.Contains(md, "Store Additions") {
+		t.Errorf("expected iets sections in markdown:\n%s", md)
+	}
+}

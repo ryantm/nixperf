@@ -223,19 +223,23 @@ func Compare(base, cand *profile.ProfileResult, th Thresholds) *Result {
 		res.DominatorChanges = domChanges
 	}
 
-	// Exact deterministic per-function & per-primop call-count deltas
+	// Exact deterministic per-function & per-primop call-count deltas (only when both profiles report them,
+	// avoiding misleading -100% diffs when comparing Nix against evaluators like iets that omit per-primop maps).
 	if base.NixStats != nil && cand.NixStats != nil {
-		res.PrimOpDeltas = diffCounts(base.NixStats.PrimOps, cand.NixStats.PrimOps, 10)
-
-		bFn := make(map[string]int64, len(base.Derived.TopFunctions))
-		for _, fn := range base.Derived.TopFunctions {
-			bFn[fn.Display] = fn.Count
+		if len(base.NixStats.PrimOps) > 0 && len(cand.NixStats.PrimOps) > 0 {
+			res.PrimOpDeltas = diffCounts(base.NixStats.PrimOps, cand.NixStats.PrimOps, 10)
 		}
-		cFn := make(map[string]int64, len(cand.Derived.TopFunctions))
-		for _, fn := range cand.Derived.TopFunctions {
-			cFn[fn.Display] = fn.Count
+		if len(base.Derived.TopFunctions) > 0 && len(cand.Derived.TopFunctions) > 0 {
+			bFn := make(map[string]int64, len(base.Derived.TopFunctions))
+			for _, fn := range base.Derived.TopFunctions {
+				bFn[fn.Display] = fn.Count
+			}
+			cFn := make(map[string]int64, len(cand.Derived.TopFunctions))
+			for _, fn := range cand.Derived.TopFunctions {
+				cFn[fn.Display] = fn.Count
+			}
+			res.FunctionDeltas = diffCounts(bFn, cFn, 10)
 		}
-		res.FunctionDeltas = diffCounts(bFn, cFn, 10)
 	}
 
 	return res

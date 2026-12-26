@@ -376,8 +376,8 @@ func (a *analyzer) checkMultiDynamicAttrSet(as *nixparse.AttrSetExpr) {
 	}
 	if dynCount >= 6 || (dynCount >= 3 && staticCount+dynCount >= 10) {
 		a.emit("PERF111", as.Span,
-			fmt.Sprintf("Attrset literal mixes %d dynamic keys with %d static keys, triggering O(K * (S + K) log(S + K)) full `Bindings::sort()` on every dynamic key in C++ Nix/Lix.", dynCount, staticCount),
-			"Separate the static base and merge dynamic keys via `staticBase // builtins.listToAttrs [ ... ]` (single O(K log K) sort).",
+			fmt.Sprintf("Attrset literal mixes %d dynamic keys with %d static keys, triggering O(K * (S + K) log(S + K)) re-sorting on legacy C++ Nix (< 2.24)/Lix.", dynCount, staticCount),
+			"On legacy Nix/Lix, hoist the static base; on modern Nix (>= 2.24) and `iets`, keep the literal (avoid rewriting to `builtins.listToAttrs`, which increases allocations by +96%–148%).",
 			nil)
 	}
 }

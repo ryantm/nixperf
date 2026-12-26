@@ -11,6 +11,7 @@
 1. **LLM-Digestible Evaluation Traces (`nixperf profile`)**
    - Combines OS-level `getrusage` (**wall time, user/sys CPU, peak RSS**), Nix evaluator stats (`NIX_SHOW_STATS`, `NIX_COUNT_CALLS`: **GC time/fraction, GC total allocated bytes, values/sets/lists/envs/symbols breakdown, thunks, `//` copy counts, `++` concats, primop & function counts**), **folded flamegraph call stacks**, optional **nanosecond `--trace-function-calls`**, and **Import From Derivation (IFD)** detection.
    - Normalizes `/nix/store/<hash>-<name>/...` store paths, collapses recursive stack cycles (`[x200]`), computes **Call-Graph Dominator Choke-Points** (Cooper-Harvey-Kennedy iterative dominators ranked by `Retained %` subtree weight) and **Memoization ROI Candidates**, attributes nixpkgs/library time back to **user-code boundary callers**, embeds inline source snippets, and automatically flags runtime anomalies (`RT001`–`RT028`).
+   - Supports **both C++ Nix and Rust `iets` (`-evaluator iets`)**: captures `IETS_STATS=1` bump-arena per-object allocation breakdowns, `IETS_PROFILE=eval|alloc` time & allocation flamegraphs (with `«__builtin»` frame normalization so `nixperf compare` works across Nix and `iets`!), and `IETS_EVENTS=store` store-copy telemetry.
    - Supports multi-run median benchmarking (`-runs N -warmup W`) and automatic exact-call resampling (`freq=0`) for fast sub-350ms evaluations without biasing wall/RSS numbers.
 
 2. **Combined Static + Dynamic Optimization Dossier (`nixperf optimize`)**

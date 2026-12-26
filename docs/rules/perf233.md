@@ -18,8 +18,8 @@
 Every iteration allocates a fresh thunk referencing the previous iteration's `Env` and `AttrSet`, keeping all $N$ intermediate environments alive in Boehm GC until the result field is finally demanded.
 
 **Measured impact:**
-- At **n = 8,000**: forcing fields with `builtins.seq` cuts CPU time by **39%–47%** (29.0 ms → 15.5 ms).
-- At **n = 20,000**: the unforced fold **crashes with stack overflow**, while forcing with `builtins.seq` evaluates cleanly in $O(1)$ stack depth.
+- **C++ Nix 2.35** at `n = 8,000`: forcing fields with `builtins.seq` cuts CPU time by **39%–47%** (29.0 ms → 15.5 ms). At `n = 20,000–40,000`, the unforced fold **crashes with stack overflow**, while `builtins.seq` evaluates cleanly in $O(1)$ stack depth.
+- **`iets 0.4.1`** at `n = 40,000`: 256 MiB fiber stacks prevent the crash, and `seq` thunk wrappers add `+47%` bump-arena bytes (`5.45 → 8.01 MB`), yet forcing still cuts wall time by **-28.6%** (`17.1 → 12.2 ms`) and peak RSS by **-27.5%** (`39.3 → 28.5 MB`) by avoiding ~11 MB of fiber stack page faults.
 
 ## Bad
 

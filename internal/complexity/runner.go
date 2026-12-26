@@ -23,8 +23,9 @@ type Options struct {
 	File         string // Nix file evaluating to a function of N (or attrset if Attr is set)
 	Attr         string // optional attribute inside File
 	Installable  string // optional flake installable evaluating to a function of N
+	Evaluator    string // "nix" (default) or "iets"
 	Sizes        []int  // input sizes to sweep (default [20, 40, 80, 160])
-	Strict       bool   // pass --strict to nix-instantiate (default true)
+	Strict       bool   // pass --strict to nix-instantiate / iets eval (default true)
 	Impure       bool
 	TopN         int
 	WorkDir      string
@@ -60,6 +61,7 @@ type PrimOpScaling struct {
 // Report is the complete empirical asymptotic complexity analysis output.
 type Report struct {
 	Target              string            `json:"target"`
+	Evaluator           string            `json:"evaluator,omitempty"`
 	Sizes               []int             `json:"sizes"`
 	OverallBigO         string            `json:"overall_big_o"`
 	HasSuperlinear      bool              `json:"has_superlinear"`
@@ -99,21 +101,29 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		defer cancel()
 	}
 
+	evalKind := strings.ToLower(strings.TrimSpace(opts.Evaluator))
+	if evalKind != "iets" {
+		evalKind = "nix"
+	}
+
 	statsPerSize := make([]*profile.NixStats, len(sizes))
+	ietsPerSize := make([]*profile.IetsStats, len(sizes))
 	wallMsPerSize := make([]float64, len(sizes))
 
 	for i, n := range sizes {
-		st, wallMs, err := evalAtSize(ctx, opts, n)
+		st, ist, wallMs, err := evalAtSize(ctx, opts, evalKind, n)
 		if err != nil {
 			return nil, fmt.Errorf("evaluation failed at N=%d: %w", n, err)
 		}
 		statsPerSize[i] = st
+		ietsPerSize[i] = ist
 		wallMsPerSize[i] = wallMs
 	}
 
 	rep := &Report{
-		Target: describeTarget(opts),
-		Sizes:  sizes,
+		Target:    describeTarget(opts),
+		Evaluator: evalKind,
+		Sizes:     sizes,
 	}
 
 	// 1. Fit global evaluator metrics
@@ -127,16 +137,38 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		return MetricScaling{Name: name, Fit: FitComplexity(sizes, vals)}
 	}
 
-	rep.GlobalMetrics = []MetricScaling{
-		extractGlobal("nrFunctionCalls", func(_ int, s *profile.NixStats) float64 { return float64(s.NrFunctionCalls) }),
-		extractGlobal("values.number", func(_ int, s *profile.NixStats) float64 { return float64(s.Values.Number) }),
-		extractGlobal("envs.number", func(_ int, s *profile.NixStats) float64 { return float64(s.Envs.Number) }),
-		extractGlobal("list.elements", func(_ int, s *profile.NixStats) float64 { return float64(s.List.Elements) }),
-		extractGlobal("sets.elements", func(_ int, s *profile.NixStats) float64 { return float64(s.Sets.Elements) }),
-		extractGlobal("nrOpUpdateValuesCopied", func(_ int, s *profile.NixStats) float64 { return float64(s.NrOpUpdateValuesCopied) }),
-		extractGlobal("nrThunks", func(_ int, s *profile.NixStats) float64 { return float64(s.NrThunks) }),
-		extractGlobal("gc.totalBytes", func(_ int, s *profile.NixStats) float64 { return float64(s.GC.TotalBytes) }),
-		extractGlobal("wall_ms", func(i int, _ *profile.NixStats) float64 { return wallMsPerSize[i] }),
+	if evalKind == "iets" {
+		extractIets := func(name string, fn func(i int, s *profile.IetsStats) float64) MetricScaling {
+			vals := make([]float64, len(sizes))
+			for i, s := range ietsPerSize {
+				if s != nil {
+					vals[i] = fn(i, s)
+				}
+			}
+			return MetricScaling{Name: name, Fit: FitComplexity(sizes, vals)}
+		}
+		rep.GlobalMetrics = []MetricScaling{
+			extractIets("arena_bytes", func(_ int, s *profile.IetsStats) float64 { return float64(s.ArenaBytes) }),
+			extractIets("calls", func(_ int, s *profile.IetsStats) float64 { return float64(s.Calls) }),
+			extractGlobal("thunks", func(_ int, s *profile.NixStats) float64 { return float64(s.NrThunks) }),
+			extractIets("env.bytes", func(_ int, s *profile.IetsStats) float64 { return float64(s.Buckets["env"].Bytes) }),
+			extractIets("list_concat.bytes", func(_ int, s *profile.IetsStats) float64 { return float64(s.Buckets["list_concat"].Bytes) }),
+			extractIets("attrs_upd.bytes", func(_ int, s *profile.IetsStats) float64 { return float64(s.Buckets["attrs_upd"].Bytes) }),
+			extractIets("str_bytes.bytes", func(_ int, s *profile.IetsStats) float64 { return float64(s.Buckets["str_bytes"].Bytes) }),
+			extractGlobal("wall_ms", func(i int, _ *profile.NixStats) float64 { return wallMsPerSize[i] }),
+		}
+	} else {
+		rep.GlobalMetrics = []MetricScaling{
+			extractGlobal("nrFunctionCalls", func(_ int, s *profile.NixStats) float64 { return float64(s.NrFunctionCalls) }),
+			extractGlobal("values.number", func(_ int, s *profile.NixStats) float64 { return float64(s.Values.Number) }),
+			extractGlobal("envs.number", func(_ int, s *profile.NixStats) float64 { return float64(s.Envs.Number) }),
+			extractGlobal("list.elements", func(_ int, s *profile.NixStats) float64 { return float64(s.List.Elements) }),
+			extractGlobal("sets.elements", func(_ int, s *profile.NixStats) float64 { return float64(s.Sets.Elements) }),
+			extractGlobal("nrOpUpdateValuesCopied", func(_ int, s *profile.NixStats) float64 { return float64(s.NrOpUpdateValuesCopied) }),
+			extractGlobal("nrThunks", func(_ int, s *profile.NixStats) float64 { return float64(s.NrThunks) }),
+			extractGlobal("gc.totalBytes", func(_ int, s *profile.NixStats) float64 { return float64(s.GC.TotalBytes) }),
+			extractGlobal("wall_ms", func(i int, _ *profile.NixStats) float64 { return wallMsPerSize[i] }),
+		}
 	}
 
 	// Determine overall Big-O from the dominant deterministic work counters.
@@ -288,10 +320,13 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	return rep, nil
 }
 
-func evalAtSize(ctx context.Context, opts Options, n int) (*profile.NixStats, float64, error) {
+func evalAtSize(ctx context.Context, opts Options, evalKind string, n int) (*profile.NixStats, *profile.IetsStats, float64, error) {
+	if evalKind == "iets" {
+		return evalAtSizeIets(ctx, opts, n)
+	}
 	tmpDir, err := os.MkdirTemp("", "nixperf-complexity-*")
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
 	defer os.RemoveAll(tmpDir)
 	statsPath := filepath.Join(tmpDir, "stats.json")
@@ -319,7 +354,7 @@ func evalAtSize(ctx context.Context, opts Options, n int) (*profile.NixStats, fl
 			}
 			evalExpr = fmt.Sprintf("(%s) %d", base, n)
 		} else {
-			return nil, 0, fmt.Errorf("provide -expr, -file, or an installable")
+			return nil, nil, 0, fmt.Errorf("provide -expr, -file, or an installable")
 		}
 		args := []string{"--eval", "--option", "eval-cache", "false"}
 		if opts.Strict {
@@ -340,19 +375,67 @@ func evalAtSize(ctx context.Context, opts Options, n int) (*profile.NixStats, fl
 
 	t0 := time.Now()
 	if err := cmd.Run(); err != nil {
-		return nil, 0, fmt.Errorf("%v: %s", err, strings.TrimSpace(stderr.String()))
+		return nil, nil, 0, fmt.Errorf("%v: %s", err, strings.TrimSpace(stderr.String()))
 	}
 	wallMs := float64(time.Since(t0).Microseconds()) / 1000.0
 
 	raw, err := os.ReadFile(statsPath)
 	if err != nil {
-		return nil, wallMs, err
+		return nil, nil, wallMs, err
 	}
 	st, err := profile.ParseNixStats(raw)
 	if err != nil {
-		return nil, wallMs, err
+		return nil, nil, wallMs, err
 	}
-	return st, wallMs, nil
+	return st, nil, wallMs, nil
+}
+
+func evalAtSizeIets(ctx context.Context, opts Options, n int) (*profile.NixStats, *profile.IetsStats, float64, error) {
+	var evalExpr string
+	if opts.Expr != "" {
+		evalExpr = fmt.Sprintf("(%s) %d", opts.Expr, n)
+	} else if opts.File != "" {
+		abs, err := filepath.Abs(opts.File)
+		if err != nil {
+			abs = opts.File
+		}
+		base := fmt.Sprintf("(import %s)", abs)
+		if opts.Attr != "" {
+			base = fmt.Sprintf("(%s.%s)", base, opts.Attr)
+		}
+		evalExpr = fmt.Sprintf("(%s) %d", base, n)
+	} else if opts.Installable != "" {
+		return nil, nil, 0, fmt.Errorf("iets complexity currently supports -expr or -file (installable --apply is Nix-only)")
+	} else {
+		return nil, nil, 0, fmt.Errorf("provide -expr or -file")
+	}
+
+	args := []string{"eval", "--no-cache", "--workers", "1"}
+	if opts.Strict {
+		args = append(args, "--strict")
+	}
+	if opts.Impure {
+		args = append(args, "--impure")
+	}
+	args = append(args, "-E", evalExpr)
+
+	cmd := exec.CommandContext(ctx, "iets", args...)
+	cmd.Dir = opts.WorkDir
+	cmd.Env = append(os.Environ(), "IETS_STATS=1", "IETS_PROGRESS=0")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+
+	t0 := time.Now()
+	if err := cmd.Run(); err != nil {
+		return nil, nil, 0, fmt.Errorf("%v: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	wallMs := float64(time.Since(t0).Microseconds()) / 1000.0
+
+	ist, synth := profile.ParseIetsStats(stderr.Bytes())
+	if ist == nil {
+		return nil, nil, wallMs, fmt.Errorf("failed to parse IETS_STATS output")
+	}
+	return synth, ist, wallMs, nil
 }
 
 func attachStaticLintHints(funcs []FunctionScaling) {
@@ -427,6 +510,9 @@ func FormatLLM(rep *Report) string {
 		verdict = "**SUPERLINEAR BOTTLENECK DETECTED**"
 	}
 	fmt.Fprintf(&b, "- **Target**: `%s`\n", rep.Target)
+	if rep.Evaluator != "" && rep.Evaluator != "nix" {
+		fmt.Fprintf(&b, "- **Evaluator**: `%s`\n", rep.Evaluator)
+	}
 	fmt.Fprintf(&b, "- **Input sizes swept**: `[%s]` (%.1f ms total)\n", strings.Join(sizeStrs, ", "), rep.DurationMs)
 	fmt.Fprintf(&b, "- **Dominant deterministic complexity**: **`%s`** (%s)\n\n", rep.OverallBigO, verdict)
 

@@ -27,7 +27,11 @@ func FormatLLM(r *ProfileResult) string {
 		}
 	}
 
-	fmt.Fprintf(&b, "- **Nix**: `%s`\n", r.NixVersion)
+	if r.Evaluator != "" && r.Evaluator != "nix" {
+		fmt.Fprintf(&b, "- **Evaluator**: `%s` (`%s`)\n", r.Evaluator, r.NixVersion)
+	} else {
+		fmt.Fprintf(&b, "- **Nix**: `%s`\n", r.NixVersion)
+	}
 	fmt.Fprintf(&b, "- **Command**: `%s`\n", strings.Join(r.Command, " "))
 	if r.MultiRun != nil {
 		fmt.Fprintf(&b, "- **Runs**: %d (median wall %.1f ms, range %.1f–%.1f ms; median peak RSS %.1f MiB)\n",
@@ -98,6 +102,34 @@ func FormatLLM(r *ProfileResult) string {
 		fmt.Fprintf(&b, "| Lists (`list`) | %.2f MiB | %.1f%% | %s elements, %s concats |\n", bytesToMiB(s.List.Bytes), 100*float64(s.List.Bytes)/tot, fmtInt(s.List.Elements), fmtInt(s.List.Concats))
 		fmt.Fprintf(&b, "| Closure Envs (`envs`) | %.2f MiB | %.1f%% | %s envs, %s slots |\n", bytesToMiB(s.Envs.Bytes), 100*float64(s.Envs.Bytes)/tot, fmtInt(s.Envs.Number), fmtInt(s.Envs.Elements))
 		fmt.Fprintf(&b, "| Symbols | %.2f MiB | %.1f%% | %s symbols |\n\n", bytesToMiB(s.Symbols.Bytes), 100*float64(s.Symbols.Bytes)/tot, fmtInt(s.Symbols.Number))
+	}
+
+	if r.IetsStats != nil {
+		is := r.IetsStats
+		b.WriteString("## 3b. `iets` Bump-Arena & Store-Add Telemetry\n\n")
+		fmt.Fprintf(&b, "- **Arena allocated**: %.2f MiB (mapped %.1f MiB) | **Compile**: %.2f ms (IR %s bytes) | **Files**: %d | **Drvs**: %d | **Profile mode**: `%s`\n\n",
+			bytesToMiB(is.ArenaBytes), bytesToMiB(is.ArenaMappedBytes), is.CompileMs, fmtInt(is.IRSize), is.Files, is.Drvs, is.ProfileMode)
+		if len(is.TopBuckets) > 0 {
+			b.WriteString("| Arena Object Kind | Count | Bytes | Share |\n")
+			b.WriteString("| --- | ---: | ---: | ---: |\n")
+			totA := float64(max(int64(1), is.ArenaBytes))
+			for _, bk := range is.TopBuckets[:min(10, len(is.TopBuckets))] {
+				fmt.Fprintf(&b, "| `%s` | %s | %.2f MiB | %.1f%% |\n",
+					bk.Kind, fmtInt(bk.Count), bytesToMiB(bk.Bytes), 100.0*float64(bk.Bytes)/totA)
+			}
+			b.WriteString("\n")
+		}
+		if len(is.StoreAdds) > 0 {
+			fmt.Fprintf(&b, "### Store Additions (`IETS_EVENTS=store`: %d adds, %.2f MiB total)\n\n",
+				len(is.StoreAdds), bytesToMiB(is.TotalStoreAddBytes))
+			b.WriteString("| Kind | Size | Source | At |\n")
+			b.WriteString("| --- | ---: | --- | --- |\n")
+			for _, sa := range is.StoreAdds[:min(8, len(is.StoreAdds))] {
+				fmt.Fprintf(&b, "| `%s` | %.2f KiB | `%s` | `%s` |\n",
+					sa.Kind, float64(sa.Size)/1024.0, sa.From, sa.At)
+			}
+			b.WriteString("\n")
+		}
 	}
 
 	// 4. Flamegraph Hotspots & User-Code Boundary Attribution

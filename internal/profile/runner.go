@@ -19,7 +19,9 @@ type Options struct {
 	Expr          string   // --expr
 	File          string   // --file
 	Installable   string   // e.g. .#packages.x86_64-linux.default
-	ExtraNixArgs  []string // extra flags passed to `nix eval` / `nix-instantiate`
+	ExtraNixArgs  []string // extra flags passed to `nix eval` / `nix-instantiate` / `iets eval`
+	Evaluator     string   // "nix" (default) or "iets"
+	ProfileMode   string   // for iets: "eval" (default) or "alloc"
 	Instantiate   bool     // use `nix-instantiate` instead of `nix eval`
 	UseEvalCache  bool     // default false (passes --no-eval-cache)
 	Impure        bool     // pass --impure
@@ -62,6 +64,7 @@ type MultiRunStats struct {
 type ProfileResult struct {
 	SchemaVersion string             `json:"schema_version"`
 	Timestamp     string             `json:"timestamp"`
+	Evaluator     string             `json:"evaluator,omitempty"`
 	NixVersion    string             `json:"nix_version"`
 	Command       []string           `json:"command"`
 	WorkDir       string             `json:"work_dir"`
@@ -69,6 +72,7 @@ type ProfileResult struct {
 	WallMs        float64            `json:"wall_ms"`
 	Process       ProcessMetrics     `json:"process"`
 	NixStats      *NixStats          `json:"nix_stats,omitempty"`
+	IetsStats     *IetsStats         `json:"iets_stats,omitempty"`
 	Derived       DerivedStats       `json:"derived"`
 	Flamegraph    *FlamegraphSummary `json:"flamegraph,omitempty"`
 	CallTrace     *CallTraceSummary  `json:"call_trace,omitempty"`
@@ -102,11 +106,24 @@ func Run(ctx context.Context, opts Options) (*ProfileResult, error) {
 		defer cancel()
 	}
 
-	nixVer := detectNixVersion(ctx)
+	evalKind := normalizeEvaluator(opts.Evaluator)
+	var nixVer string
+	if evalKind == "iets" {
+		nixVer = detectIetsVersion(ctx)
+	} else {
+		nixVer = detectNixVersion(ctx)
+	}
+
+	execSingle := func(o Options, freq int, saveRaw bool) (*ProfileResult, error) {
+		if evalKind == "iets" {
+			return runSingleIets(ctx, o, freq, saveRaw)
+		}
+		return runSingle(ctx, o, freq, saveRaw)
+	}
 
 	// Warmup runs (discarded)
 	for i := 0; i < opts.Warmup; i++ {
-		if _, err := runSingle(ctx, opts, opts.Freq, false); err != nil {
+		if _, err := execSingle(opts, opts.Freq, false); err != nil {
 			return nil, fmt.Errorf("warmup run %d failed: %w", i+1, err)
 		}
 	}
@@ -114,11 +131,12 @@ func Run(ctx context.Context, opts Options) (*ProfileResult, error) {
 	results := make([]*ProfileResult, 0, opts.Runs)
 	for i := 0; i < opts.Runs; i++ {
 		saveRaw := (i == 0) && opts.SaveRawDir != ""
-		r, err := runSingle(ctx, opts, opts.Freq, saveRaw)
+		r, err := execSingle(opts, opts.Freq, saveRaw)
 		if err != nil {
 			return nil, err
 		}
 		r.NixVersion = nixVer
+		r.Evaluator = evalKind
 		results = append(results, r)
 	}
 
@@ -165,14 +183,17 @@ func Run(ctx context.Context, opts Options) (*ProfileResult, error) {
 	}
 
 	// Smart auto-resample: if sampling at Freq > 0 yielded very few samples on a quick evaluation,
-	// run one exact-call flamegraph pass (Freq=0) ONLY to enrich flamegraph attribution while
-	// keeping the honest wall/CPU/RSS numbers from the primary run!
+	// run one exact-call flamegraph pass (Freq=0 for nix, 1000Hz for iets) ONLY to enrich attribution.
 	if opts.AutoResample && opts.Freq > 0 && chosen.ExitCode == 0 && chosen.WallMs < 350 &&
 		(chosen.Flamegraph == nil || chosen.Flamegraph.TotalSamples < 10) {
 		exactOpts := opts
 		exactOpts.TraceCalls = false
-		if exactRun, err := runSingle(ctx, exactOpts, 0, false); err == nil && exactRun.Flamegraph != nil && exactRun.Flamegraph.TotalSamples > 0 {
-			exactRun.Flamegraph.ResampledExact = true
+		resampleFreq := 0
+		if evalKind == "iets" {
+			resampleFreq = 1000
+		}
+		if exactRun, err := execSingle(exactOpts, resampleFreq, false); err == nil && exactRun.Flamegraph != nil && exactRun.Flamegraph.TotalSamples > 0 {
+			exactRun.Flamegraph.ResampledExact = (evalKind == "nix")
 			chosen.Flamegraph = exactRun.Flamegraph
 		}
 	}
