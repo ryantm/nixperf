@@ -850,6 +850,14 @@ func checkBLD002(drv *Derivation, attrs *drvAttrs, impact int) (BuildFinding, bo
 	if len(drv.Outputs) != 1 || drv.Outputs[0].Name != "out" {
 		return BuildFinding{}, false
 	}
+	// Prebuilt-binary / asset wrappers (dontBuild = true, or stdenvNoCC) compile no
+	// C/C++ code, so they have no headers/docs/man pages to split into dev/doc/man.
+	if dontBuild, _ := attrs.boolVal("dontBuild"); dontBuild {
+		return BuildFinding{}, false
+	}
+	if usesNoCCStdenv(attrs) {
+		return BuildFinding{}, false
+	}
 
 	msg := fmt.Sprintf("High-fan-in derivation %q (%d downstream derivations) exposes only a single [\"out\"] output", drv.ShortName(), impact)
 	sugg := "Split into multiple outputs (e.g. outputs = [ \"out\" \"dev\" \"doc\" \"man\" ]) so downstream builds avoid pulling headers/docs and reduce rebuild cascades."
@@ -946,6 +954,13 @@ func checkBLD005(drv *Derivation, attrs *drvAttrs, impact int) (BuildFinding, bo
 		return BuildFinding{}, false
 	}
 	if bc, _ := attrs.str("buildCommand"); strings.TrimSpace(bc) != "" {
+		return BuildFinding{}, false
+	}
+	// buildRustPackage (cargoDeps/cargoVendorDir): cargoBuildHook already passes
+	// -j $NIX_BUILD_CORES, and cmake/make in nativeBuildInputs only serve Cargo
+	// build.rs scripts (cmakeConfigurePhase never runs), so enableParallelBuilding
+	// is irrelevant.
+	if isCargoVendoredRustDrv(attrs) {
 		return BuildFinding{}, false
 	}
 	// Distinguish key-absent from explicit false (`""` / `"0"` / `false`).
@@ -1069,6 +1084,12 @@ func checkBLD008(drv *Derivation, attrs *drvAttrs, impact int) (BuildFinding, bo
 		return BuildFinding{}, false
 	}
 	if doCheck, _ := attrs.boolVal("doCheck"); !doCheck {
+		return BuildFinding{}, false
+	}
+	// buildRustPackage's cargoCheckHook already runs `cargo test` with
+	// -j $NIX_BUILD_CORES (and the libtest harness is multi-threaded by default)
+	// independently of enableParallelChecking.
+	if isCargoVendoredRustDrv(attrs) {
 		return BuildFinding{}, false
 	}
 	// Distinguish key-absent from explicit false (`enableParallelChecking = false`).
@@ -1208,7 +1229,11 @@ func checkBLD011(drv *Derivation, attrs *drvAttrs, impact int) (BuildFinding, bo
 	if matchesPkgPrefix(lowerName, "cmake") || matchesPkgPrefix(lowerName, "ninja") {
 		return BuildFinding{}, false
 	}
-	if dontCmake, _ := attrs.boolVal("dontUseCmakeConfigure"); dontCmake {
+	// dontUseCmakeConfigure, or buildRustPackage (cargoDeps/cargoVendorDir) whose
+	// cmake input only serves Cargo build.rs scripts: cmakeConfigurePhase never runs,
+	// so the -GNinja generator choice is irrelevant unless a phase invokes cmake.
+	dontCmake, _ := attrs.boolVal("dontUseCmakeConfigure")
+	if dontCmake || isCargoVendoredRustDrv(attrs) {
 		cfg, _ := attrs.str("configurePhase")
 		bld, _ := attrs.str("buildPhase")
 		if !containsWord(cfg, "cmake") && !containsWord(bld, "cmake") {
@@ -1440,6 +1465,11 @@ func isTrivialGlueDrv(d *Derivation, attrs *drvAttrs) bool {
 	if isHeavyBuildDrv(d, attrs) {
 		return false
 	}
+	// writeShellApplication runs ShellCheck in checkPhase: a real lint build step
+	// (and a ShellCheck input closure), not a millisecond writeText copy.
+	if runsShellcheck(d, attrs) {
+		return false
+	}
 	// Check for writeText / symlinkJoin / tiny passAsFile / tiny runCommand wrapper.
 	paf, _ := attrs.str("passAsFile")
 	if attrs.has("text") && (attrs.has("destination") || strings.Contains(paf, "text")) {
@@ -1463,6 +1493,41 @@ func isTrivialGlueDrv(d *Derivation, attrs *drvAttrs) bool {
 		}
 	}
 	return false
+}
+
+// runsShellcheck reports whether the derivation lints a script with ShellCheck
+// (writeShellApplication's default checkPhase), either via a phase script or a
+// ShellCheck input derivation.
+func runsShellcheck(d *Derivation, attrs *drvAttrs) bool {
+	for _, k := range []string{"checkPhase", "buildCommand", "installCheckPhase"} {
+		if s, _ := attrs.str(k); containsWord(strings.ToLower(s), "shellcheck") {
+			return true
+		}
+	}
+	for dep := range d.InputDrvs {
+		if matchesPkgPrefix(strings.ToLower(StoreBasename(dep)), "shellcheck") {
+			return true
+		}
+	}
+	return false
+}
+
+// isCargoVendoredRustDrv reports whether the derivation is a buildRustPackage-style
+// build with vendored crates (cargoDeps / cargoVendorDir), whose cargo build/check
+// hooks parallelise via $NIX_BUILD_CORES and skip cmakeConfigurePhase.
+func isCargoVendoredRustDrv(attrs *drvAttrs) bool {
+	return attrs.has("cargoDeps") || attrs.has("cargoVendorDir")
+}
+
+// usesNoCCStdenv reports whether the derivation's stdenv is stdenvNoCC
+// (`stdenv-linux-no-cc`, `stdenv-darwin-nocc`, ...).
+func usesNoCCStdenv(attrs *drvAttrs) bool {
+	stdenvPath, ok := attrs.str("stdenv")
+	if !ok || stdenvPath == "" {
+		return false
+	}
+	lower := strings.ToLower(StoreBasename(stdenvPath))
+	return strings.Contains(lower, "no-cc") || strings.Contains(lower, "nocc")
 }
 
 func isHeavyBuildDrv(d *Derivation, attrs *drvAttrs) bool {

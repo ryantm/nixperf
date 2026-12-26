@@ -126,29 +126,37 @@ func (s ScopeInfo) Clone() ScopeInfo {
 
 // IndexedDrvSite describes one derivation builder invocation indexed from a local `.nix` AST.
 type IndexedDrvSite struct {
-	File            string                `json:"file"`
-	Line            int                   `json:"line"`
-	Col             int                   `json:"col"`
-	Builder         string                `json:"builder"`
-	BuilderBase     string                `json:"builder_base"`
-	CallSpan        nixparse.Span         `json:"call_span"`
-	CalleeSpan      nixparse.Span         `json:"callee_span"`
-	AttrSetSpan     nixparse.Span         `json:"attr_set_span"`
-	HasAttrSet      bool                  `json:"has_attr_set"`
-	UsesFinalAttrs  bool                  `json:"uses_final_attrs,omitempty"`
-	FinalAttrsParam string                `json:"final_attrs_param,omitempty"`
-	Pname           string                `json:"pname,omitempty"`
-	Name            string                `json:"name,omitempty"`
-	Version         string                `json:"version,omitempty"`
-	SrcPath         string                `json:"src_path,omitempty"`
-	EnclosingAttr   string                `json:"enclosing_attr,omitempty"`
-	FormalArgs      []string              `json:"formal_args,omitempty"`
-	Attrs           map[string]AttrEntry  `json:"attrs,omitempty"`
-	IsOverlay       bool                  `json:"is_overlay"`
-	CalleeScope     ScopeInfo             `json:"-"` // Scope at builder callee (before finalAttrs: lambda)
-	AttrScope       ScopeInfo             `json:"-"` // Scope inside attrset (includes finalAttrs: / rec)
-	ParsedFile      *nixparse.File        `json:"-"`
-	AttrSet         *nixparse.AttrSetExpr `json:"-"`
+	File            string               `json:"file"`
+	Line            int                  `json:"line"`
+	Col             int                  `json:"col"`
+	Builder         string               `json:"builder"`
+	BuilderBase     string               `json:"builder_base"`
+	CallSpan        nixparse.Span        `json:"call_span"`
+	CalleeSpan      nixparse.Span        `json:"callee_span"`
+	AttrSetSpan     nixparse.Span        `json:"attr_set_span"`
+	HasAttrSet      bool                 `json:"has_attr_set"`
+	UsesFinalAttrs  bool                 `json:"uses_final_attrs,omitempty"`
+	FinalAttrsParam string               `json:"final_attrs_param,omitempty"`
+	Pname           string               `json:"pname,omitempty"`
+	Name            string               `json:"name,omitempty"`
+	Version         string               `json:"version,omitempty"`
+	SrcPath         string               `json:"src_path,omitempty"`
+	EnclosingAttr   string               `json:"enclosing_attr,omitempty"`
+	FormalArgs      []string             `json:"formal_args,omitempty"`
+	Attrs           map[string]AttrEntry `json:"attrs,omitempty"`
+	IsOverlay       bool                 `json:"is_overlay"`
+	// VersionGuardOp / VersionGuardBound record the innermost enclosing
+	// `if lib.versionOlder <pkg>.version "<bound>" then ... else ...` guard
+	// ("versionOlder" or "versionAtLeast"); InElseBranch is true when the site sits
+	// in the else branch. Sites in a branch whose guard rejects a derivation's
+	// version are never matched to it (the branch is not taken for that version).
+	VersionGuardOp    string                `json:"version_guard_op,omitempty"`
+	VersionGuardBound string                `json:"version_guard_bound,omitempty"`
+	InElseBranch      bool                  `json:"in_else_branch,omitempty"`
+	CalleeScope       ScopeInfo             `json:"-"` // Scope at builder callee (before finalAttrs: lambda)
+	AttrScope         ScopeInfo             `json:"-"` // Scope inside attrset (includes finalAttrs: / rec)
+	ParsedFile        *nixparse.File        `json:"-"`
+	AttrSet           *nixparse.AttrSetExpr `json:"-"`
 }
 
 // WorkspaceIndex holds all derivation call sites indexed across a workspace directory.
@@ -615,6 +623,154 @@ type fileIndexer struct {
 	letStrings  []map[string]string
 	visitedApps map[*nixparse.AppExpr]bool
 	sites       []*IndexedDrvSite
+	guards      []versionGuard
+}
+
+// versionGuard is a parsed `lib.versionOlder <subject>.version "<bound>"` /
+// `lib.versionAtLeast ...` if-condition and the branch currently being walked.
+type versionGuard struct {
+	op      string // "versionOlder" or "versionAtLeast"
+	bound   string
+	subject string // attr leaf owning `.version` (e.g. "quickshell"), "" if unknown
+	inElse  bool
+}
+
+// parseVersionGuard recognises `[lib.|lib.strings.|builtins-free] versionOlder X.version "B"`
+// and `versionAtLeast X.version "B"` (optionally negated with `!`). It returns
+// false for any other condition.
+func parseVersionGuard(cond nixparse.Expr) (versionGuard, bool) {
+	negated := false
+	cur := nixparse.UnwrapParen(cond)
+	for {
+		u, ok := cur.(*nixparse.UnaryExpr)
+		if !ok || u.Op != nixparse.TokNot {
+			break
+		}
+		negated = !negated
+		cur = nixparse.UnwrapParen(u.Expr)
+	}
+	fn, args := nixparse.FlattenApp(cur)
+	if len(args) != 2 {
+		return versionGuard{}, false
+	}
+	callee, ok := nixparse.StaticCallPath(fn)
+	if !ok {
+		return versionGuard{}, false
+	}
+	op := callee
+	if dot := strings.LastIndexByte(callee, '.'); dot >= 0 {
+		op = callee[dot+1:]
+		prefix := callee[:dot]
+		if prefix != "lib" && prefix != "lib.strings" && !strings.HasSuffix(prefix, ".lib") && !strings.HasSuffix(prefix, ".lib.strings") {
+			return versionGuard{}, false
+		}
+	}
+	if op != "versionOlder" && op != "versionAtLeast" {
+		return versionGuard{}, false
+	}
+	bound, ok := nixparse.StaticString(args[1])
+	if !ok || bound == "" {
+		return versionGuard{}, false
+	}
+	subject := ""
+	if p, ok := nixparse.StaticCallPath(args[0]); ok && strings.HasSuffix(p, ".version") {
+		parts := strings.Split(strings.TrimSuffix(p, ".version"), ".")
+		subject = parts[len(parts)-1]
+	}
+	if negated {
+		// !versionOlder v b == versionAtLeast v b, and vice versa.
+		if op == "versionOlder" {
+			op = "versionAtLeast"
+		} else {
+			op = "versionOlder"
+		}
+	}
+	return versionGuard{op: op, bound: bound, subject: subject}, true
+}
+
+// versionGuardSatisfied reports whether a derivation with `version` would take the
+// branch a site sits in. Sites without a guard (or an unknown version) always match.
+func versionGuardSatisfied(s *IndexedDrvSite, version string) bool {
+	if s == nil || s.VersionGuardOp == "" || s.VersionGuardBound == "" || version == "" {
+		return true
+	}
+	cmp := compareNixVersions(version, s.VersionGuardBound)
+	var thenTaken bool
+	switch s.VersionGuardOp {
+	case "versionOlder":
+		thenTaken = cmp < 0
+	case "versionAtLeast":
+		thenTaken = cmp >= 0
+	default:
+		return true
+	}
+	return thenTaken != s.InElseBranch
+}
+
+// compareNixVersions implements Nix's `builtins.compareVersions`: versions are split
+// into components at '.'/'-' separators and digit/non-digit boundaries; numeric
+// components compare numerically, "" sorts before numbers, "pre" sorts before
+// everything else, and a number sorts after a non-numeric string (2.3a < 2.3.1).
+// It returns -1, 0 or 1.
+func compareNixVersions(v1, v2 string) int {
+	p1, p2 := 0, 0
+	for p1 < len(v1) || p2 < len(v2) {
+		var c1, c2 string
+		c1, p1 = nextVersionComponent(v1, p1)
+		c2, p2 = nextVersionComponent(v2, p2)
+		if versionComponentLess(c1, c2) {
+			return -1
+		}
+		if versionComponentLess(c2, c1) {
+			return 1
+		}
+	}
+	return 0
+}
+
+func nextVersionComponent(s string, p int) (string, int) {
+	for p < len(s) && (s[p] == '.' || s[p] == '-') {
+		p++
+	}
+	if p >= len(s) {
+		return "", p
+	}
+	start := p
+	if isASCIIDigit(s[p]) {
+		for p < len(s) && isASCIIDigit(s[p]) {
+			p++
+		}
+	} else {
+		for p < len(s) && !isASCIIDigit(s[p]) && s[p] != '.' && s[p] != '-' {
+			p++
+		}
+	}
+	return s[start:p], p
+}
+
+func isASCIIDigit(b byte) bool { return b >= '0' && b <= '9' }
+
+func versionComponentLess(c1, c2 string) bool {
+	// Nix parses components with string2Int<int>: out-of-range numbers are non-numeric.
+	n1, err1 := strconv.ParseInt(c1, 10, 32)
+	n2, err2 := strconv.ParseInt(c2, 10, 32)
+	num1, num2 := err1 == nil, err2 == nil
+	switch {
+	case num1 && num2:
+		return n1 < n2
+	case c1 == "" && num2:
+		return true
+	case c1 == "pre" && c2 != "pre":
+		return true
+	case c2 == "pre":
+		return false
+	case num2:
+		return true
+	case num1:
+		return false
+	default:
+		return c1 < c2
+	}
 }
 
 func (ix *fileIndexer) pushStrings(m map[string]string) {
@@ -875,8 +1031,16 @@ func (ix *fileIndexer) walk(e nixparse.Expr, enclosingAttr string, inOverlay boo
 
 	case *nixparse.IfExpr:
 		ix.walk(n.Cond, "", inOverlay)
-		ix.walk(n.Then, enclosingAttr, inOverlay)
-		ix.walk(n.Else, enclosingAttr, inOverlay)
+		if g, ok := parseVersionGuard(n.Cond); ok {
+			ix.guards = append(ix.guards, g)
+			ix.walk(n.Then, enclosingAttr, inOverlay)
+			ix.guards[len(ix.guards)-1].inElse = true
+			ix.walk(n.Else, enclosingAttr, inOverlay)
+			ix.guards = ix.guards[:len(ix.guards)-1]
+		} else {
+			ix.walk(n.Then, enclosingAttr, inOverlay)
+			ix.walk(n.Else, enclosingAttr, inOverlay)
+		}
 
 	case *nixparse.AssertExpr:
 		ix.walk(n.Cond, "", inOverlay)
@@ -1240,7 +1404,30 @@ func (ix *fileIndexer) inspectApp(app *nixparse.AppExpr, enclosingAttr string, i
 		}
 	}
 
+	ix.attachVersionGuard(site)
 	ix.sites = append(ix.sites, site)
+}
+
+// attachVersionGuard records the innermost enclosing version guard whose subject
+// plausibly refers to this site's package (same attr leaf as the site's pname or
+// enclosing attr, or an unknown subject/site name).
+func (ix *fileIndexer) attachVersionGuard(site *IndexedDrvSite) {
+	for i := len(ix.guards) - 1; i >= 0; i-- {
+		g := ix.guards[i]
+		if g.subject != "" {
+			name := site.Pname
+			if name == "" {
+				name = site.EnclosingAttr
+			}
+			if name != "" && name != g.subject {
+				continue
+			}
+		}
+		site.VersionGuardOp = g.op
+		site.VersionGuardBound = g.bound
+		site.InElseBranch = g.inElse
+		return
+	}
 }
 
 func applyFrameToScope(sc *ScopeInfo, fr lexFrame) {
@@ -1499,6 +1686,19 @@ func matchSiteAtLocation(idx *WorkspaceIndex, file string, line int, f closure.B
 	if len(candidates) == 0 {
 		return nil
 	}
+	// Drop sites sitting in a version-guarded branch this derivation cannot take.
+	if _, version := findingNameVersion(f, drv); version != "" {
+		kept := candidates[:0:0]
+		for _, s := range candidates {
+			if versionGuardSatisfied(s, version) {
+				kept = append(kept, s)
+			}
+		}
+		candidates = kept
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
 	if len(candidates) == 1 {
 		return candidates[0]
 	}
@@ -1550,7 +1750,9 @@ func matchBestSite(idx *WorkspaceIndex, root string, f closure.BuildFinding, drv
 	return best
 }
 
-func scoreSiteMatch(s *IndexedDrvSite, f closure.BuildFinding, drv *closure.Derivation) int {
+// findingNameVersion returns the derivation name and version for a finding,
+// preferring drv.Env["version"] over the version parsed from the name.
+func findingNameVersion(f closure.BuildFinding, drv *closure.Derivation) (string, string) {
 	drvName := f.DrvName
 	if drvName == "" && drv != nil {
 		drvName = drv.ShortName()
@@ -1558,20 +1760,30 @@ func scoreSiteMatch(s *IndexedDrvSite, f closure.BuildFinding, drv *closure.Deri
 	if drvName == "" && f.DrvPath != "" {
 		drvName = closure.StoreBasename(f.DrvPath)
 	}
-	pname := f.Pname
-	if pname == "" && drv != nil {
-		pname = drv.Env["pname"]
-	}
-	inferredPname, inferredVer := splitDrvNameVersion(drvName)
-	if pname == "" {
-		pname = inferredPname
-	}
 	version := ""
 	if drv != nil {
 		version = drv.Env["version"]
 	}
 	if version == "" {
-		version = inferredVer
+		_, version = splitDrvNameVersion(drvName)
+	}
+	return drvName, version
+}
+
+func scoreSiteMatch(s *IndexedDrvSite, f closure.BuildFinding, drv *closure.Derivation) int {
+	drvName, version := findingNameVersion(f, drv)
+	pname := f.Pname
+	if pname == "" && drv != nil {
+		pname = drv.Env["pname"]
+	}
+	inferredPname, _ := splitDrvNameVersion(drvName)
+	if pname == "" {
+		pname = inferredPname
+	}
+	// A site inside an untaken `if lib.versionOlder pkg.version "B"` branch cannot
+	// have produced this derivation.
+	if !versionGuardSatisfied(s, version) {
+		return 0
 	}
 
 	score := 0

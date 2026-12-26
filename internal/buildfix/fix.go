@@ -388,6 +388,13 @@ func planSiteFix(tf TracedFinding) ([]TextEdit, string, string) {
 		return planInsertBoolAttr(site, file, "dontBuild", "true", kind, ruleID)
 
 	case FixPreferLocalBuild:
+		// writeShellScript/writeShellScriptBin take (name, text) with no attrset, and
+		// writeShellApplication only forwards derivation attrs via `derivationArgs`:
+		// a top-level preferLocalBuild would be rejected or silently ignored.
+		switch site.BuilderBase {
+		case "writeShellScript", "writeShellScriptBin", "writeShellApplication":
+			return nil, "", fmt.Sprintf("%s does not accept top-level preferLocalBuild/allowSubstitutes (never auto-patched)", site.BuilderBase)
+		}
 		if !site.HasAttrSet || site.AttrSet == nil {
 			return nil, "", "derivation site has no attribute set"
 		}
